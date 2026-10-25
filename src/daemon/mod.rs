@@ -177,7 +177,7 @@ struct Inner {
     /// Codex sessions whose last `codex queue` failed: while they are offline, their mail waits for their hooks, until
     /// their next SessionStart or a `codex queue` that works.
     codex_failed: HashSet<String>,
-    /// Mail kept from before notices waits for a presence to tell which machine it came from (see `find_sources`).
+    /// Some mail kept from before notices doesn't say which machine it came from yet (see `find_sources`).
     sourceless: bool,
 }
 
