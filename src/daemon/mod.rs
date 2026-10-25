@@ -177,6 +177,8 @@ struct Inner {
     /// Codex sessions whose last `codex queue` failed: while they are offline, their mail waits for their hooks, until
     /// their next SessionStart or a `codex queue` that works.
     codex_failed: HashSet<String>,
+    /// Mail kept from before notices waits for a presence to tell which machine it came from (see `find_sources`).
+    sourceless: bool,
 }
 
 /// A session running on this machine.
@@ -312,6 +314,7 @@ impl Daemon {
                 off: HashMap::new(),
                 codex_watch: HashSet::new(),
                 codex_failed: HashSet::new(),
+                sourceless: false,
             }),
             arrived: Notify::new(),
             git_cache: Mutex::new(HashMap::new()),
@@ -326,7 +329,7 @@ impl Daemon {
             #[cfg(test)]
             fake_bins: Default::default(),
         };
-        if let Err(e) = daemon.find_sources(&daemon.inner.lock().unwrap()) {
+        if let Err(e) = daemon.find_sources(&mut daemon.inner.lock().unwrap()) {
             log(&format!("finding where mail from before notices came from: {e:#}"));
         }
         Ok(daemon)
