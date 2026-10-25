@@ -22,6 +22,16 @@ use std::{
 
 /// A hook-only session that hasn't fired a hook for this long is considered gone.
 pub(super) const HOOK_TTL: Duration = Duration::from_secs(6 * 3600);
+
+/// How long after a start sessions gone a day aren't forgotten yet (see `Daemon::forgetting`): `HOOK_TTL`. Debug builds
+/// take `REASON_NETWORK_FORGET_GRACE_MS` instead, for tests.
+pub(super) fn startup_grace() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = crate::paths::env_var("FORGET_GRACE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return Duration::from_millis(ms);
+    }
+    HOOK_TTL
+}
 const HOOK_TTL_MS: i64 = HOOK_TTL.as_millis() as i64;
 /// A session gone this long isn't coming back: it is forgotten, with the mail it never read.
 pub(super) const FORGET_MS: i64 = 24 * 3_600_000;
@@ -2146,11 +2156,11 @@ mod tests {
             d.inner.lock().unwrap().store.record_sent("claude-code:z", &sent(id), "bob/web-claude", "queued").unwrap();
         }
         // Turned away for now, or for good: the receipt keeps the address it was sent to.
-        d.acked(&bob.public(), busy, "retry", Some("bob/web-fix".into()));
-        d.acked(&bob.public(), refused, "refused", Some("bob/web-fix".into()));
+        d.acked(&bob.public(), busy, "retry", Some("bob/web-fix".into()), true);
+        d.acked(&bob.public(), refused, "refused", Some("bob/web-fix".into()), true);
         assert_eq!((recipient(busy), recipient(refused)), ("bob/web-claude".into(), "bob/web-claude".into()));
         // Taken, at the name its chat goes by now: the receipt waits for a reply from there.
-        d.acked(&bob.public(), busy, "queued", Some("bob/web-fix".into()));
+        d.acked(&bob.public(), busy, "queued", Some("bob/web-fix".into()), true);
         assert_eq!(recipient(busy), "bob/web-fix");
     }
 

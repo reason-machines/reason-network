@@ -79,6 +79,7 @@ pub async fn run(service: bool) -> Result<()> {
     if crate::managed() {
         tokio::spawn(daemon.clone().relay_loop());
     }
+    tokio::spawn(daemon.clone().notices_loop());
     tokio::spawn(crate::migrate::run(log));
     tokio::spawn(daemon.clone().relays_loop());
     if update::allowed(daemon.cfg.auto_update) {
@@ -319,7 +320,7 @@ impl Daemon {
             rate: Mutex::new(HashMap::new()),
             shown: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
-            startup_grace_ends: Instant::now() + sessions::HOOK_TTL,
+            startup_grace_ends: Instant::now() + sessions::startup_grace(),
             plain_until: Mutex::new(None),
             capped: Default::default(),
             #[cfg(test)]

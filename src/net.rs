@@ -1151,8 +1151,9 @@ impl Net {
                 let _ = tx.send(Wire::Ack { id, state, note, to });
             }
             Wire::Ack { id, state, note, to } => {
-                daemon.acked(&peer, &id, &state, to);
-                if let Some(waiter) = self.acks.lock().unwrap().remove(&id) {
+                let waiter = self.acks.lock().unwrap().remove(&id);
+                daemon.acked(&peer, &id, &state, to, waiter.is_some());
+                if let Some(waiter) = waiter {
                     let _ = waiter.send((state, note));
                 }
             }
