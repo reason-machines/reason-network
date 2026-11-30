@@ -22,17 +22,35 @@ mod mac {
     };
     use tokio::sync::mpsc as amsc;
     use tray_icon::{
-        TrayIcon, TrayIconBuilder,
+        TrayIcon, TrayIconBuilder, TrayIconEvent,
         menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
     };
 
     /// What the daemon says, every couple of seconds.
     struct View {
-        /// Everything shown, to rebuild the menu only when something changed.
+        /// What the menu is made of, to rebuild it only when that changed. Not a machine's own line (see `lines`).
         key: String,
+        /// Each machine's line. A connected machine's says how long a round trip takes, which differs every time we
+        /// ask, so a line that changed is rewritten in the menu that is there.
+        lines: Vec<String>,
         team: Option<String>,
         me: String,
         machines: Vec<(MachineInfo, Vec<SessionInfo>, usize)>,
+    }
+
+    /// A machine's line in the menu: plain, or opening onto its sessions.
+    enum Line {
+        Item(MenuItem),
+        Sub(Submenu),
+    }
+
+    impl Line {
+        fn set_text(&self, text: &str) {
+            match self {
+                Line::Item(i) => i.set_text(text),
+                Line::Sub(s) => s.set_text(text),
+            }
+        }
     }
 
     enum Update {
@@ -63,14 +81,17 @@ mod mac {
             set_icon(&tray, false, None, mtm);
             Ok((app, tray))
         })?;
+        // We read no clicks or pointer moves on the icon (the menu opens by itself): unread, they would pile up.
+        TrayIconEvent::set_event_handler(Some(|_: TrayIconEvent| {}));
 
         let (tx, updates) = mpsc::channel();
         let (act, actions) = amsc::unbounded_channel();
         tokio::spawn(poll(tx, actions));
 
         let parent = util::parent_pid();
-        let mut shown: Option<Box<View>> = None;
+        let mut shown: Option<(Box<View>, Vec<Line>)> = None;
         let mut flash: Option<(&str, Instant)> = None;
+        let mut icon = (false, None);
         loop {
             // Our manual event loop must drain AppKit's temporary images and menus each time around.
             autoreleasepool(|_| {
@@ -100,31 +121,37 @@ mod mac {
                         }
                     }
                 }
-                let mut changed = false;
                 while let Ok(u) = updates.try_recv() {
                     match u {
-                        Update::View(v) if shown.as_ref().is_none_or(|s| s.key != v.key) => {
-                            tray.set_menu(Some(Box::new(menu(&v))));
-                            shown = Some(v);
-                            changed = true;
-                        }
-                        Update::View(_) => {}
-                        Update::Flash(text) => {
-                            flash = Some((text, Instant::now()));
-                            changed = true;
-                        }
+                        Update::View(v) => match &mut shown {
+                            // The same menu. A new one every two seconds, for a round-trip time, had AppKit draw a
+                            // new menu and icon image each time: the memory a tray lost before it drained them (#260).
+                            Some((was, lines)) if was.key == v.key => {
+                                for ((line, old), new) in lines.iter().zip(&was.lines).zip(&v.lines) {
+                                    if old != new {
+                                        line.set_text(new);
+                                    }
+                                }
+                                *was = v;
+                            }
+                            _ => {
+                                let (menu, lines) = menu(&v);
+                                tray.set_menu(Some(Box::new(menu)));
+                                shown = Some((v, lines));
+                            }
+                        },
+                        Update::Flash(text) => flash = Some((text, Instant::now())),
                         Update::Gone => std::process::exit(0),
                     }
                 }
                 if flash.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(2)) {
                     flash = None;
-                    changed = true;
                 }
-                if changed {
-                    let v = shown.as_deref();
-                    let online = v.is_some_and(|v| v.machines.iter().any(|(m, ..)| m.online && !m.is_me));
-                    let title = flash.map(|(t, _)| t.to_string());
-                    set_icon(&tray, online, title.as_deref(), mtm);
+                let online = shown.as_ref().is_some_and(|(v, _)| v.machines.iter().any(|(m, ..)| m.online && !m.is_me));
+                let now = (online, flash.map(|(text, _)| text));
+                if now != icon {
+                    icon = now;
+                    set_icon(&tray, online, icon.1, mtm);
                 }
                 // Our daemon exited (we were handed to launchd): go with it.
                 if util::parent_pid() != parent {
@@ -149,8 +176,10 @@ mod mac {
         tray.set_title(title.map(|t| format!(" {t}")));
     }
 
-    fn menu(v: &View) -> Menu {
+    /// The menu, and each machine's line in it, in `v.lines`' order.
+    fn menu(v: &View) -> (Menu, Vec<Line>) {
         let menu = Menu::new();
+        let mut lines = Vec::new();
         let info = |text: &str| MenuItem::new(text, false, None);
         let sep = PredefinedMenuItem::separator;
         let mut items: Vec<Box<dyn IsMenuItem>> = Vec::new();
@@ -162,15 +191,16 @@ mod mac {
             }
         }
         items.push(Box::new(sep()));
-        for (m, sessions, without) in &v.machines {
-            let dot = if m.online || m.is_me { "●" } else { "○" };
-            let label = format!("{dot} {} · {} · {}", m.person, m.machine, how(m));
+        for ((_, sessions, without), label) in v.machines.iter().zip(&v.lines) {
             if sessions.is_empty() && *without == 0 {
                 // Enabled (it does nothing): a greyed-out line would read as offline.
-                items.push(Box::new(MenuItem::with_id("none", label, true, None)));
+                let item = MenuItem::with_id("none", label, true, None);
+                lines.push(Line::Item(item.clone()));
+                items.push(Box::new(item));
                 continue;
             }
             let sub = Submenu::new(label, true);
+            lines.push(Line::Sub(sub.clone()));
             for s in sessions {
                 let place = match (&s.repo, &s.branch) {
                     (Some(r), Some(b)) => format!("{r}@{b}"),
@@ -202,7 +232,12 @@ mod mac {
         items.push(Box::new(MenuItem::with_id("hide", "Hide menu bar icon", true, None)));
         let refs: Vec<&dyn IsMenuItem> = items.iter().map(|i| i.as_ref()).collect();
         let _ = menu.append_items(&refs);
-        menu
+        (menu, lines)
+    }
+
+    fn line(m: &MachineInfo) -> String {
+        let dot = if m.online || m.is_me { "●" } else { "○" };
+        format!("{dot} {} · {} · {}", m.person, m.machine, how(m))
     }
 
     fn how(m: &MachineInfo) -> String {
@@ -258,8 +293,11 @@ mod mac {
     }
 
     async fn view(link: &std::sync::Arc<Link>) -> Result<View> {
-        let d: Directory = link.call(Request::Who { me: None, filter: None, all: false }).await?;
-        let machines = d
+        view_of(link.call(Request::Who { me: None, filter: None, all: false }).await?)
+    }
+
+    fn view_of(d: Directory) -> Result<View> {
+        let machines: Vec<(MachineInfo, Vec<SessionInfo>, usize)> = d
             .machines
             .iter()
             .map(|m| {
@@ -271,7 +309,71 @@ mod mac {
             })
             .collect();
         let me = format!("{} on {}", d.person, d.machine);
-        let key = serde_json::to_string(&(&d.team, &me, &machines))?;
-        Ok(View { key, team: d.team, me, machines })
+        let lines = machines.iter().map(|(m, ..)| line(m)).collect();
+        // A round-trip time and a last-seen time are shown in the machine's line only.
+        let steady: Vec<_> = machines
+            .iter()
+            .map(|(m, sessions, without)| {
+                (MachineInfo { rtt_ms: None, last_seen: None, ..m.clone() }, sessions, without)
+            })
+            .collect();
+        let key = serde_json::to_string(&(&d.team, &me, &steady))?;
+        Ok(View { key, lines, team: d.team, me, machines })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn directory(rtt_ms: u64, status: &str) -> Directory {
+            let machine = |machine: &str, is_me: bool, rtt_ms| MachineInfo {
+                person: "sam".into(),
+                machine: machine.into(),
+                endpoint: String::new(),
+                is_me,
+                online: true,
+                link: (!is_me).then(|| "direct".into()),
+                rtt_ms,
+                last_seen: rtt_ms.map(|r| r as i64),
+                verified: false,
+                has_proof: false,
+            };
+            let session = SessionInfo {
+                address: "sam/studio/s1".into(),
+                name: "s1".into(),
+                person: "sam".into(),
+                machine: "studio".into(),
+                agent: "claude".into(),
+                cwd: "/repo".into(),
+                repo: None,
+                branch: None,
+                status: status.into(),
+                since: None,
+                doing: None,
+                tier: Tier::Push,
+                unread: 0,
+                is_me: false,
+            };
+            Directory {
+                config_warning: None,
+                team: Some("team".into()),
+                person: "sam".into(),
+                machine: "laptop".into(),
+                machines: vec![machine("laptop", true, None), machine("studio", false, Some(rtt_ms))],
+                sessions: vec![session],
+            }
+        }
+
+        /// A connected teammate's round-trip time differs each time the daemon is asked: that must not make a new
+        /// menu every two seconds (#260), only a new line.
+        #[test]
+        fn a_new_round_trip_time_is_a_new_line_not_a_new_menu() {
+            let (a, b) = (view_of(directory(20, "idle")).unwrap(), view_of(directory(27, "idle")).unwrap());
+            assert_eq!(a.key, b.key);
+            assert_eq!(a.lines, ["● sam · laptop · this Mac", "● sam · studio · direct 20ms"]);
+            assert_eq!(b.lines[1], "● sam · studio · direct 27ms");
+            // What a session is doing is in the menu itself.
+            assert_ne!(a.key, view_of(directory(20, "busy")).unwrap().key);
+        }
     }
 }
