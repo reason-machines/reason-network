@@ -40,6 +40,7 @@ impl Daemon {
                 tier: Tier::Push,
                 name: Some(known.name.clone()),
                 claude_dir: None,
+                enqueue_ack: false,
             };
             let git = GitInfo { root: None, repo: known.repo.clone(), branch: known.branch.clone() };
             if self.register(Some(conn), reg, git).is_err() {

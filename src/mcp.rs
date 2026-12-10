@@ -11,8 +11,8 @@ use rmcp::{
     ErrorData as McpError, Peer, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        CallToolResult, ContentBlock, Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
-        ServerConfig,
+        CallToolResult, ContentBlock, Implementation, InitializeRequestParams, InitializeResult, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     tool, tool_handler, tool_router,
@@ -33,13 +33,21 @@ use tokio::sync::mpsc;
 /// How agents should use Reason Network, kept once: in the skill, for agents with the tools and without.
 const SKILL: &str = include_str!("skill.md");
 
-fn instructions() -> String {
+/// The rule only a Claude Code session follows: it alone confirms what is pushed into it (see
+/// [`SessionReg::enqueue_ack`]).
+const ACK_RULE: &str = "- A message pushed to you ends with a line naming `acknowledge_delivery` and its ids: call it \
+                        with those ids, so the message counts as received. Until you do, it is pushed again under the \
+                        same `id`: that is the same message, to acknowledge again and not to act on twice.";
+
+fn instructions(agent: &str) -> String {
     // Windows checkouts may have turned the file's line ends into \r\n.
     let rules = SKILL.split_once("## How to behave").map_or(String::new(), |(_, r)| r.trim().replace('\r', ""));
-    format!(
-        "Reason Network connects you with your teammates' coding agents.\n\n{rules}\n\nWhen a pushed `<reason-message>` appears, acknowledge its `id` with `acknowledge_delivery` after you see it in this conversation. Retried messages keep the same id."
-    )
+    let ack = if agent == agent::CLAUDE_CODE { format!("\n{ACK_RULE}") } else { String::new() };
+    format!("Reason Network connects you with your teammates' coding agents.\n\n{rules}{ack}")
 }
+
+/// The tool only a Claude Code session is shown: no other agent's pushes are confirmed by the session.
+const ACK_TOOL: &str = "acknowledge_delivery";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListArgs {
@@ -86,6 +94,12 @@ pub struct DeliveryArgs {
     #[serde(default)]
     pub session_id: Option<String>,
     /// Message ids returned by send_message. This checks progress without sending again.
+    pub ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AckArgs {
+    /// The ids named by the `acknowledge_delivery` line that ends the messages pushed into this conversation.
     pub ids: Vec<String>,
 }
 
@@ -252,22 +266,25 @@ impl ReasonNetworkMcp {
         Ok(self.finish(&key, res, true).await)
     }
 
-    #[tool(
-        description = "Acknowledge pushed messages after they appear in this Claude Code conversation. Pass the id attribute from each <reason-message>; repeated acknowledgements are safe."
-    )]
+    #[tool(description = "Confirm that messages pushed into this conversation reached you: pass the ids the line \
+                       after them names. Only for those: what check_inbox returned is received already. Acknowledging \
+                       an id again is harmless.")]
     async fn acknowledge_delivery(
         &self,
-        Parameters(a): Parameters<DeliveryArgs>,
+        Parameters(a): Parameters<AckArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let key = match self.session_for(&ctx, a.session_id.as_deref()).await {
+        let key = match self.session_for(&ctx, None).await {
             Ok(k) => k,
             Err(e) => return Ok(failure(e)),
         };
-        let count = a.ids.len();
-        let req = Request::Enqueued { key: key.clone(), ids: a.ids };
-        let res = self.link.call::<Value>(req).await.map(|_| format!("Acknowledged {count} message(s)."));
-        Ok(self.finish(&key, res, false).await)
+        let res = if self.link.confirms_enqueue(&key) {
+            self.link.call::<Value>(Request::Enqueued { key: key.clone(), ids: a.ids }).await.map(|_| ())
+        } else {
+            // An older daemon knows no such request, and took the push itself for the delivery: nothing is left to confirm.
+            Ok(())
+        };
+        Ok(self.finish(&key, res.map(|()| "Acknowledged.".to_string()), true).await)
     }
 
     #[tool(description = "Ask your own user, with a pop-up on their screen, and wait for their answer: approve or \
@@ -338,18 +355,31 @@ impl ServerHandler for ReasonNetworkMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(crate::AGENT_NAME, env!("CARGO_PKG_VERSION")))
-            .with_instructions(instructions())
+            .with_instructions(instructions(self.env_agent.unwrap_or("agent")))
     }
 
-    /// A session that gets its messages pushed never needs check_inbox, so it isn't shown one: fewer tokens.
+    /// As the default, with the instructions for the agent the client says it is.
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        let mut info = self.negotiate_initialize(&request)?;
+        info.instructions = Some(instructions(self.agent(&context.peer, None)));
+        Ok(info)
+    }
+
+    /// Only a Claude Code session is shown the tool that confirms a push: no other agent's pushes wait for it. And it
+    /// keeps check_inbox even though its messages are pushed: a push it never confirms is left there for it.
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools = self.tool_router.list_all();
-        // Keep the pull path available: older clients lack the enqueue-acknowledgement tool, and after bounded
-        // retries the daemon leaves their mail pending for check_inbox rather than pushing forever.
+        let mut tools = self.tool_router.list_all();
+        let agent = self.agent(&ctx.peer, None);
+        tools.retain(|t| shown(agent, &t.name));
         Ok(ListToolsResult::with_all_items(tools))
     }
 }
@@ -460,6 +490,8 @@ impl ReasonNetworkMcp {
             name: None,
             // Where its Claude Code keeps the registry that names it: ours, which the daemon may not share.
             claude_dir: claude_dir_of(agent),
+            // Its pushes are attempts until the session confirms them with `acknowledge_delivery`.
+            enqueue_ack: agent == agent::CLAUDE_CODE,
         };
         self.link.register(reg).await?;
         Ok(key)
@@ -501,7 +533,7 @@ impl ReasonNetworkMcp {
     }
 
     async fn on_event(&self, ev: Event) {
-        let Event::Deliver { key, ids, text } = ev;
+        let Event::Deliver { key, ids, text, enqueue_ack } = ev;
         // No inbox to put it in: the daemon takes it back, and doesn't push here again until there is one. Off this
         // task, which every push goes through: an older daemon doesn't know the request (its answer is a timeout).
         let Some(sock) = self.claude() else {
@@ -512,13 +544,21 @@ impl ReasonNetworkMcp {
             return;
         };
         match tokio::task::spawn_blocking(move || agent::post_to_claude(&sock, &text)).await {
-            // Writing the socket is only an injection attempt. Claude acknowledges by id after the message appears
-            // in its conversation; until then the daemon keeps it in flight and retries it with the same id.
-            Ok(Ok(())) => {}
+            // The daemon waits for the session to confirm this push itself (`acknowledge_delivery`): the write is
+            // an attempt. Any other daemon (an older one) takes the write for the delivery, as before.
+            Ok(Ok(())) if enqueue_ack => {}
+            Ok(Ok(())) => {
+                let _ = self.link.call::<Value>(Request::Delivered { key, ids }).await;
+            }
             Ok(Err(e)) => eprintln!("reason-network: delivering to Claude Code: {e}"),
             Err(e) => eprintln!("reason-network: delivering to Claude Code: {e}"),
         }
     }
+}
+
+/// Whether an `agent`'s session is shown `tool`.
+fn shown(agent: &str, tool: &str) -> bool {
+    tool != ACK_TOOL || agent == agent::CLAUDE_CODE
 }
 
 /// Whether this session's folder is off the network (read each time: `folder` may have changed it since).
@@ -587,10 +627,28 @@ mod tests {
 
     #[test]
     fn instructions_carry_the_skills_rules() {
-        let text = super::instructions();
+        let text = super::instructions("codex");
         assert!(text.contains("- Message only when") && text.contains("say briefly if you can't."), "{text}");
         assert!(text.contains("- One task per session:") && text.contains("`person/session@machine`"), "{text}");
         assert!(text.contains("- If the session you'd give a new task to is on another one (a `doing:`"), "{text}");
         assert!(text.contains("Reply to a message's `from` as given."), "{text}");
+    }
+
+    #[test]
+    fn only_a_claude_code_session_is_told_to_confirm_its_pushes_and_shown_the_tool_for_it() {
+        use super::{ACK_RULE, ACK_TOOL, instructions, shown};
+        let claude = crate::agent::CLAUDE_CODE;
+        assert!(super::ReasonNetworkMcp::tool_router().list_all().iter().any(|t| t.name == ACK_TOOL));
+        let others = instructions("codex");
+        assert_eq!(instructions(claude), format!("{others}\n{ACK_RULE}"));
+        assert!(ACK_RULE.contains(ACK_TOOL) && shown(claude, ACK_TOOL));
+        for agent in ["codex", "hermes", "antigravity", "gemini", "cursor", "agent"] {
+            assert_eq!(instructions(agent), others, "{agent}");
+            assert!(!instructions(agent).contains(ACK_TOOL) && !shown(agent, ACK_TOOL), "{agent}");
+        }
+        // A push it never confirms waits in its inbox: it keeps the tool that reads it, as every agent does.
+        for agent in [claude, "codex", "hermes"] {
+            assert!(shown(agent, "check_inbox") && shown(agent, "send_message"), "{agent}");
+        }
     }
 }

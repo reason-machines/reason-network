@@ -23,7 +23,7 @@ pub async fn run() -> Result<()> {
                     eprintln!("Reason Network: waiting for the local delivery service");
                 }
             }
-            Some(Event::Deliver { key, ids, text }) = events.recv() => {
+            Some(Event::Deliver { key, ids, text, .. }) = events.recv() => {
                 let link = link.clone();
                 deliveries.spawn(async move {
                     let Some(id) = key.strip_prefix("antigravity:") else { return };

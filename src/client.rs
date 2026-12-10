@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     process::{Command, Stdio},
     sync::{
         Arc, Mutex, Weak,
@@ -53,6 +53,9 @@ fn patience(req: &Request) -> Duration {
 pub struct Link {
     conn: tokio::sync::Mutex<Option<Conn>>,
     regs: Mutex<HashMap<String, SessionReg>>,
+    /// The sessions whose pushes the daemon waits to have confirmed with `Enqueued`, as it said when each last
+    /// registered ([`Registered::enqueue_ack`]): an older daemon never does.
+    confirming: Mutex<HashSet<String>>,
     /// Where pushed events go. `None` for one-shot clients, which also don't reconnect.
     events: Option<mpsc::UnboundedSender<Event>>,
     next_id: AtomicU64,
@@ -71,7 +74,14 @@ impl Link {
     }
 
     fn with(events: Option<mpsc::UnboundedSender<Event>>, start: bool) -> Arc<Self> {
-        Arc::new(Link { conn: Default::default(), regs: Default::default(), events, next_id: AtomicU64::new(1), start })
+        Arc::new(Link {
+            conn: Default::default(),
+            regs: Default::default(),
+            confirming: Default::default(),
+            events,
+            next_id: AtomicU64::new(1),
+            start,
+        })
     }
 
     pub async fn call<T: DeserializeOwned>(self: &Arc<Self>, req: Request) -> Result<T> {
@@ -81,9 +91,24 @@ impl Link {
     }
 
     pub async fn register(self: &Arc<Self>, reg: SessionReg) -> Result<Registered> {
-        let r = self.call(Request::Register { session: reg.clone() }).await?;
+        let r: Registered = self.call(Request::Register { session: reg.clone() }).await?;
+        self.registered(&reg.key, r.enqueue_ack);
         remember(&mut self.regs.lock().unwrap(), reg);
         Ok(r)
+    }
+
+    fn registered(&self, key: &str, enqueue_ack: bool) {
+        let mut confirming = self.confirming.lock().unwrap();
+        if enqueue_ack {
+            confirming.insert(key.to_string());
+        } else {
+            confirming.remove(key);
+        }
+    }
+
+    /// Whether the daemon waits for session `key` to confirm what is pushed into it (see [`Request::Enqueued`]).
+    pub fn confirms_enqueue(&self, key: &str) -> bool {
+        self.confirming.lock().unwrap().contains(key)
     }
 
     /// How a registered session was said to be reached.
@@ -127,12 +152,18 @@ impl Link {
         let c = self.spawn_io(connect_or_start(self.start).await?);
         let regs: Vec<SessionReg> = self.regs.lock().unwrap().values().cloned().collect();
         for reg in regs {
-            if let Err(e) = self.raw(&c, &Request::Register { session: reg.clone() }).await {
-                // Its folder was turned off meanwhile: it stays off, and the rest reconnect.
-                if e.to_string() != crate::config::OFF_HERE {
-                    return Err(e);
+            match self.raw(&c, &Request::Register { session: reg.clone() }).await {
+                // The daemon may be another version than the one before: it says anew how pushes are confirmed.
+                Ok(r) => {
+                    self.registered(&reg.key, serde_json::from_value::<Registered>(r).is_ok_and(|r| r.enqueue_ack))
                 }
-                self.regs.lock().unwrap().remove(&reg.key);
+                Err(e) => {
+                    // Its folder was turned off meanwhile: it stays off, and the rest reconnect.
+                    if e.to_string() != crate::config::OFF_HERE {
+                        return Err(e);
+                    }
+                    self.regs.lock().unwrap().remove(&reg.key);
+                }
             }
         }
         *slot = Some(c.clone());
@@ -349,6 +380,18 @@ mod tests {
     }
 
     #[test]
+    fn a_link_goes_by_what_the_daemon_it_last_registered_with_said_of_confirming_pushes() {
+        let link = Link::existing();
+        assert!(!link.confirms_enqueue("claude-code:a"));
+        let reply = |json: &str| serde_json::from_str::<Registered>(json).unwrap().enqueue_ack;
+        link.registered("claude-code:a", reply(r#"{"name":"a","address":"alex/a","unread":0,"enqueue_ack":true}"#));
+        assert!(link.confirms_enqueue("claude-code:a") && !link.confirms_enqueue("claude-code:b"));
+        // Reconnected to an older daemon, whose reply doesn't name it: a write is the delivery there.
+        link.registered("claude-code:a", reply(r#"{"name":"a","address":"alex/a","unread":0}"#));
+        assert!(!link.confirms_enqueue("claude-code:a"));
+    }
+
+    #[test]
     fn a_reconnect_registers_only_the_conversation_a_server_is_in_now() {
         let reg = |key: &str, agent: &str| crate::proto::SessionReg {
             key: key.into(),
@@ -359,6 +402,7 @@ mod tests {
             tier: crate::proto::Tier::Pull,
             name: None,
             claude_dir: None,
+            enqueue_ack: false,
         };
         let mut regs = super::HashMap::new();
         super::remember(&mut regs, reg("claude-code:before-clear", "claude-code"));
