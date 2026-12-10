@@ -664,6 +664,16 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes what is kept under `prefix` + a message's id for every message that is no longer unread here.
+    pub fn forget_read(&self, prefix: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM kv WHERE substr(key, 1, length(?1)) = ?1
+             AND substr(key, length(?1) + 1) NOT IN (SELECT id FROM messages WHERE read_at IS NULL)",
+            [prefix],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_read(&self, ids: &[String], now: i64) -> Result<Vec<String>> {
         let mut st = self.db.prepare_cached("UPDATE messages SET read_at = ?2 WHERE id = ?1 AND read_at IS NULL")?;
         let mut changed = Vec::new();

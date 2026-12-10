@@ -2,6 +2,7 @@
 
 use crate::{
     agent::{self, ClaudeSocket},
+    claude,
     client::Link,
     proto::*,
     render,
@@ -11,8 +12,8 @@ use rmcp::{
     ErrorData as McpError, Peer, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        CallToolResult, ContentBlock, Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
-        ServerConfig,
+        CallToolResult, ContentBlock, Implementation, InitializeRequestParams, InitializeResult, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     tool, tool_handler, tool_router,
@@ -33,11 +34,21 @@ use tokio::sync::mpsc;
 /// How agents should use Reason Network, kept once: in the skill, for agents with the tools and without.
 const SKILL: &str = include_str!("skill.md");
 
-fn instructions() -> String {
+/// The rule only a Claude Code session that confirms what is pushed into it follows (see
+/// [`SessionReg::enqueue_ack`]).
+const ACK_RULE: &str = "- A message pushed to you ends with a line naming `acknowledge_delivery` and its ids: call it \
+                        with those ids, so the message counts as received. Until you do, it is pushed again under the \
+                        same `id`: that is the same message, to acknowledge again and not to act on twice.";
+
+fn instructions(confirms: bool) -> String {
     // Windows checkouts may have turned the file's line ends into \r\n.
     let rules = SKILL.split_once("## How to behave").map_or(String::new(), |(_, r)| r.trim().replace('\r', ""));
-    format!("Reason Network connects you with your teammates' coding agents.\n\n{rules}")
+    let ack = if confirms { format!("\n{ACK_RULE}") } else { String::new() };
+    format!("Reason Network connects you with your teammates' coding agents.\n\n{rules}{ack}")
 }
+
+/// The tool only a Claude Code session that confirms its pushes is shown: no other session's pushes wait for it.
+const ACK_TOOL: &str = "acknowledge_delivery";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListArgs {
@@ -88,6 +99,12 @@ pub struct DeliveryArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct AckArgs {
+    /// The ids named by the `acknowledge_delivery` line that ends the messages pushed into this conversation.
+    pub ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AskArgs {
     /// Antigravity: the conversation id supplied by your Reason Network hook. Other agents omit it.
     #[serde(default)]
@@ -120,6 +137,11 @@ pub struct ReasonNetworkMcp {
     client_agent: Arc<Mutex<Option<&'static str>>>,
     /// Gemini: it has gone by its hooks' session (so between two conversations, the next is waited for).
     hooks_linked: Arc<AtomicBool>,
+    /// Claude Code's settings let it call [`ACK_TOOL`] without asking, as `setup` leaves them (read once, as we
+    /// start). Only then does a Claude Code session confirm what is pushed into it: one set up before the tool was
+    /// there would be asked for a permission it never gave, in a terminal maybe nobody watches, so it is served as it
+    /// always was until `setup` runs again.
+    ack_allowed: bool,
     tool_router: ToolRouter<Self>,
 }
 
@@ -131,6 +153,7 @@ pub async fn run() -> Result<()> {
         claude: Default::default(),
         client_agent: Default::default(),
         hooks_linked: Default::default(),
+        ack_allowed: claude::allows(ACK_TOOL, &agent::cwd()),
         tool_router: ReasonNetworkMcp::tool_router(),
     };
     let service = server.clone().serve(stdio()).await?;
@@ -250,6 +273,22 @@ impl ReasonNetworkMcp {
         Ok(self.finish(&key, res, true).await)
     }
 
+    #[tool(description = "Confirm that messages pushed into this conversation reached you: pass the ids the line \
+                       after them names. Only for those: what check_inbox returned is received already. Acknowledging \
+                       an id again is harmless.")]
+    async fn acknowledge_delivery(
+        &self,
+        Parameters(a): Parameters<AckArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let key = match self.session_for(&ctx, None).await {
+            Ok(k) => k,
+            Err(e) => return Ok(failure(e)),
+        };
+        let res = self.acknowledge(&key, a.ids).await;
+        Ok(self.finish(&key, res.map(|()| "Acknowledged.".to_string()), true).await)
+    }
+
     #[tool(description = "Ask your own user, with a pop-up on their screen, and wait for their answer: approve or \
                           deny, maybe with a note. For when a teammate's agent asks you for something only your user \
                           can OK and they may not be watching. The answer is theirs, given in the pop-up.")]
@@ -318,19 +357,33 @@ impl ServerHandler for ReasonNetworkMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(crate::AGENT_NAME, env!("CARGO_PKG_VERSION")))
-            .with_instructions(instructions())
+            .with_instructions(instructions(self.confirms(self.env_agent.unwrap_or("agent"))))
     }
 
-    /// A session that gets its messages pushed never needs check_inbox, so it isn't shown one: fewer tokens.
+    /// As the default, with the instructions for the agent the client says it is.
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        let mut info = self.negotiate_initialize(&request)?;
+        info.instructions = Some(instructions(self.confirms(self.agent(&context.peer, None))));
+        Ok(info)
+    }
+
+    /// A session that gets its messages pushed never needs check_inbox, so it isn't shown one: fewer tokens. Unless it
+    /// confirms its pushes itself: then it is shown the tool for that, which no other session is, and keeps
+    /// check_inbox, where a push it never confirms is left for it.
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let mut tools = self.tool_router.list_all();
-        if self.pushed(self.agent(&ctx.peer, None)) {
-            tools.retain(|t| t.name != "check_inbox");
-        }
+        let agent = self.agent(&ctx.peer, None);
+        let (confirms, pushed) = (self.confirms(agent), self.pushed(agent));
+        tools.retain(|t| shown(&t.name, confirms, pushed));
         Ok(ListToolsResult::with_all_items(tools))
     }
 }
@@ -344,6 +397,22 @@ impl ReasonNetworkMcp {
             *known = agent::claude_socket().map(Arc::new);
         }
         known.clone()
+    }
+
+    /// Whether this session confirms what is pushed into it itself ([`SessionReg::enqueue_ack`]): Claude Code, where
+    /// its settings let it call the tool for that without asking.
+    fn confirms(&self, agent: &str) -> bool {
+        agent == agent::CLAUDE_CODE && self.ack_allowed
+    }
+
+    /// Tells the daemon that the pushed messages `ids` reached session `key`.
+    async fn acknowledge(&self, key: &str, ids: Vec<String>) -> Result<()> {
+        if !self.link.confirms_enqueue(key) {
+            // The daemon doesn't wait for it (an older one knows no such request, and this session may not have
+            // asked): it took the push itself for the delivery, and nothing is left to confirm.
+            return Ok(());
+        }
+        self.link.call::<Value>(Request::Enqueued { key: key.to_string(), ids }).await.map(|_| ())
     }
 
     /// Whether messages reach this session by being pushed into it: Claude Code, through its inbox.
@@ -441,6 +510,8 @@ impl ReasonNetworkMcp {
             name: None,
             // Where its Claude Code keeps the registry that names it: ours, which the daemon may not share.
             claude_dir: claude_dir_of(agent),
+            // Its pushes are attempts until the session confirms them with `acknowledge_delivery`, where it can.
+            enqueue_ack: self.confirms(agent),
         };
         self.link.register(reg).await?;
         Ok(key)
@@ -482,7 +553,7 @@ impl ReasonNetworkMcp {
     }
 
     async fn on_event(&self, ev: Event) {
-        let Event::Deliver { key, ids, text } = ev;
+        let Event::Deliver { key, ids, text, enqueue_ack } = ev;
         // No inbox to put it in: the daemon takes it back, and doesn't push here again until there is one. Off this
         // task, which every push goes through: an older daemon doesn't know the request (its answer is a timeout).
         let Some(sock) = self.claude() else {
@@ -493,12 +564,24 @@ impl ReasonNetworkMcp {
             return;
         };
         match tokio::task::spawn_blocking(move || agent::post_to_claude(&sock, &text)).await {
+            // The daemon waits for the session to confirm this push itself (`acknowledge_delivery`): the write is
+            // an attempt. Any other daemon (an older one) takes the write for the delivery, as before.
+            Ok(Ok(())) if enqueue_ack => {}
             Ok(Ok(())) => {
                 let _ = self.link.call::<Value>(Request::Delivered { key, ids }).await;
             }
             Ok(Err(e)) => eprintln!("reason-network: delivering to Claude Code: {e}"),
             Err(e) => eprintln!("reason-network: delivering to Claude Code: {e}"),
         }
+    }
+}
+
+/// Whether a session is shown `tool`: one that `confirms` its pushes itself, or has its messages `pushed` into it.
+fn shown(tool: &str, confirms: bool, pushed: bool) -> bool {
+    match tool {
+        ACK_TOOL => confirms,
+        "check_inbox" => confirms || !pushed,
+        _ => true,
     }
 }
 
@@ -548,6 +631,46 @@ fn claude_dir_of(agent: &str) -> Option<String> {
     (agent == agent::CLAUDE_CODE).then(|| crate::paths::claude_dir().to_string_lossy().into_owned())
 }
 
+/// Claude Code's server as [`run`] builds it, for tests that join it to a daemon.
+#[cfg(all(test, unix))]
+impl ReasonNetworkMcp {
+    /// One whose daemon is `link` and whose session's inbox is `inbox`, in a Claude Code whose user's settings are the
+    /// file `settings`.
+    pub(crate) fn for_claude_code(link: Arc<Link>, inbox: ClaudeSocket, settings: &std::path::Path) -> Self {
+        ReasonNetworkMcp {
+            link,
+            env_agent: Some(agent::CLAUDE_CODE),
+            claude: Arc::new(Mutex::new(Some(Arc::new(inbox)))),
+            client_agent: Default::default(),
+            hooks_linked: Default::default(),
+            ack_allowed: claude::allows_in(settings, &[], ACK_TOOL),
+            tool_router: ReasonNetworkMcp::tool_router(),
+        }
+    }
+
+    /// Registers conversation `id`, as the server does on its own a moment after it starts. Returns its key.
+    pub(crate) async fn register_conversation(&self, id: &str) -> Result<String> {
+        self.session(agent::CLAUDE_CODE, Some(id.to_string())).await
+    }
+
+    /// Takes a push from the daemon.
+    pub(crate) async fn take(&self, ev: Event) {
+        self.on_event(ev).await
+    }
+
+    /// What the `acknowledge_delivery` tool does with `ids`.
+    pub(crate) async fn acknowledge_pushed(&self, key: &str, ids: Vec<String>) -> Result<()> {
+        self.acknowledge(key, ids).await
+    }
+
+    /// The tools Claude Code is shown, and the instructions it is given.
+    pub(crate) fn shown_to_claude_code(&self) -> (Vec<String>, String) {
+        let (confirms, pushed) = (self.confirms(agent::CLAUDE_CODE), self.pushed(agent::CLAUDE_CODE));
+        let tools = self.tool_router.list_all().into_iter().map(|t| t.name.to_string());
+        (tools.filter(|t| shown(t, confirms, pushed)).collect(), instructions(confirms))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -568,10 +691,94 @@ mod tests {
 
     #[test]
     fn instructions_carry_the_skills_rules() {
-        let text = super::instructions();
+        let text = super::instructions(false);
         assert!(text.contains("- Message only when") && text.contains("say briefly if you can't."), "{text}");
         assert!(text.contains("- One task per session:") && text.contains("`person/session@machine`"), "{text}");
         assert!(text.contains("- If the session you'd give a new task to is on another one (a `doing:`"), "{text}");
         assert!(text.contains("Reply to a message's `from` as given."), "{text}");
+    }
+
+    /// What our server does with a push once it has written it into Claude Code's inbox: to a daemon that waits for
+    /// the session to confirm it, nothing; to any other (an older one, whose event doesn't say), `delivered`, as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_into_claude_code_is_the_delivery_unless_the_daemon_waits_for_the_session_to_confirm_it() {
+        use super::*;
+        use std::io::Read;
+        for (event, waits) in [
+            (r#"{"event":"deliver","key":"claude-code:a","ids":["01M"],"text":"hello"}"#, false),
+            (r#"{"event":"deliver","key":"claude-code:a","ids":["01M"],"text":"hello","enqueue_ack":true}"#, true),
+        ] {
+            let dir = std::env::temp_dir().join(format!("rn-mcp-{}", ulid::Ulid::generate()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("s");
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let posted = tokio::task::spawn_blocking(move || {
+                let mut text = String::new();
+                listener.accept().unwrap().0.read_to_string(&mut text).unwrap();
+                text
+            });
+            let (link, mut sent, answer) = Link::fake().await;
+            let server = ReasonNetworkMcp {
+                link,
+                env_agent: Some(agent::CLAUDE_CODE),
+                claude: Arc::new(Mutex::new(Some(Arc::new(ClaudeSocket { path, token: None })))),
+                client_agent: Default::default(),
+                hooks_linked: Default::default(),
+                ack_allowed: waits,
+                tool_router: ReasonNetworkMcp::tool_router(),
+            };
+            let event: Event = serde_json::from_str(event).unwrap();
+            let pushing = tokio::spawn(async move { server.on_event(event).await });
+            assert!(posted.await.unwrap().contains("hello"));
+            let _ = std::fs::remove_dir_all(dir);
+            if waits {
+                pushing.await.unwrap();
+                assert!(sent.try_recv().is_err(), "the session confirms it, not the write");
+                continue;
+            }
+            let line = tokio::time::timeout(Duration::from_secs(10), sent.recv()).await.unwrap().unwrap();
+            let said: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                (&said["op"], &said["key"], &said["ids"][0]),
+                (&"delivered".into(), &"claude-code:a".into(), &"01M".into())
+            );
+            answer(&serde_json::to_string(&Reply::ok(said["id"].as_u64().unwrap(), Value::Null)).unwrap());
+            pushing.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn only_a_claude_code_session_whose_settings_allow_it_is_told_to_confirm_its_pushes_and_shown_the_tool() {
+        use super::{ACK_RULE, ACK_TOOL, ReasonNetworkMcp, instructions, shown};
+        let claude = crate::agent::CLAUDE_CODE;
+        assert!(ReasonNetworkMcp::tool_router().list_all().iter().any(|t| t.name == ACK_TOOL));
+        let server = |ack_allowed| ReasonNetworkMcp {
+            link: crate::client::Link::existing(),
+            env_agent: None,
+            claude: Default::default(),
+            client_agent: Default::default(),
+            hooks_linked: Default::default(),
+            ack_allowed,
+            tool_router: ReasonNetworkMcp::tool_router(),
+        };
+        // As on main: no rule about it, no tool for it, and no check_inbox where messages are pushed.
+        let main = instructions(false);
+        assert!(!main.contains(ACK_TOOL));
+        assert_eq!(instructions(true), format!("{main}\n{ACK_RULE}"));
+        assert!(ACK_RULE.contains(ACK_TOOL));
+        for agent in [claude, "codex", "hermes", "antigravity", "gemini", "cursor", "agent"] {
+            assert!(!server(false).confirms(agent), "{agent}: its settings don't allow the tool");
+            assert_eq!(server(true).confirms(agent), agent == claude, "{agent}");
+        }
+        for pushed in [true, false] {
+            assert!(!shown(ACK_TOOL, false, pushed));
+            assert_eq!(shown("check_inbox", false, pushed), !pushed);
+            // A push it never confirms waits in its inbox: it keeps the tool that reads it.
+            assert!(shown(ACK_TOOL, true, pushed) && shown("check_inbox", true, pushed));
+            for confirms in [true, false] {
+                assert!(shown("send_message", confirms, pushed) && shown("list_team", confirms, pushed));
+            }
+        }
     }
 }

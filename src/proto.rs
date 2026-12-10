@@ -57,6 +57,11 @@ pub struct SessionReg {
     /// names it. The daemon may run with another's (one started by another profile, or by no Claude at all).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_dir: Option<String>,
+    /// The session itself confirms mail pushed into it, with [`Request::Enqueued`]: until then a push is an attempt,
+    /// and the mail stays unread. Only Claude Code's MCP server sets it (and the daemon only heeds it from one).
+    /// Without it (older clients, every other adapter) a push is confirmed with [`Request::Delivered`], as it always was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enqueue_ack: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +176,13 @@ pub enum Request {
     },
     /// The client injected these messages into its agent's conversation.
     Delivered {
+        key: String,
+        ids: Vec<String>,
+    },
+    /// The session has these pushed messages in its conversation (see [`SessionReg::enqueue_ack`]): they are read.
+    /// Only for mail the daemon pushed into this very session: any other id is refused and changes nothing. An older
+    /// daemon doesn't know the request: [`Registered::enqueue_ack`] says whether this one does.
+    Enqueued {
         key: String,
         ids: Vec<String>,
     },
@@ -348,8 +360,16 @@ pub fn error_code(error: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    /// Inject `text` into the conversation of session `key`, then acknowledge with [`Request::Delivered`].
-    Deliver { key: String, ids: Vec<String>, text: String },
+    /// Inject `text` into the conversation of session `key`, then acknowledge with [`Request::Delivered`]. With
+    /// `enqueue_ack` (only to a session that asked, see [`SessionReg::enqueue_ack`]) the injection is an attempt and
+    /// nothing is acknowledged for it: the session confirms it itself, with [`Request::Enqueued`].
+    Deliver {
+        key: String,
+        ids: Vec<String>,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        enqueue_ack: bool,
+    },
 }
 
 /// A person's answer in an `ask_user` pop-up about a teammate's request, signed by the machine they gave it on: it
@@ -412,6 +432,10 @@ pub struct Registered {
     pub name: String,
     pub address: String,
     pub unread: u32,
+    /// The daemon waits for this session's [`Request::Enqueued`] before a push into it is read, as it asked (see
+    /// [`SessionReg::enqueue_ack`]). An older daemon leaves it out: there a push is confirmed with `Delivered`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enqueue_ack: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -588,6 +612,34 @@ mod tests {
         // Without one, nothing new goes to an older daemon.
         let v = serde_json::to_value(Request::Hook(HookCall { codex_home: None, ..h })).unwrap();
         assert!(v.get("codex_home").is_none());
+    }
+
+    #[test]
+    fn the_enqueue_acknowledgement_is_on_the_wire_only_where_a_registration_asked_for_it() {
+        use serde_json::{from_str, json, to_string, to_value};
+        // What clients from before it send is read as it was, and what they are sent is the same bytes.
+        let old =
+            json!({"op": "register", "session": {"key": "hermes:a", "agent": "hermes", "cwd": "/w", "tier": "push"}});
+        let Request::Register { session } = serde_json::from_value(old.clone()).unwrap() else {
+            panic!("a registration")
+        };
+        assert!(!session.enqueue_ack);
+        assert!(to_value(&session).unwrap().get("enqueue_ack").is_none());
+        let push =
+            |enqueue_ack| Event::Deliver { key: "k".into(), ids: vec!["m".into()], text: "t".into(), enqueue_ack };
+        let plain = r#"{"event":"deliver","key":"k","ids":["m"],"text":"t"}"#;
+        assert_eq!(to_string(&push(false)).unwrap(), plain);
+        let Event::Deliver { enqueue_ack, .. } = from_str(plain).unwrap();
+        assert!(!enqueue_ack);
+        let registered =
+            |enqueue_ack| Registered { name: "a".into(), address: "alex/a".into(), unread: 0, enqueue_ack };
+        assert_eq!(to_string(&registered(false)).unwrap(), r#"{"name":"a","address":"alex/a","unread":0}"#);
+        // Asked for, each says so.
+        assert_eq!(to_value(SessionReg { enqueue_ack: true, ..session }).unwrap()["enqueue_ack"], true);
+        assert_eq!(to_value(push(true)).unwrap()["enqueue_ack"], true);
+        assert_eq!(to_value(registered(true)).unwrap()["enqueue_ack"], true);
+        let confirm = to_value(Request::Enqueued { key: "claude-code:a".into(), ids: vec!["m".into()] }).unwrap();
+        assert_eq!(confirm, json!({"op": "enqueued", "key": "claude-code:a", "ids": ["m"]}));
     }
 
     #[test]

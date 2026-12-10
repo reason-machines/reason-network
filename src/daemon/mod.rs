@@ -201,6 +201,13 @@ struct Live {
     stop_gen: u64,
     /// Its MCP connection pushes into it (it registered as `push`, knowing the agent's inbox). Claude Code's only.
     mcp_push: bool,
+    /// Mail pushed into it while it confirms its pushes itself ([`SessionReg::enqueue_ack`]), by message id. It may
+    /// confirm these and no others.
+    pushed: HashMap<String, mail::Pushed>,
+    /// It left a push unconfirmed as often as it gets (three times at a pause, or once where nothing says whether it
+    /// paused): it is not asked to confirm what is pushed into it (a write is the delivery) until it confirms one or
+    /// registers again.
+    ack_missed: bool,
     /// One of the person's own mailboxes: `terminal`, or a name they gave with `listen --as`. Kept for good.
     mailbox: bool,
     /// It could be reached beyond its own hooks: an MCP server connected for it or attached a call to it, a push channel
@@ -476,6 +483,10 @@ impl Daemon {
                 if let Some(l) = g.live.get_mut(&key) {
                     l.retry = None;
                 }
+                Value::Null
+            }
+            Request::Enqueued { key, ids } => {
+                self.enqueued(conn, &key, &ids)?;
                 Value::Null
             }
             Request::PushFailed { key, ids } => {
