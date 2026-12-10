@@ -15,7 +15,7 @@ use crate::{
     team::Signed,
     util,
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
 use std::{
     sync::Arc,
@@ -106,6 +106,38 @@ fn handoff_command(
     command
 }
 
+/// What goes to an agent's CLI in one command: the ids of the messages it carries, and their text.
+type Handoff = (Vec<String>, String);
+
+/// The most text one command to an agent's CLI carries, in bytes. It is one command-line argument, and Windows takes
+/// about 32,000 characters for a whole command line, half as many where the text is full of quotes (each needs a
+/// backslash).
+const HANDOFF_MAX: usize = if cfg!(windows) { 15_000 } else { 100_000 };
+
+const TOO_LONG_NOTE: &str = "queued: too long to hand to the session in one go; it is there when the session checks \
+                             its inbox";
+
+/// `msgs` as the texts that go to an agent's CLI (`agent` is its name), in order, as many messages in each as fit in
+/// `max` bytes. A message too long to go alone is left out: its hooks or its inbox show it.
+fn handoffs(msgs: &[Message], agent: &str, max: usize) -> Vec<Handoff> {
+    let text = |msgs: &[Message]| render::for_agent(msgs, Some(agent), false);
+    let carried = |msgs: &[Message]| -> Handoff { (msgs.iter().map(|m| m.id.clone()).collect(), text(msgs)) };
+    let mut out = Vec::new();
+    let mut next: Vec<Message> = Vec::new();
+    for m in msgs.iter().filter(|m| text(std::slice::from_ref(m)).len() <= max) {
+        next.push(m.clone());
+        if next.len() > 1 && text(&next).len() > max {
+            let last = next.pop();
+            out.push(carried(&next));
+            next = last.into_iter().collect();
+        }
+    }
+    if !next.is_empty() {
+        out.push(carried(&next));
+    }
+    out
+}
+
 /// A message to send to a teammate's machine now: where its result goes, the machine, its name, whether it is
 /// connected, and the message.
 type RemoteJob = (usize, EndpointId, String, bool, Message);
@@ -113,8 +145,23 @@ type RemoteJob = (usize, EndpointId, String, bool, Message);
 const UPGRADE: &str =
     "update Reason Network (with the Reason CLI, `reason update`): messages go between agent sessions now";
 
+/// The note for mail to a hosted assistant reached through Reason, as Reason's own `send_message` words it.
+const THROUGH_REASON: &str = "queued: this agent is connected through Reason and only sees it the next time it calls \
+                              check_inbox (or its wake webhook starts it); it hasn't read it yet";
+
 const LOOP_NOTE: &str = "refused: these two agents have exchanged a lot of messages in the last few minutes, which \
                          looks like a loop. Check with your user before continuing.";
+
+/// What a failure of this machine's own store or disk is marked with while it takes a teammate's message: not the
+/// message's fault, so the sender is asked to try again (see [`Daemon::receive_readdressed`]), not told it was refused.
+#[derive(Debug)]
+struct Unavailable;
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("couldn't store the message")
+    }
+}
 
 /// `codex queue`'s arguments for `thread`, up to its message flag.
 fn codex_queue(thread: &str) -> Vec<String> {
@@ -525,6 +572,11 @@ impl Daemon {
         if !wake {
             return ("queued".into(), "queued as FYI: it reads it at its next natural pause".into());
         }
+        // The waits on it are the relay's, which only hand the mail to Reason's inbox for the assistant. Only the
+        // relay's sessions (see `Live::relayed`): a Reason session's mail still goes out below.
+        if l.relayed() {
+            return ("queued".into(), THROUGH_REASON.into());
+        }
         if g.polling.get(key).is_some_and(|n| *n > 0) {
             return ("delivered".into(), "delivered: the session was waiting for messages".into());
         }
@@ -586,10 +638,15 @@ impl Daemon {
                 ("pushed".into(), "accepted by the delivery adapter; waiting for its handoff acknowledgment".into())
             }
             Channel::Command(bin, args, codex_home) => {
-                for id in &ids {
+                // One command line carries only so much: a long batch goes in several commands, in order.
+                let batches = handoffs(&msgs, bin, HANDOFF_MAX);
+                if batches.is_empty() {
+                    return ("queued".into(), TOO_LONG_NOTE.into());
+                }
+                for id in batches.iter().flat_map(|(ids, _)| ids) {
                     g.in_flight.insert(id.clone(), Instant::now());
                 }
-                self.send_with(bin, args, codex_home, key.to_string(), ids, text);
+                self.send_with(bin, args, codex_home, key.to_string(), batches);
                 (
                     "pushed".into(),
                     format!(
@@ -637,12 +694,14 @@ impl Daemon {
         let Some((r, (thread, codex_home))) = resumable.filter(|_| self.agent_bin("codex").is_some()) else {
             return ("queued".into(), offline_note(r, now));
         };
-        let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
-        for id in &ids {
+        let batches = handoffs(&msgs, &r.agent, HANDOFF_MAX);
+        if batches.is_empty() {
+            return ("queued".into(), offline_note(Some(r), now));
+        }
+        for id in batches.iter().flat_map(|(ids, _)| ids) {
             g.in_flight.insert(id.clone(), Instant::now());
         }
-        let text = render::for_agent(&msgs, Some(&r.agent), false);
-        self.send_with("codex", codex_queue(&thread), codex_home, r.key.clone(), ids, text);
+        self.send_with("codex", codex_queue(&thread), codex_home, r.key.clone(), batches);
         let seen = util::ago(r.last_seen, now);
         (
             "pushed".into(),
@@ -765,31 +824,40 @@ impl Daemon {
         }
     }
 
-    /// Hands `text` to the agent's own CLI (`args` end with its message flag), against `codex_home` if set.
+    /// Hands `batches` one after another to the agent's own CLI (`args` end with its message flag), against `codex_home`
+    /// if set. When one fails, the rest are given up with it: see `handed`.
     fn send_with(
         self: &Arc<Self>,
         bin: &'static str,
         args: Vec<String>,
         codex_home: Option<String>,
         key: String,
-        ids: Vec<String>,
-        text: String,
+        batches: Vec<Handoff>,
     ) {
         let this = self.clone();
         tokio::spawn(async move {
-            let run = async {
-                let program =
-                    this.agent_bin(bin).map(|b| agent::command_at(&b)).ok_or_else(|| format!("{bin} not found"))?;
-                let out = handoff_command(program, &args, &text, codex_home.as_deref()).output();
-                match tokio::time::timeout(Duration::from_secs(30), out).await {
-                    Ok(Ok(o)) if o.status.success() => Ok(()),
-                    Ok(Ok(o)) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(_) => Err("timed out".into()),
+            let mut rest = batches.into_iter();
+            while let Some((ids, text)) = rest.next() {
+                let run = async {
+                    let program =
+                        this.agent_bin(bin).map(|b| agent::command_at(&b)).ok_or_else(|| format!("{bin} not found"))?;
+                    let out = handoff_command(program, &args, &text, codex_home.as_deref()).output();
+                    match tokio::time::timeout(Duration::from_secs(30), out).await {
+                        Ok(Ok(o)) if o.status.success() => Ok(()),
+                        Ok(Ok(o)) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("timed out".into()),
+                    }
+                };
+                let res: std::result::Result<(), String> = run.await;
+                if res.is_err() {
+                    // Once, with all that is left: `handed` backs off a Reason session each time it is told of a failure.
+                    let left: Vec<String> = ids.into_iter().chain(rest.flat_map(|(ids, _)| ids)).collect();
+                    this.handed(bin, &key, &left, res);
+                    return;
                 }
-            };
-            let res = run.await;
-            this.handed(bin, &key, &ids, res);
+                this.handed(bin, &key, &ids, res);
+            }
         });
     }
 
@@ -858,7 +926,14 @@ impl Daemon {
         msg: Message,
     ) -> Result<(String, String, Option<String>)> {
         let mut to = None;
-        let (state, note) = self.receive_to(peer, msg, &mut to)?;
+        let (state, note) = match self.receive_to(peer, msg, &mut to) {
+            // Its own store or disk failed (full, locked, gone): the sender keeps the message for another try.
+            Err(e) if e.is::<Unavailable>() => {
+                log(&format!("couldn't take a message from {}: {e:#}", peer.fmt_short()));
+                ("retry".into(), format!("queued: {} can't store it right now; retrying later", self.machine))
+            }
+            taken => taken?,
+        };
         Ok((state, note, to))
     }
 
@@ -916,7 +991,7 @@ impl Daemon {
             let mut g = self.inner.lock().unwrap();
             self.prune(&mut g);
             // Sent again (word that it was taken got lost on the way): where it went then, not where its name leads now.
-            if let Some(had) = g.store.message(&msg.id)? {
+            if let Some(had) = g.store.message(&msg.id).context(Unavailable)? {
                 if render::without_machine(&had.from) == msg.from && had.to != asked {
                     *to = Some(had.to);
                 }
@@ -931,7 +1006,7 @@ impl Daemon {
                 }
                 _ => name,
             };
-            let remembered = if key.is_none() { g.store.session_by_name(&name)? } else { None };
+            let remembered = if key.is_none() { g.store.session_by_name(&name).context(Unavailable)? } else { None };
             // To the default name an offline session went by before its title named it: at its name now.
             let name = match remembered.as_ref() {
                 Some(r) if r.name != name => {
@@ -953,7 +1028,8 @@ impl Daemon {
             // Files take room here: past the quota, the sender's machine keeps the message and tries again later.
             let bytes = files::size(&msg.files);
             if bytes > 0 {
-                let (kept, from_sender) = (g.store.files_kept()?, g.store.files_kept_from(&sender)?);
+                let kept = g.store.files_kept().context(Unavailable)?;
+                let from_sender = g.store.files_kept_from(&sender).context(Unavailable)?;
                 if let Err(why) = g.quota.admit(&sender, bytes, kept, from_sender, Instant::now()) {
                     return Ok((
                         "retry".into(),
@@ -976,9 +1052,9 @@ impl Daemon {
             // A held message's files are saved only once the person approves it.
             let held = policy == Policy::Hold;
             // Held for a session whose name is kept, it is that session's: it goes when the session does.
-            let kept = held && g.store.session_by_name(name)?.is_some_and(|r| r.kept());
+            let kept = held && g.store.session_by_name(name).context(Unavailable)?.is_some_and(|r| r.kept());
             // Counted once, when it is new here; a held one once approved.
-            if g.store.insert(&mut msg, held)? && !held {
+            if g.store.insert(&mut msg, held).context(Unavailable)? && !held {
                 self.record_remote_received(&msg);
                 let _ = g.store.count(util::now_ms(), Counted::Received);
             }
@@ -1497,6 +1573,27 @@ mod tests {
         assert_eq!(default.as_std().get_envs().count(), 0);
     }
 
+    #[test]
+    fn a_handoff_is_cut_into_texts_that_each_fit_and_leaves_out_a_message_that_cant() {
+        let msg = |body: usize| from_bob("alex/api", "x".repeat(body), Vec::new());
+        let (a, b, huge, c, d) = (msg(400), msg(400), msg(5000), msg(400), msg(400));
+        let text = |msgs: &[&Message]| {
+            render::for_agent(&msgs.iter().map(|m| (*m).clone()).collect::<Vec<_>>(), Some("codex"), false)
+        };
+        // Room for two of them, not three.
+        let max = text(&[&a, &b]).len();
+        let all = [a.clone(), b.clone(), huge.clone(), c.clone(), d.clone()];
+        let got = handoffs(&all, "codex", max);
+        let ids = |msgs: &[&Message]| msgs.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(got.iter().map(|(ids, _)| ids.clone()).collect::<Vec<_>>(), [ids(&[&a, &b]), ids(&[&c, &d])]);
+        assert!(got.iter().all(|(_, t)| t.len() <= max));
+        assert_eq!(got[0].1, text(&[&a, &b]));
+        assert_eq!(got[1].1, text(&[&c, &d]));
+        // All in one when it fits, and nothing to hand over when no message does.
+        assert_eq!(handoffs(&all[..2], "codex", 1 << 20).len(), 1);
+        assert!(handoffs(&[huge], "codex", max).is_empty());
+    }
+
     #[tokio::test]
     async fn an_offline_codex_thread_seen_within_a_day_takes_wake_mail_through_codex_queue_in_its_home() {
         let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
@@ -1639,6 +1736,139 @@ mod tests {
         assert!(!failed());
     }
 
+    /// A hook the Reason CLI's relay sends for a hosted assistant it carries (an app connected through Reason), or,
+    /// with `through_reason` false, one of the same agent running here.
+    fn app_hook(id: &str, event: &str, through_reason: bool) -> HookCall {
+        HookCall { through_reason: Some(through_reason), agent: "grok".into(), ..codex_hook(id, event, None) }
+    }
+
+    #[tokio::test]
+    async fn wake_mail_to_an_app_connected_through_reason_is_queued_while_the_relay_waits_and_reaches_that_wait() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:s"), crate::git::GitInfo::default()).unwrap();
+        // The relay's session for the app, and the same agent in a session of its own: each waits in `check_inbox`.
+        for (id, through_reason) in [("app", true), ("own", false)] {
+            let to = d.hook(app_hook(id, "start", through_reason)).await.unwrap().address.unwrap();
+            let key = format!("grok:{id}");
+            let waiting = tokio::spawn({
+                let (d, key) = (d.clone(), key.clone());
+                async move { d.inbox(key, 5, false).await.unwrap() }
+            });
+            for _ in 0..500 {
+                if d.inner.lock().unwrap().polling.get(&key).is_some_and(|n| *n > 0) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let res = d.send("codex:s".into(), &to, "are you there?", None, true, false, None, Vec::new());
+            let sent = res.await.unwrap().recipients.remove(0);
+            if through_reason {
+                // The wait is the relay's: the app hasn't seen it, and its sender is told so.
+                assert_eq!((sent.state.as_str(), sent.note.as_str()), ("queued", THROUGH_REASON), "{id}");
+            } else {
+                assert_eq!(sent.state, "delivered", "{id}: {}", sent.note);
+            }
+            // Either way the wait gets it, at once: the relay hands it on to Reason's inbox for the app.
+            let t0 = std::time::Instant::now();
+            let got: Vec<String> = waiting.await.unwrap().messages.into_iter().map(|m| m.body).collect();
+            assert_eq!(got, ["are you there?"], "{id}");
+            assert!(t0.elapsed() < Duration::from_secs(2), "{id}");
+            assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty(), "{id}");
+            // Between the relay's waits too, and after its later hooks: queued for its next `check_inbox`.
+            d.hook(app_hook(id, "stop", through_reason)).await.unwrap();
+            let res = d.send("codex:s".into(), &to, "and now?", None, true, false, None, Vec::new());
+            let later = res.await.unwrap().recipients.remove(0);
+            assert_eq!(later.state, "queued", "{id}: {}", later.note);
+            assert_eq!(later.note == THROUGH_REASON, through_reason, "{id}: {}", later.note);
+            assert_eq!(d.inbox(key, 0, false).await.unwrap().messages.len(), 1, "{id}");
+            // FYI mail reads as it does for any session.
+            let res = d.send("codex:s".into(), &to, "fyi", None, false, false, None, Vec::new());
+            let fyi = res.await.unwrap().recipients.remove(0);
+            assert!(fyi.state == "queued" && fyi.note.starts_with("queued as FYI"), "{id}: {}", fyi.note);
+        }
+    }
+
+    /// A fake `reason` for `d` to run: it records each command's arguments in a file of its own in the folder returned.
+    #[cfg(unix)]
+    fn fake_reason(d: &Daemon) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("reason-network-fake-reason-{}", Ulid::generate()));
+        let log = dir.join("commands");
+        std::fs::create_dir_all(&log).unwrap();
+        let bin = dir.join("reason");
+        std::fs::write(&bin, format!("#!/bin/sh\nprintf '%s' \"$*\" > '{}/'$$\n", log.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        d.fake_bins.lock().unwrap().insert("reason", bin);
+        log
+    }
+
+    /// The `reason session send` commands the fake recorded in `log`, once every one started has finished.
+    #[cfg(unix)]
+    async fn reason_sent(d: &Daemon, log: &std::path::Path) -> Vec<String> {
+        for _ in 0..1000 {
+            if d.inner.lock().unwrap().in_flight.is_empty() {
+                return std::fs::read_dir(log)
+                    .unwrap()
+                    .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+                    .collect();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("reason session send never finished");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wake_mail_to_a_reason_session_is_still_sent_into_it() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let log = fake_reason(&d);
+        d.register(Some(1), codex("codex:s"), crate::git::GitInfo::default()).unwrap();
+        // As the sync with `reason session list` registers one: without a connection, to push into.
+        let reg = SessionReg {
+            agent: "reason".into(),
+            agent_session_id: Some("r1".into()),
+            tier: Tier::Push,
+            cwd: "~".into(),
+            ..codex("reason:r1")
+        };
+        let to = d.register(None, reg, crate::git::GitInfo::default()).unwrap().address;
+        // It carries the flag an app connected through Reason has, and is not one.
+        {
+            let mut g = d.inner.lock().unwrap();
+            let l = g.live.get_mut("reason:r1").unwrap();
+            assert_eq!(l.through_reason, Some(true));
+            // Seen in that list just now, which keeps it.
+            l.last_hook = Some(util::now_ms());
+        }
+        let res = d.send("codex:s".into(), &to, "review this", None, true, false, None, Vec::new());
+        let sent = res.await.unwrap().recipients.remove(0);
+        assert!(sent.state == "pushed" && sent.note.starts_with("queued into the Reason session"), "{}", sent.note);
+        let commands = reason_sent(&d, &log).await;
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert!(commands[0].starts_with("session send r1 --message "), "{commands:?}");
+        assert!(commands[0].contains("review this"), "{commands:?}");
+        assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty());
+        // Mail a failed push left behind goes out the same way, when its sync sends it again.
+        let wait = Duration::from_secs(60);
+        d.inner.lock().unwrap().live.get_mut("reason:r1").unwrap().retry = Some((Instant::now() + wait, wait));
+        let res = d.send("codex:s".into(), &to, "left behind", None, true, false, None, Vec::new());
+        let held = res.await.unwrap().recipients.remove(0);
+        assert!(held.state == "queued" && held.note.starts_with("queued: Reason didn't take"), "{}", held.note);
+        let state = {
+            let mut g = d.inner.lock().unwrap();
+            g.live.get_mut("reason:r1").unwrap().retry = None;
+            let waiting = g.pending(&to).unwrap();
+            assert_eq!(waiting.len(), 1);
+            d.deliver(&mut g, "reason:r1", waiting, true).0
+        };
+        assert_eq!(state, "pushed");
+        let commands = reason_sent(&d, &log).await;
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert!(commands.iter().any(|c| c.contains("left behind")), "{commands:?}");
+        assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(log.parent().unwrap());
+    }
+
     /// A fake `codex` for `d` to run: it records each command, as `CODEX_HOME|arguments`, in a file of its own in the
     /// folder returned, and fails if `fails`, as `codex queue` does when it can't reach an app-server.
     #[cfg(unix)]
@@ -1699,6 +1929,48 @@ mod tests {
         // Taken: read, and the turn it starts doesn't show it again.
         assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty());
         assert_eq!(d.hook(codex_hook("t1", "start", Some("/work/.codex-b"))).await.unwrap().text, None);
+        let _ = std::fs::remove_dir_all(log.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mail_too_long_for_one_codex_queue_command_goes_in_several_or_waits_for_the_hooks() {
+        let (d, _, _) = with_teammate();
+        let log = fake_codex(&d, false);
+        d.hook(codex_hook("t1", "start", None)).await.unwrap();
+        let name = gone(&d, "codex:t1", HOUR);
+        let to = d.addr(&name);
+        let wake = |body: String| {
+            let mut m = from_bob(&to, body, Vec::new());
+            m.wake = true;
+            m
+        };
+        let hand = |msgs: Vec<Message>| {
+            let mut g = d.inner.lock().unwrap();
+            let r = g.store.session_by_name(&name).unwrap().unwrap();
+            for m in &msgs {
+                g.store.insert(&mut m.clone(), false).unwrap();
+            }
+            d.deliver_offline(&mut g, Some(&r), msgs, true)
+        };
+        // Four messages that fit a command each, not two together, and that no command line takes all at once: four
+        // commands, a message in each, and all taken.
+        let each = HANDOFF_MAX * 6 / 10;
+        let digits = ["1", "2", "3", "4"];
+        let (state, _) = hand(digits.iter().map(|digit| wake(digit.repeat(each))).collect());
+        assert_eq!(state, "pushed");
+        let queued = codex_queued(&d, &log, "t1").await;
+        assert_eq!(queued.len(), 4, "{:?}", queued.iter().map(String::len).collect::<Vec<_>>());
+        assert!(queued.iter().all(|q| q.len() <= "default|".len() + HANDOFF_MAX));
+        for digit in digits {
+            assert_eq!(queued.iter().filter(|q| q.contains(&digit.repeat(each))).count(), 1);
+        }
+        assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty());
+        // One too long for any command: nothing runs for it, and it waits, unread, for the hooks of the turn.
+        let (state, note) = hand(vec![wake("5".repeat(HANDOFF_MAX + 1))]);
+        assert!(state == "queued" && note.starts_with("queued: last seen 1h ago"), "{state}: {note}");
+        assert_eq!(codex_queued(&d, &log, "t1").await.len(), 4);
+        assert_eq!(d.inner.lock().unwrap().store.unread(&to).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(log.parent().unwrap());
     }
 
@@ -2343,5 +2615,39 @@ mod tests {
         assert_eq!(state, "queued");
         let got = d.inner.lock().unwrap().store.unread(&to).unwrap();
         assert_eq!((got.len(), got[0].body.len(), got[0].files.len()), (1, MAX_BODY, MAX_FILES));
+    }
+
+    #[test]
+    fn a_message_this_machine_cant_store_is_asked_again_not_refused() {
+        let (d, db, home) = disk_daemon();
+        let bob = SecretKey::generate();
+        let mut team = TeamState::found("acme", &d.person, &d.machine, &d.key);
+        team.put_member(&d.key, bob.public(), "bob", "xps", true);
+        d.inner.lock().unwrap().team = Some(team);
+        let to = d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap().address;
+        let unread = || d.inner.lock().unwrap().store.unread(&to).unwrap().len();
+
+        // A file where the inbox folder should be, as a full or a locked disk would leave it: the files can't be saved.
+        std::fs::write(home.join("inbox"), "").unwrap();
+        let file = Attachment { name: "a.md".into(), content: "x".into(), path: None };
+        let msg = from_bob(&to, "the logs".into(), vec![file]);
+        let (state, note) = d.receive(bob.public(), msg.clone()).unwrap();
+        assert_eq!(state, "retry", "{note}");
+        assert!(note.contains("retrying later"), "{note}");
+        assert_eq!(unread(), 0);
+        // The sender's machine keeps it and sends it again, as it does at its next flush: taken once the disk works.
+        std::fs::remove_file(home.join("inbox")).unwrap();
+        assert_eq!(d.receive(bob.public(), msg).unwrap().0, "queued");
+        assert_eq!(unread(), 1);
+
+        // The same when the database fails, whatever the message carries.
+        db.execute_batch("ALTER TABLE messages RENAME TO messages_away").unwrap();
+        let text = from_bob(&to, "the logs, again".into(), Vec::new());
+        assert_eq!(d.receive(bob.public(), text.clone()).unwrap().0, "retry");
+        db.execute_batch("ALTER TABLE messages_away RENAME TO messages").unwrap();
+        assert_eq!(d.receive(bob.public(), text).unwrap().0, "queued");
+        assert_eq!(unread(), 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(home);
     }
 }
