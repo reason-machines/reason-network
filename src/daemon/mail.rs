@@ -36,12 +36,16 @@ const IN_FLIGHT_TTL: Duration = Duration::from_secs(90);
 /// How often a message is pushed into a session that confirms its pushes itself ([`SessionReg::enqueue_ack`]) and
 /// has yet to confirm this one: once, and twice more at most, each only once the daemon knows the session was at a
 /// pause for [`ENQUEUE_RETRY`] since the last (see [`Daemon::push_again`]). Then it is left unread for the session's
-/// hooks and `check_inbox`, and nothing is pushed into the session until it confirms a push or registers again.
+/// hooks and `check_inbox`, and later mail is pushed into the session as into one that confirms nothing (once, read on
+/// the write) until it confirms a push or registers again. The same where nothing says whether the session paused:
+/// there one unconfirmed push is as often as it gets. A push that was not made (see [`Daemon::not_pushed`]) is not
+/// counted.
 const ENQUEUE_ATTEMPTS: u8 = 3;
 /// How long such a session has to confirm a push, at a pause, before it is pushed again: a little less than the push
 /// is in flight, so what becomes of it is decided before the session's hooks could show it as well.
 const ENQUEUE_RETRY: Duration = Duration::from_secs(IN_FLIGHT_TTL.as_secs() - 5);
-/// In [`Pushed::times`]: pushed [`ENQUEUE_ATTEMPTS`] times and given up on. Never pushed again.
+/// In [`Pushed::times`]: pushed as often as it gets ([`ENQUEUE_ATTEMPTS`] times, or once where nothing says whether
+/// the session paused) and given up on. Never pushed again.
 const GAVE_UP: u8 = u8::MAX;
 /// Where the store keeps what [`Pushed`] says of a message, by its id, for as long as the message is unread: a daemon
 /// that restarts still knows what it pushed, how often, and into which session (see [`kept_push`]).
@@ -687,9 +691,7 @@ impl Daemon {
             // These adapters take Deliver events on this connection. Codex and Reason still
             // use their native channels below, even when their MCP client registers as push.
             (Tier::Push, Some(conn), _)
-                if l.mcp_push
-                    && !l.ack_missed
-                    && matches!(l.reg.agent.as_str(), agent::CLAUDE_CODE | "hermes" | "antigravity") =>
+                if l.mcp_push && matches!(l.reg.agent.as_str(), agent::CLAUDE_CODE | "hermes" | "antigravity") =>
             {
                 Channel::ClaudeSocket(conn)
             }
@@ -701,7 +703,7 @@ impl Daemon {
             (Tier::Push, _, Some(id)) if l.reg.agent == "reason" && has("reason") => {
                 Channel::Command("reason", vec!["session".into(), "send".into(), id.clone(), "--message".into()], None)
             }
-            (Tier::Push, _, id) if l.reg.agent == agent::CLAUDE_CODE && !l.push_failed && !l.ack_missed => {
+            (Tier::Push, _, id) if l.reg.agent == agent::CLAUDE_CODE && !l.push_failed => {
                 match claude::socket_for(id.as_deref(), l.reg.pid) {
                     Some(sock) => Channel::ClaudeDirect(sock),
                     None => Channel::Pull,
@@ -714,8 +716,9 @@ impl Daemon {
         let cli = matches!(channel, Channel::ClaudeDirect(_));
         let text = render::for_agent(&msgs, Some(&l.reg.agent), cli);
         let claude_session = l.reg.agent_session_id.clone();
-        // It confirms what is pushed into it itself: until it does, a push is an attempt, and is made again.
-        let confirms = l.reg.enqueue_ack;
+        // It confirms what is pushed into it itself: until it does, a push is an attempt, and is made again. Not once
+        // it left one unconfirmed as often as it gets: then a write is the delivery, as for a session that never asked.
+        let confirms = l.reg.enqueue_ack && !l.ack_missed;
         let text = if confirms { format!("{text}\n{}", ack_line(&ids)) } else { text };
         let hook_note = if matches!(l.reg.agent.as_str(), "opencode" | "pi") {
             "queued: delivered within seconds once the session is idle"
@@ -866,6 +869,7 @@ impl Daemon {
         }
         let mut g = self.inner.lock().unwrap();
         let _ = g.store.queue_again(ids);
+        self.not_pushed(&mut g, key, ids);
         for id in ids {
             g.in_flight.remove(id);
         }
@@ -885,16 +889,52 @@ impl Daemon {
         self.arrived.notify_waiters();
     }
 
+    /// The push of `ids` into session `key` that is in flight was not made after all (its server knew no inbox to put
+    /// it in, or the write failed): where it was counted as one the session has yet to confirm, it no longer is. The
+    /// mail is then its waiting mail as before this change, pushed when it next registers and not held back as
+    /// something it may have had. Call it before the ids leave flight: that is what tells this push from an earlier.
+    fn not_pushed(&self, g: &mut Inner, key: &str, ids: &[String]) {
+        let Inner { live, in_flight, store, .. } = g;
+        let Some(l) = live.get_mut(key) else { return };
+        for id in ids {
+            let Some(p) = l.pushed.get_mut(id).filter(|p| p.times != GAVE_UP && in_flight.get(id) == Some(&p.mark))
+            else {
+                continue;
+            };
+            p.times = p.times.saturating_sub(1);
+            if p.times == 0 {
+                l.pushed.remove(id);
+                let _ = store.delete_prefix(&format!("{PUSHED_KEY}{id}"));
+            } else {
+                let _ = store.set(&format!("{PUSHED_KEY}{id}"), &kept_push(p.at, p.times, key));
+            }
+        }
+    }
+
     /// Takes out of `msgs` what was pushed into session `key` before and isn't to be pushed now; whether any was. A
     /// message is pushed a second time only when the look that followed its push says so ([`Self::push_again`]):
     /// nothing else that hands a session its waiting mail (it registers again, renames itself, ends a `check_inbox`
     /// wait) pushes one twice. And one pushed as often as it gets ([`ENQUEUE_ATTEMPTS`]) and never confirmed is given
-    /// up on, which stops the pushes into the session, once: later mail for it takes its hooks or its inbox until it
-    /// confirms a push or registers again.
+    /// up on, once: the session is no longer asked to confirm, so later mail for it is pushed once and read on the
+    /// write, as into a session that never asked, until it confirms a push or registers again.
+    ///
+    /// A Claude Code session with no server of its own just now (Claude Code's registry listed it before its server
+    /// registered with a daemon that restarted, or its server is gone) is not written into by the daemon with what
+    /// its server pushed into it and it never confirmed, either: that waits unread for its server, or its inbox.
     fn pushed_before(&self, g: &mut Inner, key: &str, msgs: &mut Vec<Message>) -> bool {
         let Inner { live, store, .. } = g;
-        let Some(l) = live.get_mut(key).filter(|l| l.reg.enqueue_ack) else { return false };
-        let (before, missed) = (msgs.len(), l.ack_missed);
+        let Some(l) = live.get_mut(key) else { return false };
+        let before = msgs.len();
+        if !l.reg.enqueue_ack {
+            if l.conn.is_none() && l.reg.agent == agent::CLAUDE_CODE {
+                let kept = |id: &str| store.get(&format!("{PUSHED_KEY}{id}")).ok().flatten();
+                msgs.retain(|m| {
+                    !l.pushed.contains_key(&m.id) && kept(&m.id).and_then(|k| kept_push_for(&k, key)).is_none()
+                });
+            }
+            return msgs.len() < before;
+        }
+        let missed = l.ack_missed;
         msgs.retain(|m| match l.pushed.get_mut(&m.id) {
             Some(p) if p.times >= ENQUEUE_ATTEMPTS => {
                 if p.times != GAVE_UP {
@@ -1005,7 +1045,8 @@ impl Daemon {
     /// [`pause`]). Claude Code takes a push between tool calls, so a session in a turn may not have had it yet: it is
     /// not pushed to again however long the turn, and the mail stays in flight meanwhile, so its hooks don't show it a
     /// second time either. Where nothing says whether the session paused, the push is not made again at all: the mail
-    /// is left unread for the session's inbox and hooks.
+    /// is left unread for the session's inbox and hooks, and the session is given up on as after [`ENQUEUE_ATTEMPTS`]
+    /// (later mail is pushed once and read on the write) until it confirms a push or registers again.
     fn push_again(self: &Arc<Self>, g: &mut Inner, key: &str, pushes: &[(String, i64)]) -> Option<Duration> {
         let Inner { live, in_flight, store, .. } = &mut *g;
         let l = live.get_mut(key).filter(|l| l.reg.enqueue_ack)?;
@@ -1034,10 +1075,24 @@ impl Daemon {
         }
         let retry = ENQUEUE_RETRY.as_millis() as i64;
         let wait = match pause(l, pushed_at, now) {
-            // Not pushed again, and no longer looked at: it is there for its inbox and hooks.
+            // It has not had its time to confirm it yet (a daemon that restarted looks at once).
+            Pause::Unknown if (0..retry).contains(&(now - pushed_at)) => {
+                Duration::from_millis((retry - (now - pushed_at)).unsigned_abs())
+            }
+            // Not pushed again, and no longer looked at: it is there for its inbox and hooks. That is as often as it
+            // gets here, so the session is given up on as after [`ENQUEUE_ATTEMPTS`]: later mail is pushed into it as
+            // into one that confirms nothing, and none of it waits unread on a confirmation that may never come.
             Pause::Unknown => {
                 for m in &again {
                     in_flight.remove(&m.id);
+                    if let Some(p) = l.pushed.get_mut(&m.id) {
+                        (p.times, p.again) = (GAVE_UP, false);
+                        let _ = store.set(&format!("{PUSHED_KEY}{}", m.id), &kept_push(p.at, GAVE_UP, key));
+                    }
+                }
+                if !std::mem::replace(&mut l.ack_missed, true) {
+                    let who = self.logged(g, key);
+                    log(&format!("pushing to {who}: a push unconfirmed, and nothing says it paused; left unread"));
                 }
                 self.arrived.notify_waiters();
                 return taken;
@@ -1139,6 +1194,9 @@ impl Daemon {
             let res = tokio::task::spawn_blocking(move || agent::post_to_claude(&sock, &text)).await;
             let mut g = this.inner.lock().unwrap();
             let took = matches!(res, Ok(Ok(())));
+            if !took && confirms {
+                this.not_pushed(&mut g, &key, &ids);
+            }
             if !(took && confirms) {
                 for id in &ids {
                     g.in_flight.remove(id);
@@ -2992,6 +3050,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(home);
     }
 
+    #[tokio::test]
+    async fn a_daemon_that_restarts_and_finds_the_session_before_its_server_does_writes_nothing_into_it_twice() {
+        let (d, db, home) = disk_daemon();
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let session = Wired::new(Some(("busy", Some(long_ago()))));
+        let key = session.key();
+        let (mut rx, to) = pushed_into(&d, 7, session.reg.clone());
+        let ids =
+            d.send("codex:1".into(), &to, "before the update", None, true, false, None, vec![]).await.unwrap().ids;
+        assert_eq!(next_push(&mut rx).1, ids);
+        drop((d, db));
+        let store = crate::store::Store::open(&home.join("network.db"), home.join("inbox")).unwrap();
+        let d = Arc::new(Daemon::with(crate::config::Config::default(), store, SecretKey::generate()).unwrap());
+        // Claude Code's registry lists the session before its server has registered again: the daemon knows it as one
+        // with no server, which it writes into itself. Not what its server pushed and it has yet to confirm.
+        let listed = SessionReg { enqueue_ack: false, ..session.reg.clone() };
+        let handed = |d: &Arc<Daemon>, msgs: Vec<Message>| d.deliver(&mut d.inner.lock().unwrap(), key, msgs, true);
+        assert_eq!(d.register(None, listed, crate::git::GitInfo::default()).unwrap().address, to);
+        d.inner.lock().unwrap().live.get_mut(key).unwrap().last_hook = Some(util::now_ms());
+        let waiting = d.inner.lock().unwrap().pending(&to).unwrap();
+        assert_eq!(waiting.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), ids);
+        assert_eq!(handed(&d, waiting), ("queued".to_string(), UNCONFIRMED_NOTE.to_string()));
+        assert!(d.inner.lock().unwrap().in_flight.is_empty(), "written into it a second time");
+        assert_eq!(unread_ids(&d, &to), ids);
+        // Mail that was never pushed into it is its to have, as on main (no inbox is listed here: it waits).
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let new = d.send("codex:1".into(), &to, "after", None, true, false, None, vec![]).await.unwrap();
+        assert_ne!(new.recipients[0].note, UNCONFIRMED_NOTE);
+        // Its server registers: the first is looked at as after its push (in a turn still, so not pushed), and the
+        // second, never pushed, is.
+        let (mut rx, _) = pushed_into(&d, 7, session.reg.clone());
+        assert_eq!(next_push(&mut rx).1, new.ids);
+        assert!(rx.try_recv().is_err(), "pushed again by the restart");
+        assert_eq!(d.inner.lock().unwrap().live[key].pushed[&ids[0]].times, 1);
+        drop(d);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     #[test]
     fn what_is_kept_of_a_push_is_read_back_only_for_the_session_it_went_into() {
         let kept = kept_push(1_700_000_000_000, 2, "claude-code:a b");
@@ -3004,7 +3100,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_message_claude_code_never_confirms_is_pushed_three_times_then_waits_unread_and_push_returns() {
+    async fn a_message_claude_code_never_confirms_is_pushed_three_times_then_later_mail_is_pushed_as_on_main() {
         let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
         d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
         // At a pause all along, as Claude Code's registry says, and it confirms nothing.
@@ -3012,7 +3108,7 @@ mod tests {
         let key = session.key();
         let (mut rx, to) = pushed_into(&d, 7, session.reg.clone());
         let send = |body: &'static str| d.send("codex:1".into(), &to, body, None, true, false, None, Vec::new());
-        let paused = || d.inner.lock().unwrap().live[key].ack_missed;
+        let gave_up = || d.inner.lock().unwrap().live[key].ack_missed;
         let one = send("one").await.unwrap().ids;
         for push in 1..=ENQUEUE_ATTEMPTS {
             assert_eq!(next_push(&mut rx).1, one, "push {push}");
@@ -3027,33 +3123,54 @@ mod tests {
         time_passes(&d, key, RETRY_MS);
         retry_time_passes(&d, key, &one);
         assert!(rx.try_recv().is_err(), "pushed {ENQUEUE_ATTEMPTS} times and no more");
-        assert!(paused());
+        assert!(gave_up());
         assert_eq!(unread_ids(&d, &to), one);
-        assert_eq!(d.inbox(key.into(), 0, true).await.unwrap().messages[0].id, one[0]);
-        // Nothing is pushed into it meanwhile.
+        // Later mail is pushed as on main: once, with nothing to confirm, and read on its server's `Delivered`.
+        let as_on_main = |line: &str, ids: &[String]| {
+            let Event::Deliver { ids: pushed, text, enqueue_ack, .. } = serde_json::from_str(line).unwrap();
+            assert_eq!(pushed, ids, "{line}");
+            assert!(!enqueue_ack && !line.contains("enqueue_ack") && !text.contains("acknowledge_delivery"), "{line}");
+        };
         let two = send("two").await.unwrap();
-        assert_eq!((two.recipients[0].state.as_str(), rx.try_recv().is_err()), ("queued", true));
-        // It confirms the first after all (it did get a push of it): pushes are back, first with what waited.
+        assert_eq!(two.recipients[0].state, "pushed");
+        as_on_main(&rx.try_recv().expect("a push of the next message"), &two.ids);
+        assert!(rx.try_recv().is_err(), "what was given up on is not pushed with it");
+        d.handle(7, Request::Delivered { key: key.into(), ids: two.ids.clone() }).await.unwrap();
+        assert_eq!(unread_ids(&d, &to), one);
+        // Neither is pushed again as time goes by.
+        time_passes(&d, key, RETRY_MS);
+        assert_eq!(retry_time_passes(&d, key, &two.ids), None);
+        assert_eq!(retry_time_passes(&d, key, &one), None);
+        assert!(rx.try_recv().is_err());
+        // Reading the first from its inbox confirms nothing: the next is still pushed as on main.
+        d.inbox(key.into(), 0, false).await.unwrap();
+        assert!(unread_ids(&d, &to).is_empty() && gave_up());
+        let three = send("three").await.unwrap();
+        assert_eq!(three.recipients[0].state, "pushed");
+        as_on_main(&rx.try_recv().expect("a push after its inbox was read"), &three.ids);
+        d.handle(7, Request::Delivered { key: key.into(), ids: three.ids.clone() }).await.unwrap();
+        // It confirms the first after all (it did get a push of it): its pushes wait to be confirmed again.
         d.handle(7, Request::Enqueued { key: key.into(), ids: one.clone() }).await.unwrap();
-        assert!(!paused());
-        assert_eq!(next_push(&mut rx).1, two.ids);
-        assert_eq!(unread_ids(&d, &to), two.ids);
-        // The same once more, and this time the session registers again instead (a reconnect): pushes are back for
-        // new mail, and what it was given up on stays in its inbox, never pushed a fourth time.
+        assert!(!gave_up());
+        let four = send("four").await.unwrap();
+        let (line, ids) = next_push(&mut rx);
+        assert!(ids == four.ids && line.contains(r#""enqueue_ack":true"#), "{line}");
+        assert_eq!(unread_ids(&d, &to), four.ids);
+        // The same once more, and this time the session registers again instead (a reconnect): its pushes wait to be
+        // confirmed again, and what it was given up on stays in its inbox, never pushed a fourth time.
         for _ in 1..=ENQUEUE_ATTEMPTS {
             time_passes(&d, key, RETRY_MS);
-            retry_time_passes(&d, key, &two.ids);
+            retry_time_passes(&d, key, &four.ids);
             let _ = rx.try_recv();
         }
-        assert!(paused());
-        let three = send("three").await.unwrap();
-        assert_eq!((three.recipients[0].state.as_str(), rx.try_recv().is_err()), ("queued", true));
+        assert!(gave_up());
         d.register(Some(7), session.reg.clone(), crate::git::GitInfo::default()).unwrap();
-        assert!(!paused());
-        assert_eq!(next_push(&mut rx).1, three.ids);
-        assert!(rx.try_recv().is_err());
-        assert_eq!(unread_ids(&d, &to), [two.ids, three.ids].concat());
-        assert_eq!(send("four").await.unwrap().recipients[0].state, "pushed");
+        assert!(!gave_up());
+        assert!(rx.try_recv().is_err(), "registering again pushes nothing that was given up on");
+        let five = send("five").await.unwrap();
+        let (line, ids) = next_push(&mut rx);
+        assert!(ids == five.ids && line.contains(r#""enqueue_ack":true"#), "{line}");
+        assert_eq!(unread_ids(&d, &to), [four.ids, five.ids].concat());
     }
 
     #[tokio::test]
@@ -3125,30 +3242,162 @@ mod tests {
             let ids = d.send("codex:1".into(), &to, "hello", None, true, false, None, vec![]).await.unwrap().ids;
             assert_eq!(next_push(&mut rx).1, ids, "{says:?}");
             assert!(d.inner.lock().unwrap().live[key].status.is_none(), "{says:?}: no hook said anything");
+            let state = || {
+                let g = d.inner.lock().unwrap();
+                let l = &g.live[key];
+                (l.pushed[&ids[0]].times, l.ack_missed, g.in_flight.contains_key(&ids[0]))
+            };
+            // It has its time to confirm it first, in flight meanwhile.
+            let wait = retry_time_passes(&d, key, &ids).expect("looked at again");
+            assert!(wait <= ENQUEUE_RETRY && wait > ENQUEUE_RETRY - Duration::from_secs(5), "{says:?}: {wait:?}");
+            assert_eq!(state(), (1, false, true), "{says:?}");
             for period in 1..=ENQUEUE_ATTEMPTS + 1 {
                 time_passes(&d, key, RETRY_MS);
                 assert_eq!(retry_time_passes(&d, key, &ids), None, "{says:?}, period {period}");
                 assert!(rx.try_recv().is_err(), "{says:?}, period {period}: pushed again");
             }
-            // One push, and from then on its inbox has it: unread, no longer in flight.
-            {
-                let mut g = d.inner.lock().unwrap();
-                let l = &g.live[key];
-                assert_eq!((l.pushed[&ids[0]].times, l.ack_missed), (1, false), "{says:?}");
-                assert_eq!(g.pending(&to).unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>(), ids, "{says:?}");
-            }
-            // Nothing that hands a session its waiting mail pushes it again either.
+            // One push is as often as it gets here: given up on, and from then on its inbox has it, unread and no
+            // longer in flight.
+            assert_eq!(state(), (GAVE_UP, true, false), "{says:?}");
+            let pending = |d: &Daemon| d.inner.lock().unwrap().pending(&to).unwrap();
+            assert_eq!(pending(&d).into_iter().map(|m| m.id).collect::<Vec<_>>(), ids, "{says:?}");
+            // Later mail is pushed as on main, once and read on its server's `Delivered`: none of it waits unread on
+            // a confirmation that may never come.
+            let next = d.send("codex:1".into(), &to, "next", None, true, false, None, vec![]).await.unwrap();
+            let (line, pushed) = next_push(&mut rx);
+            assert_eq!((next.recipients[0].state.as_str(), &pushed), ("pushed", &next.ids), "{says:?}");
+            assert!(!line.contains("enqueue_ack") && !line.contains("acknowledge_delivery"), "{says:?}: {line}");
+            assert!(rx.try_recv().is_err(), "{says:?}: what was given up on is not pushed with it");
+            d.handle(7, Request::Delivered { key: key.into(), ids: next.ids.clone() }).await.unwrap();
+            assert_eq!(unread_ids(&d, &to), ids, "{says:?}");
+            // Nothing that hands a session its waiting mail pushes the first again, and registering again asks it to
+            // confirm its pushes once more.
             d.register(Some(7), session.reg.clone(), crate::git::GitInfo::default()).unwrap();
             d.stop_waiting(key).await;
             assert!(rx.try_recv().is_err(), "{says:?}: pushed again");
-            // New mail still goes into it, and it can confirm the first whenever it did get it.
+            assert_eq!(state(), (GAVE_UP, false, false), "{says:?}");
             let more = d.send("codex:1".into(), &to, "more", None, true, false, None, vec![]).await.unwrap();
-            assert_eq!((more.recipients[0].state.as_str(), next_push(&mut rx).1), ("pushed", more.ids.clone()));
+            let (line, pushed) = next_push(&mut rx);
+            assert_eq!((more.recipients[0].state.as_str(), &pushed), ("pushed", &more.ids), "{says:?}");
+            assert!(line.contains(r#""enqueue_ack":true"#), "{says:?}: {line}");
+            // And it can confirm the first whenever it did get it.
             d.handle(7, Request::Enqueued { key: key.into(), ids: ids.clone() }).await.unwrap();
             assert_eq!(unread_ids(&d, &to), more.ids, "{says:?}");
             assert_eq!(d.inbox(key.into(), 0, false).await.unwrap().messages.len(), 0, "{says:?}: in flight");
             d.drop_conn(7);
         }
+    }
+
+    #[tokio::test]
+    async fn a_push_that_was_not_made_is_not_counted_and_the_mail_is_pushed_when_the_session_registers_as_on_main() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        // Nothing says it paused: were the push counted, it would never be made again.
+        let session = Wired::new(None);
+        let key = session.key();
+        let (mut rx, to) = pushed_into(&d, 7, session.reg.clone());
+        let kept = |d: &Daemon| {
+            let g = d.inner.lock().unwrap();
+            (g.live[key].pushed.len(), g.store.prefixed(PUSHED_KEY).unwrap().len(), g.in_flight.len())
+        };
+        let ids = d.send("codex:1".into(), &to, "hello", None, true, false, None, vec![]).await.unwrap().ids;
+        assert_eq!(next_push(&mut rx).1, ids);
+        assert_eq!(kept(&d), (1, 1, 1));
+        // Its server knew no inbox to put it in.
+        d.handle(7, Request::PushFailed { key: key.into(), ids: ids.clone() }).await.unwrap();
+        assert_eq!(kept(&d), (0, 0, 0));
+        assert_eq!(unread_ids(&d, &to), ids);
+        // It has one now and registers again: what waited is pushed, as on main, and is its first push.
+        d.register(Some(7), session.reg.clone(), crate::git::GitInfo::default()).unwrap();
+        let (line, pushed) = next_push(&mut rx);
+        assert!(pushed == ids && line.contains(r#""enqueue_ack":true"#), "{line}");
+        assert_eq!(d.inner.lock().unwrap().live[key].pushed[&ids[0]].times, 1);
+        // A second push that was not made leaves the first counted.
+        time_passes(&d, key, RETRY_MS);
+        d.inner.lock().unwrap().live.get_mut(key).unwrap().pushed.get_mut(&ids[0]).unwrap().again = true;
+        d.inner.lock().unwrap().in_flight.clear();
+        d.stop_waiting(key).await;
+        assert_eq!(next_push(&mut rx).1, ids);
+        assert_eq!(d.inner.lock().unwrap().live[key].pushed[&ids[0]].times, 2);
+        d.handle(7, Request::PushFailed { key: key.into(), ids: ids.clone() }).await.unwrap();
+        assert_eq!(d.inner.lock().unwrap().live[key].pushed[&ids[0]].times, 1);
+        assert_eq!(kept(&d), (1, 1, 0));
+        // Nor is a failure heard of once the push is over (out of flight) taken for this push.
+        d.handle(7, Request::PushFailed { key: key.into(), ids: ids.clone() }).await.unwrap();
+        assert_eq!(d.inner.lock().unwrap().live[key].pushed[&ids[0]].times, 1);
+        // The daemon's own write into the session, failing (no such inbox): not counted either.
+        d.handle(7, Request::Enqueued { key: key.into(), ids: ids.clone() }).await.unwrap();
+        let ids = d.send("codex:1".into(), &to, "again", None, true, false, None, vec![]).await.unwrap().ids;
+        assert_eq!(unread_ids(&d, &to), ids);
+        {
+            let mut g = d.inner.lock().unwrap();
+            g.in_flight.insert(ids[0].clone(), Instant::now());
+            d.await_enqueue(&mut g, key, &ids);
+        }
+        assert_eq!(kept(&d), (2, 1, 1));
+        let sock = agent::ClaudeSocket { path: session.profile.join("no-such-inbox"), token: None };
+        d.post_direct(key.into(), sock, ids.clone(), "again".into(), true);
+        for _ in 0..500 {
+            if kept(&d).2 == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(kept(&d), (1, 0, 0), "the write failed: nothing is kept of it");
+        assert_eq!(unread_ids(&d, &to), ids);
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_server_goes_is_pushed_nothing_twice_and_is_served_as_its_server_asks_when_it_is_back() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let session = Wired::new(Some(("busy", Some(long_ago()))));
+        let key = session.key();
+        let (mut rx, to) = pushed_into(&d, 7, session.reg.clone());
+        let send = |body: &'static str| d.send("codex:1".into(), &to, body, None, true, false, None, Vec::new());
+        // The scan of Claude Code's registry saw it, as it does every session of a Claude Code that is set up: it
+        // outlives its server's connection.
+        let seen = || d.inner.lock().unwrap().live.get_mut(key).unwrap().last_hook = Some(util::now_ms());
+        seen();
+        let one = send("one").await.unwrap().ids;
+        assert_eq!(next_push(&mut rx).1, one);
+        // Its server goes (turned off in /mcp, or it crashed), and with it the tool that confirms a push.
+        d.drop_conn(7);
+        {
+            let g = d.inner.lock().unwrap();
+            let l = &g.live[key];
+            assert!(l.conn.is_none() && !l.reg.enqueue_ack && !l.ack_missed);
+        }
+        // What was pushed stays unread, and nothing pushes it again: the look that followed its push ends.
+        time_passes(&d, key, RETRY_MS);
+        assert_eq!(retry_time_passes(&d, key, &one), None);
+        assert_eq!(unread_ids(&d, &to), one);
+        let two = send("two").await.unwrap().ids;
+        // Its server is back and asks as before: what was pushed is not pushed afresh (it is in a turn still), what
+        // never was is, and both wait to be confirmed.
+        let (mut rx, _) = pushed_into(&d, 8, session.reg.clone());
+        let (line, pushed) = next_push(&mut rx);
+        assert!(pushed == two && line.contains(r#""enqueue_ack":true"#), "{line}");
+        assert!(rx.try_recv().is_err(), "pushed again by its server coming back");
+        assert_eq!(d.inner.lock().unwrap().live[key].pushed[&one[0]].times, 1);
+        d.handle(8, Request::Enqueued { key: key.into(), ids: [one.clone(), two].concat() }).await.unwrap();
+        assert!(unread_ids(&d, &to).is_empty());
+        // Gone again with a push unconfirmed, and back as a server that confirms nothing (an older one, or its
+        // settings no longer allow the tool): it is handed its unread mail as main hands it to a session that
+        // registers, pushed once and read on its `Delivered`.
+        let three = send("three").await.unwrap().ids;
+        assert_eq!(next_push(&mut rx).1, three);
+        seen();
+        d.drop_conn(8);
+        d.inner.lock().unwrap().in_flight.clear();
+        let (mut rx, _) = pushed_into(&d, 9, SessionReg { enqueue_ack: false, ..session.reg.clone() });
+        let (line, pushed) = next_push(&mut rx);
+        assert!(pushed == three && !line.contains("enqueue_ack") && !line.contains("acknowledge_delivery"), "{line}");
+        d.handle(9, Request::Delivered { key: key.into(), ids: three.clone() }).await.unwrap();
+        assert!(unread_ids(&d, &to).is_empty());
+        time_passes(&d, key, RETRY_MS);
+        assert_eq!(retry_time_passes(&d, key, &three), None);
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

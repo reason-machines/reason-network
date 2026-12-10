@@ -204,8 +204,9 @@ struct Live {
     /// Mail pushed into it while it confirms its pushes itself ([`SessionReg::enqueue_ack`]), by message id. It may
     /// confirm these and no others.
     pushed: HashMap<String, mail::Pushed>,
-    /// It left a push unconfirmed as often as it gets: nothing is pushed into it until it confirms one or registers
-    /// again.
+    /// It left a push unconfirmed as often as it gets (three times at a pause, or once where nothing says whether it
+    /// paused): it is not asked to confirm what is pushed into it (a write is the delivery) until it confirms one or
+    /// registers again.
     ack_missed: bool,
     /// One of the person's own mailboxes: `terminal`, or a name they gave with `listen --as`. Kept for good.
     mailbox: bool,

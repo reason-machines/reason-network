@@ -371,9 +371,14 @@ had it yet: it is not pushed to again however long that lasts, and the mail stay
 it a second time. When neither hooks nor the registry say (no entry, no `status`, `idle` without a time, another word),
 the message is not pushed again at all: it is left unread for `check_inbox`. Nothing else pushes a message twice: a
 session that registers again, renames itself or ends a `check_inbox` wait is handed only what was never pushed into
-it, and what was pushed is kept in the store while the mail is unread, so a daemon that restarts knows too. Three
-pushes at most; then the message is left unread for the session's hooks and `check_inbox`, and nothing more is pushed
-into the session until it confirms a push or registers again.
+it, and what was pushed is kept in the store while the mail is unread, so a daemon that restarts knows too. A push
+that was not made (the server knew no inbox, or the daemon's own write failed) is not counted: that mail waits as it
+always did, and is pushed when the session next registers.
+
+Three pushes at most, or one where nothing says whether the session paused; then the message is left unread for the
+session's hooks and `check_inbox`, and the session is given up on: later mail is pushed into it once and read on the
+write, as without `enqueue_ack`, until it confirms a push or registers again. So a session that never confirms gets
+every message after the first as it would without this, and no mail waits unread on a confirmation that never comes.
 
 Everything `enqueue_ack` adds is left off the wire unless a registration asks for it. A server from before it (and
 Hermes, Antigravity, the bridge) doesn't: its `delivered` after the write is the whole acknowledgement, as it always
