@@ -519,11 +519,12 @@ impl Daemon {
             self.recheck_terminal(&self.my_names_elsewhere(now));
         }
         if !known {
-            // A thread that keeps no transcript: its hooks never make it a session, only serve one its MCP server made.
-            if no_transcript {
+            let remembered_cwd = self.inner.lock().unwrap().store.session_by_key(&key)?.map(|r| r.cwd);
+            // A thread that keeps no transcript: its hooks never make it a session, only serve one its MCP server made,
+            // and bring that one back (after a daemon restart, say) as any session's hooks do.
+            if no_transcript && remembered_cwd.is_none() {
                 return Ok(HookReply::default());
             }
-            let remembered_cwd = self.inner.lock().unwrap().store.session_by_key(&key)?.map(|r| r.cwd);
             let cwd = cwd.or(remembered_cwd).unwrap_or_else(|| "/".into());
             let git = self.git(&cwd).await;
             let reg = SessionReg {
@@ -1639,6 +1640,23 @@ mod tests {
         assert_eq!(d.attach("codex", "/work/api").unwrap_err().to_string(), BUSY_OFF);
         assert!(d.hook(private("stop")).await.is_err());
         assert_eq!(d.attach("codex", "/work/api").unwrap().as_deref(), Some("codex:chat"));
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_keeps_no_transcript_is_brought_back_by_its_hooks_once_it_was_a_session() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let reg = SessionReg { agent_session_id: Some("eph".into()), ..named("codex:eph", "codex", None) };
+        let name = d.register_quiet(Some(conn_of("codex:eph")), reg, GitInfo::default()).unwrap().0.name;
+        d.hook(no_transcript("eph", "tool")).await.unwrap();
+        // The daemon restarts (an update does that): it is live no more, only remembered.
+        d.inner.lock().unwrap().live.remove("codex:eph");
+        let r = d.hook(no_transcript("eph", "prompt")).await.unwrap();
+        assert_eq!(r.address, Some(d.addr(&name)));
+        let want = if agent::find_bin("codex").is_some() { Tier::Push } else { Tier::Turn };
+        assert_eq!(d.inner.lock().unwrap().live["codex:eph"].reg.tier, want);
+        // One that was never a session still isn't made one.
+        assert!(d.hook(no_transcript("title", "prompt")).await.unwrap().address.is_none());
+        assert!(!d.inner.lock().unwrap().live.contains_key("codex:title"));
     }
 
     /// A Gemini hook from process `pid`, and its MCP server registering `key` over its connection `conn`.
