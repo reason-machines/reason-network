@@ -95,6 +95,10 @@ pub struct HookCall {
     /// app-server and files. Unset: the default home. Older hooks leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_home: Option<String>,
+    /// A Codex hook that named no transcript (an ephemeral thread, such as the Codex app's title threads): it never
+    /// puts a session on the network, but serves one its MCP server registered. Older hooks leave it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_transcript: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -956,6 +956,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         reg("claude-code", "sender", 1, Some("sender"));
         // Told at its start who it is: `api-claude`.
