@@ -321,8 +321,11 @@ enum Cmd {
     Tray,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    daemon::runtime::build().block_on(command())
+}
+
+async fn command() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
     paths::migrate();
