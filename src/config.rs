@@ -265,17 +265,18 @@ impl Config {
             .unwrap_or_else(|| "me".into())
     }
 
-    /// What to do with a message from `person`, a name as the team has it. A name under `[inbound.people]` counts as
-    /// that name, written the way `person` is read above (`Alice` is `alice`, `Alice Smith` is `alice-smith`), so an
-    /// entry isn't passed over for its capitals. A name written exactly as `person` counts too, since a team's names
-    /// aren't always what `slug` gives back (`a--b`, `alex-`, one over 40 characters). Entries that come to the same
-    /// name: the strictest holds.
+    /// What to do with a message from `person`, a name as the team has it. An entry under `[inbound.people]` that
+    /// could be a team name (lowercase letters, digits, dashes) names that person and nobody else: team names aren't
+    /// always what `slug` gives back (`a--b`, `alex-`, one over 40 characters). Any other entry counts as the name
+    /// `slug` makes of it (`Alice` is `alice`, `Alice Smith` is `alice-smith`), so it isn't passed over for its
+    /// capitals. Entries that come to the same name: the strictest holds.
     pub fn policy_for(&self, person: &str) -> Policy {
+        let plain = |s: &str| s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
         let mut named = self
             .inbound
             .people
             .iter()
-            .filter(|(name, _)| name.as_str() == person || util::slug(name) == person)
+            .filter(|(name, _)| name.as_str() == person || (!plain(name) && util::slug(name) == person))
             .map(|(_, p)| *p);
         named.next().map_or(self.inbound.default, |first| named.fold(first, Policy::max))
     }
@@ -541,7 +542,13 @@ mod tests {
         assert_eq!(cfg.policy_for("a--b"), Policy::Refuse);
         assert_eq!(cfg.policy_for("alex-"), Policy::Hold);
         assert_eq!(cfg.policy_for(&long), Policy::Refuse);
-        assert_eq!(cfg.policy_for("dave"), Policy::Accept, "nobody else is affected");
+        // Such an entry names only that person, not the one `slug` would turn its name into.
+        for other in ["a-b", "alex", &long[..40], "dave"] {
+            assert_eq!(cfg.policy_for(other), Policy::Accept, "{other}");
+        }
+        let cfg = Config::read_private("[inbound]\ndefault = \"refuse\"\n[inbound.people]\nalex- = \"accept\"\n");
+        assert_eq!(cfg.policy_for("alex-"), Policy::Accept);
+        assert_eq!(cfg.policy_for("alex"), Policy::Refuse, "an entry lets in only the name it says");
     }
 
     #[test]
