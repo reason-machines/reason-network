@@ -80,7 +80,9 @@ impl Link {
         Ok(serde_json::from_value(v)?)
     }
 
-    pub async fn register(self: &Arc<Self>, reg: SessionReg) -> Result<Registered> {
+    pub async fn register(self: &Arc<Self>, mut reg: SessionReg) -> Result<Registered> {
+        // This client drops a session refused with `NO_TRANSCRIPT` on reconnect too: the daemon may say so.
+        reg.knows_no_transcript = true;
         if self.regs.lock().unwrap().forgotten.contains(&reg.key) {
             bail!(NO_TRANSCRIPT);
         }
@@ -417,6 +419,7 @@ mod tests {
             tier: crate::proto::Tier::Pull,
             name: None,
             claude_dir: None,
+            knows_no_transcript: false,
         };
         let link = Link::existing();
         // The reader takes the registration's answer and the daemon's forget line together, before the registering
@@ -440,6 +443,7 @@ mod tests {
             tier: crate::proto::Tier::Pull,
             name: None,
             claude_dir: None,
+            knows_no_transcript: false,
         };
         let mut regs = super::HashMap::new();
         super::remember(&mut regs, reg("claude-code:before-clear", "claude-code"));

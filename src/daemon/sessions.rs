@@ -97,8 +97,12 @@ impl Daemon {
             bail!(OFF_HERE);
         }
         // Its hooks said it keeps no transcript: its MCP server's calls don't make it a session either.
+        // An MCP server of an earlier release knows only `OFF_HERE`, and drops the session on it.
         if g.no_transcript.contains(&key) {
-            bail!(NO_TRANSCRIPT);
+            if reg.knows_no_transcript {
+                bail!(NO_TRANSCRIPT);
+            }
+            bail!(OFF_HERE);
         }
         // An agent with an MCP server per session is in one conversation at a time: the one its server registers now
         // ends any other it served (Claude Code's `/clear`, which runs no new server). Also when the new one is known
@@ -557,6 +561,7 @@ impl Daemon {
                 tier: Tier::Pull,
                 name,
                 claude_dir: None,
+                knows_no_transcript: false,
             };
             self.register_quiet(None, reg, git)?;
         }
@@ -951,6 +956,7 @@ mod tests {
             tier: Tier::Push,
             name: None,
             claude_dir: None,
+            knows_no_transcript: false,
         }
     }
 
@@ -964,6 +970,7 @@ mod tests {
             tier: Tier::Pull,
             name: name.map(str::to_string),
             claude_dir: None,
+            knows_no_transcript: false,
         }
     }
 
@@ -1154,6 +1161,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            knows_no_transcript: true,
         };
         // Its MCP server got in first: its hooks then end it, and tell its MCP server to stop re-registering it.
         let (tx, mut told) = tokio::sync::mpsc::unbounded_channel();
@@ -2567,6 +2575,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            knows_no_transcript: false,
         };
         let err = d.register_quiet(None, reg("codex:1", "/work/private/notes"), GitInfo::default()).unwrap_err();
         assert_eq!(err.to_string(), OFF_HERE);
@@ -2589,6 +2598,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            knows_no_transcript: false,
         };
         // Claude Code's `/clear`: its MCP server now registers the new conversation.
         assert_eq!(
@@ -2661,6 +2671,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            knows_no_transcript: false,
         };
         assert_eq!(d.register_quiet(Some(1), reg, GitInfo::default()).unwrap_err().to_string(), OFF_HERE);
         // Another session, mid-turn: while c1 is mid-turn too, a call naming no session can't be handed its key.
@@ -2709,5 +2720,26 @@ mod tests {
                 assert_eq!(e.to_string(), OFF_HERE);
             }
         }
+    }
+
+    /// An MCP server of 0.12.17 or earlier gives up its whole reconnect on a refusal that isn't exactly `OFF_HERE`:
+    /// one that says nothing of `NO_TRANSCRIPT` is refused a thread that keeps no transcript with exactly that.
+    #[tokio::test]
+    async fn a_daemon_refuses_a_thread_that_keeps_no_transcript_with_exactly_the_old_text_to_an_older_client() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        d.hook(HookCall { cwd: Some("/work/titles".into()), ..gemini("eph", "no_transcript") }).await.unwrap();
+        let reg = named("gemini:eph", "gemini", None);
+        // What it sends: the field is absent.
+        let sent = serde_json::to_value(&reg).unwrap();
+        assert!(sent.get("knows_no_transcript").is_none(), "{sent}");
+        let old: SessionReg = serde_json::from_value(sent).unwrap();
+        assert!(d.inner.lock().unwrap().no_transcript.contains("gemini:eph"));
+        let e = d.register_quiet(Some(1), old, GitInfo::default()).unwrap_err();
+        assert_eq!(e.to_string(), OFF_HERE);
+        // A client that knows the new refusal hears it.
+        let new = SessionReg { knows_no_transcript: true, ..reg };
+        let e = d.register_quiet(Some(2), new, GitInfo::default()).unwrap_err();
+        assert_eq!(e.to_string(), NO_TRANSCRIPT);
+        assert!(!d.inner.lock().unwrap().live.contains_key("gemini:eph"));
     }
 }

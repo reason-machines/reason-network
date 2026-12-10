@@ -1337,6 +1337,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            knows_no_transcript: false,
         };
         d.register(Some(1), reg("codex:1", "/work/api"), crate::git::GitInfo::default()).unwrap();
         let to = d.register(Some(2), reg("codex:2", "/work/web"), crate::git::GitInfo::default()).unwrap().address;
@@ -1358,6 +1359,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            knows_no_transcript: false,
         }
     }
 
@@ -2344,6 +2346,7 @@ mod tests {
             tier,
             name: None,
             claude_dir: None,
+            knows_no_transcript: false,
         };
         let to = d.register(Some(7), claude(Tier::Pull), crate::git::GitInfo::default()).unwrap().address;
         let send = |body: &'static str| d.send("codex:1".into(), &to, body, None, true, false, None, Vec::new());

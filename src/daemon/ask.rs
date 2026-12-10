@@ -571,6 +571,7 @@ mod tests {
             tier: crate::proto::Tier::Pull,
             name: None,
             claude_dir: None,
+            knows_no_transcript: false,
         };
         let address = d.register(None, reg, crate::git::GitInfo::default()).unwrap().address;
         d.answer_later("codex:1", "ship it?", &Answer::Approved(String::new()));
