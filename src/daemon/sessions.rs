@@ -471,10 +471,6 @@ impl Daemon {
         } = h;
         let (agent, event) = (agent.as_str(), event.as_str());
         let key = format!("{agent}:{session_id}");
-        // A thread that keeps no transcript: its hooks never make it a session, only serve one its MCP server made.
-        if no_transcript && !self.inner.lock().unwrap().live.contains_key(&key) {
-            return Ok(HookReply::default());
-        }
         let now = util::now_ms();
         let mut native_dirs: Vec<String> = cwd.iter().chain(&dirs).cloned().collect();
         // In a folder that is off, by any folder the agent names: never a session here, only noted as off.
@@ -523,6 +519,10 @@ impl Daemon {
             self.recheck_terminal(&self.my_names_elsewhere(now));
         }
         if !known {
+            // A thread that keeps no transcript: its hooks never make it a session, only serve one its MCP server made.
+            if no_transcript {
+                return Ok(HookReply::default());
+            }
             let remembered_cwd = self.inner.lock().unwrap().store.session_by_key(&key)?.map(|r| r.cwd);
             let cwd = cwd.or(remembered_cwd).unwrap_or_else(|| "/".into());
             let git = self.git(&cwd).await;
@@ -1618,6 +1618,27 @@ mod tests {
         // Reached at its next tool call, as any Codex thread whose hooks run (by `codex queue` too where Codex is here).
         let want = if agent::find_bin("codex").is_some() { Tier::Push } else { Tier::Turn };
         assert_eq!(d.inner.lock().unwrap().live["codex:eph"].reg.tier, want);
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_keeps_no_transcript_in_a_folder_that_is_off_is_off_like_any_other() {
+        let cfg = crate::config::Config {
+            folders: [("/work/private".to_string(), "off".to_string())].into(),
+            ..Default::default()
+        };
+        let d = Arc::new(super::super::test_daemon(cfg));
+        let private = |event: &str| HookCall { cwd: Some("/work/private".into()), ..no_transcript("eph", event) };
+        assert_eq!(d.hook(private("prompt")).await.unwrap_err().to_string(), OFF_HERE);
+        // Its MCP server (shared, in a folder that is on) can't register it either.
+        let reg = SessionReg { agent_session_id: Some("eph".into()), ..named("codex:eph", "codex", None) };
+        assert_eq!(d.register_quiet(Some(1), reg, GitInfo::default()).unwrap_err().to_string(), OFF_HERE);
+        assert!(!d.inner.lock().unwrap().live.contains_key("codex:eph"));
+        // While it is mid-turn there, a call naming no thread is never handed another chat's key.
+        let chat = HookCall { agent: "codex".into(), ..gemini("chat", "prompt") };
+        assert!(d.hook(chat).await.unwrap().address.is_some());
+        assert_eq!(d.attach("codex", "/work/api").unwrap_err().to_string(), BUSY_OFF);
+        assert!(d.hook(private("stop")).await.is_err());
+        assert_eq!(d.attach("codex", "/work/api").unwrap().as_deref(), Some("codex:chat"));
     }
 
     /// A Gemini hook from process `pid`, and its MCP server registering `key` over its connection `conn`.
