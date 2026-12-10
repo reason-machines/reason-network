@@ -225,7 +225,8 @@ impl std::fmt::Display for Unavailable {
 /// `codex queue`'s arguments for `thread`, up to its message flag. With `resume`, `--resume`: once the message is
 /// queued, Codex loads that same thread again if it isn't loaded (`thread/resume`, a no-op for a loaded one), so mail
 /// reaches a thread Codex unloaded while idle (its app-server unsubscribes and shuts an inactive thread down, firing
-/// SessionEnd) without a person opening it. Never for a thread the person archived.
+/// SessionEnd) without a person opening it. Never for a thread the person archived, nor for a live session's, which
+/// is loaded.
 fn codex_queue(thread: &str, resume: bool) -> Vec<String> {
     let mut args: Vec<String> = vec!["queue".into(), "--thread".into(), thread.into()];
     if resume {
@@ -697,8 +698,11 @@ impl Daemon {
             }
             // In a turn, its next PostToolUse (or Stop) shows it; `codex queue` would hold it until the turn ends.
             (Tier::Push, _, Some(_)) if codex_turn => Channel::Hook,
+            // A live session's thread is loaded: queued into as it is, never with `--resume` (that is for one Codex
+            // unloaded, see `deliver_offline`), which with no shared app-server warns "could not resume thread"
+            // whether or not the thread is loaded.
             (Tier::Push, _, Some(id)) if l.reg.agent == "codex" && has("codex") => {
-                Channel::Command("codex", codex_queue(id, true), l.codex_home.clone())
+                Channel::Command("codex", codex_queue(id, false), l.codex_home.clone())
             }
             (Tier::Push, _, Some(id)) if l.reg.agent == "reason" && has("reason") => {
                 Channel::Command("reason", vec!["session".into(), "send".into(), id.clone(), "--message".into()], None)
@@ -984,7 +988,7 @@ impl Daemon {
                 // person opens the thread, as before `--resume`. One offline not known in time to be unarchived isn't
                 // handed to Codex yet: it is kept here and tried again.
                 let keep = match archived_target(&args, home, ARCHIVE_LOOKUP).await {
-                    Some(false) if !offline || this.codex_app_server_up(home).await => None,
+                    Some(false) if offline && this.codex_app_server_up(home).await => None,
                     // Codex refuses to queue into an archived thread ("session ... is archived"), and the person chose
                     // to put it away: nothing is run, and the mail waits here, unread, for the thread's hooks once they
                     // unarchive and use it. Not a failure: no warning, no retry, and later mail isn't held back.
@@ -1005,7 +1009,7 @@ impl Daemon {
                         None
                     }
                     None if offline => Some("whether the person archived it was not known in time"),
-                    // Loaded already: it takes the mail either way; just never brought back unsure.
+                    // A live session's thread (never sent here with `--resume`): loaded, so only queued into.
                     None => {
                         args.retain(|a| a != RESUME);
                         None
@@ -1039,8 +1043,9 @@ impl Daemon {
                     break;
                 }
                 // Queued, but not loaded again: the mail is Codex's, not to be queued twice; it says so from now on.
+                // Only for an offline handoff: a live session's thread is loaded, whatever `codex queue` warns.
                 let unresumed = match &res {
-                    Ok(warn) if warn.contains(NOT_RESUMED) => Some(warn.clone()),
+                    Ok(warn) if offline && warn.contains(NOT_RESUMED) => Some(warn.clone()),
                     _ => None,
                 };
                 this.handed(bin, &key, &ids, res.map(drop), unresumed);
@@ -2478,6 +2483,50 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(resumes(), asked);
         let _ = std::fs::remove_dir_all(log.parent().unwrap());
+    }
+
+    /// Review of #218 (at 5893463): a live session's thread is loaded, so its mail goes to `codex queue` without
+    /// `--resume`, as before #218. With no shared app-server (the usual case with Codex Desktop) `codex queue --resume`
+    /// prints "could not resume thread" and exits 0 for a loaded thread too, which was recorded as a thread still to be
+    /// loaded: a false log line, a `codex-unresumed:` row, and a wrong note to a sender if it then went offline. Nor is
+    /// that warning, whatever prints it, counted for a push to a live session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_idle_codex_sessions_mail_is_queued_without_resume_and_never_counted_as_not_loaded() {
+        for end in [
+            // As Codex does: the warning only when it was asked to load the thread.
+            "case \"$*\" in *--resume*) echo 'Warning: message was queued, but could not resume thread t1: start a \
+             local daemon or specify a server with --remote' >&2;; esac; exit 0",
+            // Whatever it was asked.
+            "echo 'Warning: message was queued, but could not resume thread t1: no app-server daemon' >&2; exit 0",
+        ] {
+            let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+            let log = fake_codex_ending(&d, end);
+            d.register(Some(1), gemini("gemini:1"), crate::git::GitInfo::default()).unwrap();
+            // Live and idle: its hooks ran, no turn is running, and `codex` is there to queue into it.
+            d.hook(codex_hook("t1", "start", None)).await.unwrap();
+            let name = {
+                let mut g = d.inner.lock().unwrap();
+                let l = g.live.get_mut("codex:t1").unwrap();
+                l.reg.tier = Tier::Push;
+                l.name.clone()
+            };
+            let to = d.addr(&name);
+            let res = d.send("gemini:1".into(), &name, "the build is green", None, true, false, None, Vec::new());
+            let sent = res.await.unwrap().recipients.remove(0);
+            assert!(sent.state == "pushed" && sent.note.starts_with("queued into the Codex session"), "{}", sent.note);
+            assert_eq!(codex_queued(&d, &log, "t1").await.len(), 1);
+            let commands = codex_commands(&log);
+            assert!(commands.iter().all(|c| c.contains("|queue --thread t1 --message ")), "{commands:?}");
+            let g = d.inner.lock().unwrap();
+            // Taken by Codex's queue: read here, and nothing says the thread is still to be loaded.
+            assert!(g.store.unread(&to).unwrap().is_empty());
+            assert!(g.codex_unresumed.is_empty() && !g.resume_owed("codex:t1"), "{end}");
+            assert!(g.store.get(&format!("{UNRESUMED}codex:t1")).unwrap().is_none(), "{end}");
+            assert!(!g.codex_failed.contains("codex:t1") && g.live.contains_key("codex:t1"));
+            drop(g);
+            let _ = std::fs::remove_dir_all(log.parent().unwrap());
+        }
     }
 
     /// Review of #218 (P1 and P2): a thread Codex took mail for but could not load is still asked to load again after

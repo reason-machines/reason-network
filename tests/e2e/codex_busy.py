@@ -164,6 +164,8 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         out = t.send("idle message")
         check("idle: the sender hears it is queued into Codex", "queued into the Codex session" in out, out)
         check("idle: woken through codex queue", queued_within("idle message", 5), queued())
+        # A live session's thread is loaded: queued into as it is, never with --resume (that is for an offline one).
+        check("idle: …without --resume", f"queue --thread thread-{t.name} --message" in open(queue_log).read(), queued())
         check("idle: the queue's success counts as delivered", read("idle message"))
         check("idle: …and no hook shows it again", t.hook("post-tool-use") == "")
         check("idle: run against the daemon's own CODEX_HOME", f"default thread-{t.name}" in homes(), homes())
