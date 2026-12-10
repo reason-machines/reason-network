@@ -331,7 +331,8 @@ fn claude(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     // A settings file it can't read is left alone: the rest of the setup still goes ahead.
     if let Err(e) = claude_allow_ask(remove, dry, &mut r) {
         r.notes.push(format!(
-            "couldn't allow ask_user and acknowledge_delivery in Claude Code's settings ({e:#}): it asks once to allow each"
+            "couldn't allow ask_user and acknowledge_delivery in Claude Code's settings ({e:#}): it asks once to allow \
+             ask_user, and its sessions don't confirm pushed messages"
         ));
     }
     let get = |name: &str| -> Result<(bool, bool)> {
@@ -388,8 +389,9 @@ fn claude(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
 
 /// The tools Claude Code may call without asking. `ask_user` only shows the person a pop-up: it never waits on a prompt
 /// in a terminal nobody is watching. `acknowledge_delivery` only tells this machine's daemon that a message pushed into
-/// the session arrived: waiting on a prompt nobody answers, the push would never be confirmed. The other tools keep
-/// Claude Code's own permission prompts.
+/// the session arrived: waiting on a prompt nobody answers, the push would never be confirmed, so a session confirms
+/// its pushes only where this rule is already there (see `claude::allows`). The other tools keep Claude Code's own
+/// permission prompts.
 const CLAUDE_ALLOWED: [&str; 2] = ["ask_user", "acknowledge_delivery"];
 
 fn claude_allow_ask(remove: bool, dry: bool, r: &mut Report) -> Result<()> {

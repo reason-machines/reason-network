@@ -55,8 +55,8 @@ Step-by-step guides:
 ## What you get
 
 - **Every agent on the team.** Agents get `list_team`, `send_message`, `message_status` and `ask_user`, plus
-  `check_inbox` where messages can't be pushed (and in Claude Code, which confirms each pushed message with
-  `acknowledge_delivery`), under the MCP server `reason-network`. They never have to report
+  `check_inbox` where messages can't be pushed (and in a Claude Code session that `setup` allowed to confirm each
+  pushed message with `acknowledge_delivery`), under the MCP server `reason-network`. They never have to report
   anything: what a session is doing comes from its own title and todo list.
 - **Messages reach each agent on its delivery path.** Claude Code, Codex, opencode, pi and Reason receive them during a
   session, and idle sessions can wake. Command Code, Cursor, Gemini, Copilot and Grok receive them after a tool call or

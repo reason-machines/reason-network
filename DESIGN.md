@@ -347,20 +347,34 @@ Claude Code may list its inbox after starting the server: the server registers a
 until then the daemon posts into the one the registry lists, or leaves the mail for `check_inbox` and says so. A server
 asked to push with no inbox says so, and the mail is unread again: nobody is told it was delivered.
 
-A write to that inbox is an attempt: a session that was reconnecting may never have the message. So Claude Code's
-server registers with `enqueue_ack`, and a push into such a session stays unread, and in flight, until the session
-itself confirms it: the pushed text ends with a line naming the `acknowledge_delivery` tool and the message ids, and
-the tool sends `enqueued`. The daemon takes that only over the session's own connection and only for ids it pushed
-into that session; any other id is refused and changes nothing. Unconfirmed after 85 seconds, the same message is
-pushed again under the same id, three times in all; then it is left unread for the session's hooks and `check_inbox`
-(which such a session keeps), and nothing more is pushed into the session until it confirms a push or registers again.
-Claude Code takes a push between tool calls, so a session whose hooks say it is in a turn is not pushed to again: its
-85 seconds start when the turn pauses (after 10 minutes in a turn it is pushed again all the same, since an interrupted
-turn never says it ended), and the mail stays in flight meanwhile, so its hooks don't show it a second time. A session
-without hooks has only the time since the push.
-`acknowledge_delivery(ids)` is shown to Claude Code only, with the one rule about it in the server's instructions, and
-`setup` allows it in Claude Code's settings beside `ask_user`, so that confirming never waits on a permission prompt
-(a session set up before it is asked once; `doctor` calls it out of date until `setup` runs again).
+A write to that inbox is an attempt: a session that was reconnecting may never have the message. Where the session
+can say it has it, the daemon waits for that. Claude Code's server registers with `enqueue_ack` only when Claude Code's
+settings already let it call `acknowledge_delivery` without asking: the user's `settings.json` allows
+`mcp__reason-network__acknowledge_delivery` by name (which `setup` writes, beside `ask_user`), and neither that file
+nor the project's `.claude/settings.json` and `settings.local.json` deny it or ask for it. The server reads this once,
+as it starts. Any other session is served as before, with nothing new on the wire, no new tool and no new instruction:
+its server's `delivered` after the write is the whole acknowledgement. That is every session set up before this tool,
+until `setup` runs again and a new session starts (an update does not run `setup`; `doctor` calls such a setup out of
+date), and every other agent.
+
+A push into a session registered with `enqueue_ack` stays unread, and in flight, until the session itself confirms
+it: the pushed text ends with a line naming the `acknowledge_delivery` tool and the message ids, and the tool sends
+`enqueued`. The daemon takes that only over the session's own connection and only for ids it pushed into that session;
+any other id is refused and changes nothing. Such a session is shown `acknowledge_delivery` and keeps `check_inbox`,
+with the one rule about it in the server's instructions.
+
+The same message is pushed a second time, under the same id, only when the daemon knows the session paused since the
+push and was at a pause for 85 seconds: from its hooks when it has any, else from its entry in Claude Code's registry
+(`status` `idle` with `statusUpdatedAt`; `setup` writes no hooks for Claude Code, so that entry is what such a session
+has). Claude Code takes a push between tool calls, so a session that is `busy`, or `waiting` on its user, may not have
+had it yet: it is not pushed to again however long that lasts, and the mail stays in flight meanwhile, so nothing shows
+it a second time. When neither hooks nor the registry say (no entry, no `status`, `idle` without a time, another word),
+the message is not pushed again at all: it is left unread for `check_inbox`. Nothing else pushes a message twice: a
+session that registers again, renames itself or ends a `check_inbox` wait is handed only what was never pushed into
+it, and what was pushed is kept in the store while the mail is unread, so a daemon that restarts knows too. Three
+pushes at most; then the message is left unread for the session's hooks and `check_inbox`, and nothing more is pushed
+into the session until it confirms a push or registers again.
+
 Everything `enqueue_ack` adds is left off the wire unless a registration asks for it. A server from before it (and
 Hermes, Antigravity, the bridge) doesn't: its `delivered` after the write is the whole acknowledgement, as it always
 was, and so is the daemon's own write into a session with no server. A new server on an older daemon is told nothing
@@ -376,7 +390,7 @@ The hard part. Each session advertises a **delivery tier** so senders know when 
 
 | Agent | Tier | Mechanism |
 |---|---|---|
-| Claude Code | push | MCP child posts to the session's own inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`, `{"type":"user",…}` frame): delivered between tool calls, starts a turn if idle; read once the session confirms it with `acknowledge_delivery` (see Local layer), pushed three times at most. Fallbacks: `asyncRewake` hook (documented idle wake), channels (`notifications/claude/channel`, needs a dev flag until allowlisted). |
+| Claude Code | push | MCP child posts to the session's own inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`, `{"type":"user",…}` frame): delivered between tool calls, starts a turn if idle. Where Claude Code's settings allow `acknowledge_delivery`, read once the session confirms it, and pushed again only after a pause, three times at most (see Local layer); elsewhere read on the write, as before. Fallbacks: `asyncRewake` hook (documented idle wake), channels (`notifications/claude/channel`, needs a dev flag until allowlisted). |
 | Codex | push | While a turn runs (its rollout, the transcript its hooks name, records `task_started` and no end yet), however long: `PostToolUse` `additionalContext` at the next tool call, or Stop `decision:block`. If the turn ends without Stop (interrupted or failed), mail no hook took goes to `codex queue` within seconds. Otherwise (idle, or no rollout known): `codex queue --thread <id>` / app-server `turn/start` (default daemon mode). Limit: if the daemon restarts while mail waits for a running turn, and the turn then ends without Stop before any of its hooks runs, the mail waits until the next prompt. Offline (a resumed thread fires no hook until its first turn) and seen within the last day, at send time: wake mail goes to `codex queue --thread <id>` too, which starts a turn when the thread is resumed; that turn's SessionStart registers it, and the mail counts as delivered once `codex queue` takes it (if that fails, the hooks show it, and its later offline mail waits for them until its next SessionStart or a `codex queue` that works). `codex queue` and thread names use the `CODEX_HOME` the session's hooks ran with. Hooks need one-time approval in `/hooks`. |
 | opencode | push | Plugin (one file for 1.x and 2.x): `client.session.promptAsync` (1.x), `ctx.session.prompt` (2.x, where busy/idle come from `session.execution.*` events). |
 | pi | push | Extension (`~/.pi/agent/extensions/reason-network.ts`): registers the MCP server per session (`deferred`, with `REASON_NETWORK_SESSION`), `sendUserMessage` (`deliverAs: "steer"` mid-run, a new turn when idle), busy/idle from `agent_start`/`agent_settled`, the session name as `doing`. |
