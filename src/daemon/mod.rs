@@ -43,7 +43,6 @@ const MAX_WAIT: u64 = 600;
 
 /// Runs the daemon. Only one runs per state folder (`REASON_NETWORK_HOME`): a second one exits, or with `service` waits its turn.
 pub async fn run(service: bool) -> Result<()> {
-    runtime::exit_when_it_dies();
     // Windows runs what starts at logon in a console window of its own: carry on in a hidden process instead.
     #[cfg(windows)]
     if service && std::io::IsTerminal::is_terminal(&std::io::stderr()) {

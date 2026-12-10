@@ -322,12 +322,12 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
-    daemon::runtime::build().block_on(command())
-}
-
-async fn command() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
+    daemon::runtime::build(matches!(cmd, Some(Cmd::Daemon { .. }))).block_on(command(cmd))
+}
+
+async fn command(cmd: Option<Cmd>) -> Result<()> {
     paths::migrate();
     match cmd {
         Some(Cmd::Daemon { service }) => {
