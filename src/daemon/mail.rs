@@ -3088,6 +3088,94 @@ mod tests {
         let _ = std::fs::remove_dir_all(home);
     }
 
+    #[tokio::test]
+    async fn a_session_given_up_on_where_nothing_says_it_paused_is_not_pushed_to_again_by_a_daemon_that_restarts() {
+        let (d, db, home) = disk_daemon();
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        // Nothing says whether it paused: one unconfirmed push is as often as it gets.
+        let session = Wired::new(None);
+        let key = session.key();
+        let (mut rx, to) = pushed_into(&d, 7, session.reg.clone());
+        let ids =
+            d.send("codex:1".into(), &to, "before the update", None, true, false, None, vec![]).await.unwrap().ids;
+        assert_eq!(next_push(&mut rx).1, ids);
+        time_passes(&d, key, RETRY_MS);
+        assert_eq!(retry_time_passes(&d, key, &ids), None);
+        // The store knows it was given up on, not that it was pushed once of three times.
+        let kept = d.inner.lock().unwrap().store.get(&format!("{PUSHED_KEY}{}", ids[0])).unwrap();
+        assert_eq!(kept.as_deref().and_then(|kept| kept_push_for(kept, key)).map(|(_, times)| times), Some(GAVE_UP));
+        drop((d, db));
+        // The daemon restarts, and Claude Code's registry now says the session was at a pause all along: a push kept
+        // as the first of three would be made a second time.
+        session.says(Some(("idle", Some(long_ago()))));
+        let store = crate::store::Store::open(&home.join("network.db"), home.join("inbox")).unwrap();
+        let d = Arc::new(Daemon::with(crate::config::Config::default(), store, SecretKey::generate()).unwrap());
+        let (mut rx, _) = pushed_into(&d, 7, session.reg.clone());
+        assert!(rx.try_recv().is_err(), "pushed again by the restart");
+        {
+            let g = d.inner.lock().unwrap();
+            let l = &g.live[key];
+            // Given up on still, nothing looks at it again, and registering asks it to confirm its pushes once more.
+            assert_eq!(
+                (l.pushed[&ids[0]].times, l.ack_missed, g.in_flight.contains_key(&ids[0])),
+                (GAVE_UP, false, false)
+            );
+        }
+        assert_eq!(unread_ids(&d, &to), ids);
+        drop(d);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn a_message_given_up_on_after_three_pushes_is_not_pushed_a_fourth_time_by_a_daemon_that_restarts() {
+        let (d, db, home) = disk_daemon();
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        // At a pause all along, as Claude Code's registry says, and it confirms nothing.
+        let session = Wired::new(Some(("idle", Some(long_ago()))));
+        let key = session.key();
+        let (mut rx, to) = pushed_into(&d, 7, session.reg.clone());
+        let ids =
+            d.send("codex:1".into(), &to, "before the update", None, true, false, None, vec![]).await.unwrap().ids;
+        for push in 1..=ENQUEUE_ATTEMPTS {
+            assert_eq!(next_push(&mut rx).1, ids, "push {push}");
+            time_passes(&d, key, RETRY_MS);
+            assert_eq!(retry_time_passes(&d, key, &ids), None, "push {push}");
+        }
+        assert!(rx.try_recv().is_err(), "pushed {ENQUEUE_ATTEMPTS} times and no more");
+        assert!(d.inner.lock().unwrap().live[key].ack_missed);
+        // The store says so too: given up on, not pushed three times. (A daemon that restarts reads three pushes as
+        // given up on as well, see `resume_enqueue`: what it does next rests on either.)
+        let kept = d.inner.lock().unwrap().store.get(&format!("{PUSHED_KEY}{}", ids[0])).unwrap();
+        assert_eq!(kept.as_deref().and_then(|kept| kept_push_for(kept, key)).map(|(_, times)| times), Some(GAVE_UP));
+        // The daemon restarts on the same store, and the session's server registers with it, at a pause still.
+        drop((d, db));
+        let store = crate::store::Store::open(&home.join("network.db"), home.join("inbox")).unwrap();
+        let d = Arc::new(Daemon::with(crate::config::Config::default(), store, SecretKey::generate()).unwrap());
+        let (mut rx, again) = pushed_into(&d, 7, session.reg.clone());
+        assert_eq!(again, to);
+        assert!(rx.try_recv().is_err(), "pushed a fourth time by the restart");
+        let state = |d: &Daemon| {
+            let g = d.inner.lock().unwrap();
+            let l = &g.live[key];
+            (l.pushed[&ids[0]].times, l.ack_missed, g.in_flight.contains_key(&ids[0]))
+        };
+        // Given up on still, nothing looks at it again, and registering asks it to confirm its pushes once more.
+        assert_eq!(state(&d), (GAVE_UP, false, false));
+        assert_eq!(retry_time_passes(&d, key, &ids), None);
+        assert!(rx.try_recv().is_err(), "pushed a fourth time after the restart");
+        assert_eq!(unread_ids(&d, &to), ids);
+        // Later mail is pushed for it to confirm, and what was given up on is not pushed with it.
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let next = d.send("codex:1".into(), &to, "after the update", None, true, false, None, vec![]).await.unwrap();
+        let (line, pushed) = next_push(&mut rx);
+        assert!(pushed == next.ids && line.contains(r#""enqueue_ack":true"#), "{line}");
+        assert!(rx.try_recv().is_err(), "what was given up on is pushed with later mail");
+        assert_eq!(state(&d), (GAVE_UP, false, false));
+        assert_eq!(unread_ids(&d, &to), [ids, next.ids].concat());
+        drop(d);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     #[test]
     fn what_is_kept_of_a_push_is_read_back_only_for_the_session_it_went_into() {
         let kept = kept_push(1_700_000_000_000, 2, "claude-code:a b");
