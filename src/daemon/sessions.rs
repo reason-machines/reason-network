@@ -51,8 +51,12 @@ impl Daemon {
     pub(super) fn register(self: &Arc<Self>, conn: Option<u64>, reg: SessionReg, git: GitInfo) -> Result<Registered> {
         let (registered, pending) = self.register_quiet(conn, reg, git)?;
         let key = pending.0;
+        let mut g = self.inner.lock().unwrap();
+        // What was pushed into it before and never confirmed is not pushed afresh.
+        if registered.enqueue_ack {
+            self.resume_enqueue(&mut g, &key);
+        }
         if !pending.1.is_empty() {
-            let mut g = self.inner.lock().unwrap();
             self.deliver(&mut g, &key, pending.1, true);
         }
         Ok(registered)

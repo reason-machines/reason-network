@@ -401,7 +401,7 @@ fn claude_allow_ask(remove: bool, dry: bool, r: &mut Report) -> Result<()> {
 }
 
 /// Allows [`CLAUDE_ALLOWED`] in Claude Code's settings `v` (read from `path`), or takes those rules out again.
-fn claude_allow(v: &mut Value, path: &Path, remove: bool) -> Result<()> {
+pub(crate) fn claude_allow(v: &mut Value, path: &Path, remove: bool) -> Result<()> {
     let perms = obj(obj(v)?.entry("permissions").or_insert_with(|| json!({})))?;
     let Some(allow) = perms.entry("allow").or_insert_with(|| json!([])).as_array_mut() else {
         return Err(anyhow!("{}: permissions.allow isn't a list", path.display()));

@@ -441,18 +441,8 @@ claude_proc.kill()
 # Pushing through Claude Code's MCP server, whenever Claude Code lists its inbox in its registry: before the server
 # starts, after its first tool call, or right after `tools/list` (the call at once, or 3 s later). Every message is
 # either put into the inbox or left unread, and the sender is told which. The adapter taking a message is not its
-# handoff, and neither is its server writing it into the inbox: the session confirms it with `acknowledge_delivery`
-# (`Request::Enqueued`), as the last line of the pushed text asks, and that marks the receipt.
+# handoff: that is confirmed once its server has put it in the inbox (`Request::Delivered`), which marks the receipt.
 PENDING = "accepted by the delivery adapter; waiting for its handoff acknowledgment"
-ACK_LINE = re.compile(r"acknowledge_delivery with ids (\[.*?\])")
-def confirm(p, frames, rid):
-    """What Claude Code does with what was pushed into it: confirms the ids its last line names."""
-    texts = [json.loads(l)["message"]["content"] for f in frames for l in f.splitlines() if '"type":"user"' in l]
-    ids = [i for t in texts for m in ACK_LINE.finditer(t) for i in json.loads(m.group(1))]
-    if ids:
-        rpc(p, {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "acknowledge_delivery", "arguments": {"ids": ids}}})
-        reply(p, rid)
-    return ids
 def handed_off(out, secs=0):
     m = re.search(r"message id (\S+)", out)
     deadline = time.time() + secs
@@ -507,34 +497,26 @@ def push_case(name, when):
         time.sleep(3)
     time.sleep(2)
     got = "".join(frames)
-    # Written into the inbox is not handed over yet; confirmed by the session, it is.
-    written = {body: handed_off(out) for body, out in sent.items()}
-    confirm(p, list(frames), 40)
     # Read before check_inbox: reading unread mail through the tool hands it to the agent too.
     before = {body: handed_off(out, 5 if body in got else 0) for body, out in sent.items()}
     rpc(p, {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "check_inbox", "arguments": {}}})
     unread = json.dumps(reply(p, 4))
     for body, out in sent.items():
         # Told it was delivered, it is in the inbox. Told the adapter took it, or that it was queued, it is in the inbox
-        # or unread: never lost. And its receipt says handed to the agent only once the session confirmed what its
-        # inbox got, or check_inbox has it.
+        # or unread: never lost. And its receipt says handed to the agent only once the inbox or check_inbox has it.
         told = ("delivered" if "delivered into the session" in out else "handoff pending" if PENDING in out
                 else "queued" if "queued" in out else "unknown")
         handed = handed_off(out)
         check(f"push, inbox listed {when}: '{body}' reached the session as the sender was told ({told})",
               told != "unknown" and ((body in got) if told == "delivered" else (body in unread) != (body in got))
-              and not written[body] and before[body] == (body in got) and handed == ((body in got) or (body in unread)),
-              f"send said: {out}\nhanded to agent on the write: {written[body]}, once confirmed: {before[body]}, after check_inbox: {handed}\ninbox got: {got[-400:]}\nunread: {unread[-400:]}")
-    # Once Claude Code has listed it, the inbox is used, and the handoff is confirmed by the session.
+              and before[body] == (body in got) and handed == ((body in got) or (body in unread)),
+              f"send said: {out}\nhanded to agent: {before[body]}, after check_inbox: {handed}\ninbox got: {got[-400:]}\nunread: {unread[-400:]}")
+    # Once Claude Code has listed it, the inbox is used, and the handoff is confirmed.
     body = f"push {name} last"
-    seen = len(frames)
     out = run("send", to, body)
     time.sleep(2)
-    written = handed_off(out)
-    confirmed = confirm(p, frames[seen:], 41)
     check(f"push, inbox listed {when}: once listed, mail goes into it",
-          ("delivered into the session" in out or PENDING in out) and body in "".join(frames) and not written
-          and len(confirmed) == 1 and handed_off(out, 5),
+          ("delivered into the session" in out or PENDING in out) and body in "".join(frames) and handed_off(out, 5),
           out + "".join(frames)[-300:])
     p.kill()
     proc.kill()
