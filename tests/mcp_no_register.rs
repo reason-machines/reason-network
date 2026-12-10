@@ -202,6 +202,30 @@ fn no_register_agents_get_only_their_own_replies() {
     assert_eq!(asked["result"]["isError"], true, "{asked}");
 }
 
+/// A --no-register agent waiting in check_inbox takes only the replies to what it sent: other mail to the mailbox
+/// isn't reported as delivered to a waiting session, and stays for `listen --as tasks`.
+#[test]
+fn no_register_waits_leave_other_mail_queued_not_delivered() {
+    let (home, folder) = team("queued");
+    let mut a = Mcp::start(&home.0, &folder, &["--no-register"], &[]);
+    let to_a = a.send(2, "alice/role", "from a");
+    a.start_tool(3, "check_inbox", json!({"wait_secs": 20}));
+    std::thread::sleep(Duration::from_millis(500));
+    let sent = run(&home.0, &["send", "--from", "alice/role", "alice/tasks", "for nobody"]);
+    assert!(sent.contains("alice/tasks: queued") && !sent.contains("delivered"), "{sent}");
+    // The agent is still waiting: that mail wasn't its to take.
+    assert!(a.replies.recv_timeout(Duration::from_secs(2)).is_err(), "the wait ended on mail that wasn't a reply");
+    // Nor is it told to go and read it.
+    let mut b = Mcp::start(&home.0, &folder, &["--no-register"], &[]);
+    let to_b = b.call(2, "send_message", json!({"to": "alice/role", "message": "from b"}));
+    assert!(!to_b.contains("unread message"), "{to_b}");
+    run(&home.0, &["send", "--from", "alice/role", "--reply-to", &to_a, "alice/tasks", "reply for a"]);
+    let got = Mcp::tool_text(&a.reply(3));
+    assert!(got.contains("reply for a") && !got.contains("for nobody"), "{got}");
+    let left = run(&home.0, &["listen", "--as", "tasks", "--wait", "0"]);
+    assert!(left.contains("for nobody") && !left.contains("reply for a"), "{left}");
+}
+
 /// A session whose hooks said its folder is off gets nothing from a shared --no-register server either.
 #[test]
 fn no_register_keeps_a_session_in_an_off_folder_off() {

@@ -349,7 +349,7 @@ impl ReasonNetworkMcp {
             let res = self.own_replies(&key, a.wait_secs.unwrap_or(0), &ctx).await;
             return Ok(self.finish(&key, res, false).await);
         }
-        let req = Request::Inbox { key: key.clone(), wait_secs: a.wait_secs.unwrap_or(0), peek: true };
+        let req = Request::Inbox { key: key.clone(), wait_secs: a.wait_secs.unwrap_or(0), peek: true, passive: false };
         let got = tokio::select! {
             r = self.link.call::<Inbox>(req) => r,
             _ = ctx.ct.cancelled() => Ok(Inbox { messages: Vec::new(), text: String::new() }),
@@ -557,12 +557,13 @@ impl ReasonNetworkMcp {
     /// `--no-register`'s `check_inbox`: the replies to what this process sent, waiting up to `wait_secs` for one. Only
     /// those are marked read, so agents sharing the mailbox never get each other's, and other mail stays for
     /// `listen --as tasks`. Each wait is this process's alone: giving up on it ends no one else's (no `StopWaiting`,
-    /// which ends every wait on the mailbox), and the daemon's wait it leaves behind only peeks.
+    /// which ends every wait on the mailbox), and the daemon's wait it leaves behind only peeks. The wait is `passive`:
+    /// the mailbox doesn't count as waiting for messages, so a sender isn't told "delivered" for mail no agent takes.
     async fn own_replies(&self, key: &str, wait_secs: u64, ctx: &RequestContext<RoleServer>) -> Result<String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs.min(600));
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs();
-            let req = Request::Inbox { key: key.to_string(), wait_secs: left, peek: true };
+            let req = Request::Inbox { key: key.to_string(), wait_secs: left, peek: true, passive: true };
             let got = tokio::select! {
                 r = self.link.call::<Inbox>(req) => r?,
                 _ = ctx.ct.cancelled() => anyhow::bail!("cancelled"),
@@ -600,6 +601,25 @@ impl ReasonNetworkMcp {
         self.link.call::<Option<String>>(Request::Linked { agent: agent.into(), pid }).await.ok().flatten()
     }
 
+    /// The unread mail `check_inbox` would give this process. With `--no-register` that is only the replies to what
+    /// it sent: the shared mailbox's other mail isn't its to read, so it isn't told to go and read it.
+    async fn unread(&self, key: &str) -> Option<Unread> {
+        if !self.no_register {
+            return self.link.call::<Unread>(Request::Unread { key: key.to_string() }).await.ok();
+        }
+        let req = Request::Inbox { key: key.to_string(), wait_secs: 0, peek: true, passive: true };
+        let got = self.link.call::<Inbox>(req).await.ok()?;
+        let sent = self.sent.lock().unwrap();
+        let mut u = Unread { count: 0, from: Vec::new() };
+        for m in got.messages.iter().filter(|m| m.reply_to.as_ref().is_some_and(|r| sent.contains(r))) {
+            u.count += 1;
+            if !u.from.contains(&m.from) {
+                u.from.push(m.from.clone());
+            }
+        }
+        Some(u)
+    }
+
     /// Tool result text, plus a note about unread mail so pull-only agents notice it, and how to join a team on a
     /// machine that isn't in one.
     async fn finish(&self, key: &str, res: Result<String>, notice: bool) -> CallToolResult {
@@ -610,7 +630,7 @@ impl ReasonNetworkMcp {
         match res {
             Ok(mut text) => {
                 if notice
-                    && let Ok(u) = self.link.call::<Unread>(Request::Unread { key: key.to_string() }).await
+                    && let Some(u) = self.unread(key).await
                     && let Some(n) = render::unread_notice(&u)
                 {
                     text.push_str("\n\n");

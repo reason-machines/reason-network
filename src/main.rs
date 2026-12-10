@@ -631,7 +631,8 @@ async fn cli(cmd: Cmd) -> Result<()> {
             }
             let address = cli_session(&link, &id, "stop").await?.address.unwrap_or_default();
             let key = format!("cli:{id}");
-            let i: Inbox = link.call(Request::Inbox { key: key.clone(), wait_secs: wait, peek: true }).await?;
+            let i: Inbox =
+                link.call(Request::Inbox { key: key.clone(), wait_secs: wait, peek: true, passive: false }).await?;
             if i.messages.is_empty() && wait == 0 {
                 println!("No messages. You are {address}.");
             } else if i.messages.is_empty() {
