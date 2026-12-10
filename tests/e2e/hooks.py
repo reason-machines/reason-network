@@ -564,12 +564,18 @@ reply(ex, 1)
 rpc(ex, {"jsonrpc": "2.0", "method": "notifications/initialized"})
 rpc(ex, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}, "_meta": {"sessionId": "ephemeral-3", "threadId": "ephemeral-3"}}})
 eph_listing = json.dumps(reply(ex, 2))
-eph3("post-tool-use")
+eph3("user-prompt-submit")
 out = run("who", "titles")
-ex.kill()
-ex.wait(timeout=5)
 check("…yet one whose hooks named no transcript still registers through its MCP server, and list_team answers",
       '"isError": true' not in eph_listing and "titles-codex" in eph_listing and out.count("titles-codex") == 2, out + eph_listing)
+# Its hooks still serve it once it is a session: mail to it comes at its next tool call, as to any Codex thread.
+eph3_name = next((n for n in re.findall(r"titles-codex[-\w]*", out) if n != "titles-codex"), "")
+sent = run("send", eph3_name or "titles-codex-2", "ephemeral: look at PR 34")
+shown = eph3("post-tool-use")
+check("…and mail to it is printed by its post-tool-use hook, sent as reaching it at its next tool call",
+      eph3_name != "" and "next tool call" in sent and "PR 34" in shown, f"{eph3_name!r}\n{sent}\n{shown}\n{out}")
+ex.kill()
+ex.wait(timeout=5)
 
 # The daemon being down never breaks the agent.
 run("stop")

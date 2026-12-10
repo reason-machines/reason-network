@@ -397,6 +397,7 @@ async fn cli_session(link: &std::sync::Arc<Link>, id: &str, event: &str) -> Resu
         dirs: Vec::new(),
         keep: true,
         codex_home: None,
+        no_transcript: false,
     });
     link.call(req).await
 }

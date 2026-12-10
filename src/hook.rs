@@ -66,7 +66,7 @@ async fn handle(
     let v: Value = serde_json::from_str(input.trim_start_matches('\u{feff}')).unwrap_or(Value::Null);
     let agent = agent::from_client_name(agent_name).unwrap_or(agent_name);
     let str_at = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-    if (agent == "grok" && grok_ignores(event, &v)) || (agent == "codex" && codex_ephemeral(&v)) {
+    if agent == "grok" && grok_ignores(event, &v) {
         return None;
     }
 
@@ -120,6 +120,7 @@ async fn handle(
         dirs: dirs.into_iter().skip(1).collect(),
         keep: false,
         codex_home: (agent == "codex").then(|| codex_home(std::env::var_os("CODEX_HOME"))).flatten(),
+        no_transcript: agent == "codex" && codex_ephemeral(&v),
     });
     let reply: HookReply = link.call(req).await.ok()?;
     if off {
@@ -169,8 +170,8 @@ fn grok_ignores(event: &str, v: &Value) -> bool {
 }
 
 /// Codex's ephemeral threads (the Codex app names a chat with one, for instance) keep no rollout, so their hooks name no
-/// transcript: no chat anyone can come back to or reach, so never a session here, nor a name taken from the chats that
-/// are. Older Codex, whose hooks don't name one at all, is not this.
+/// transcript: their hooks never put a session here, nor take a name from the chats that are, yet serve one its MCP
+/// server registered (an `--ephemeral` run that calls a tool). Older Codex, whose hooks don't name one at all, is not this.
 fn codex_ephemeral(v: &Value) -> bool {
     v.get("transcript_path").is_some_and(Value::is_null)
 }
