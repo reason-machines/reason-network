@@ -259,7 +259,6 @@ impl Daemon {
                 tier: Tier::Push,
                 name: if named { c.label() } else { None },
                 claude_dir: None,
-                knows_no_transcript: false,
             };
             if let Err(e) = self.register(None, reg, git) {
                 super::log(&format!("adding the Claude session of process {}: {e:#}", c.pid));
@@ -634,7 +633,6 @@ mod tests {
                 tier: Tier::Push,
                 name: None,
                 claude_dir: None,
-                knows_no_transcript: false,
             };
             d.register(Some(conn), reg, GitInfo::default()).unwrap().name
         };
@@ -687,7 +685,6 @@ mod tests {
             tier: Tier::Push,
             name: None,
             claude_dir: Some(profile.to_string_lossy().into_owned()),
-            knows_no_transcript: false,
         };
         assert_eq!(d.register(Some(1), reg, GitInfo::default()).unwrap().name, "api-claude");
         let rows = d.local_rows(None, false).await.unwrap();
@@ -715,7 +712,6 @@ mod tests {
             tier: Tier::Push,
             name: None,
             claude_dir: Some("/home/u/.claude-b".into()),
-            knows_no_transcript: false,
         };
         assert_eq!(d.register(Some(1), reg, GitInfo::default()).unwrap().name, "api-claude");
         // `/clear` there: that profile's registry names the new conversation; the daemon can't post into it.
@@ -742,7 +738,6 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
-            knows_no_transcript: false,
         };
         d.register(Some(1), codex, GitInfo::default()).unwrap();
         // A session in the other profile with no MCP server of ours: only its registry entry knows of it.
@@ -773,7 +768,6 @@ mod tests {
             tier: Tier::Push,
             name: None,
             claude_dir: Some(profile.to_string_lossy().into_owned()),
-            knows_no_transcript: false,
         };
         d.register(Some(1), reg, GitInfo::default()).unwrap();
         // A session there with no MCP server of ours: only that profile's registry knows of it.
@@ -808,7 +802,6 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
-            knows_no_transcript: false,
         };
         assert_eq!(d.register(Some(1), reg, GitInfo::default()).unwrap().name, "api-claude-2");
         // The scan, again and again, leaves it alone.
@@ -835,7 +828,6 @@ mod tests {
                 tier: Tier::Pull,
                 name: None,
                 claude_dir: None,
-                knows_no_transcript: false,
             };
             d.register(Some(conn), reg, GitInfo::default()).unwrap().name
         };
@@ -899,7 +891,6 @@ mod tests {
             tier: Tier::Pull,
             name: Some(first.clone()),
             claude_dir: None,
-            knows_no_transcript: false,
         };
         d.register(Some(10), asked, GitInfo::default()).unwrap();
         titled("i", "Rename me too");
@@ -941,7 +932,6 @@ mod tests {
                 tier: Tier::Pull,
                 name: name.map(str::to_string),
                 claude_dir: None,
-                knows_no_transcript: false,
             };
             d.register(Some(conn), reg, GitInfo::default()).unwrap().name
         };
@@ -1078,7 +1068,6 @@ mod tests {
             tier: Tier::Pull,
             name: Some("terminal".into()),
             claude_dir: None,
-            knows_no_transcript: false,
         };
         assert_eq!(d.register(Some(1), reg, GitInfo::default()).unwrap().name, "terminal");
         let mut theirs = d.row("terminal", "cli", "/", None);

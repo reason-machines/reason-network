@@ -57,10 +57,6 @@ pub struct SessionReg {
     /// names it. The daemon may run with another's (one started by another profile, or by no Claude at all).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_dir: Option<String>,
-    /// Its MCP server knows [`NO_TRANSCRIPT`]: one of an earlier release gives up its whole reconnect on a refusal that
-    /// isn't exactly `OFF_HERE`, so the daemon says only that to it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub knows_no_transcript: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,8 +64,7 @@ pub struct HookCall {
     #[serde(default)]
     pub through_reason: Option<bool>,
     pub agent: String,
-    /// `start`, `prompt`, `tool`, `stop`, `end`, `doing` (only reports what the session is doing), or `no_transcript`
-    /// (a Codex thread that keeps no local transcript: never a session, by its hooks or its MCP server).
+    /// `start`, `prompt`, `tool`, `stop`, `end`, or `doing` (only reports what the session is doing).
     pub event: String,
     pub session_id: String,
     #[serde(default)]
@@ -349,14 +344,6 @@ pub fn error_code(error: &str) -> Option<&'static str> {
         None
     }
 }
-
-/// What a Codex thread that keeps no local transcript hears when its MCP server asks to be a session.
-pub const NO_TRANSCRIPT: &str =
-    "This Codex thread keeps no transcript on this computer, so it isn't a session on Reason Network";
-
-/// The daemon's line `{"event": "forget", "key": ...}`: the MCP server stops re-registering session `key` when it
-/// reconnects. Not an [`Event`]: an MCP server of an earlier release reads it as one it doesn't know, and ignores it.
-pub const FORGET: &str = "forget";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]

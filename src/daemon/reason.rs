@@ -142,7 +142,6 @@ impl Daemon {
                     tier: Tier::Push,
                     name,
                     claude_dir: None,
-                    knows_no_transcript: false,
                 };
                 self.register(None, reg, git)?;
             }

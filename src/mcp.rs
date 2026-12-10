@@ -441,7 +441,6 @@ impl ReasonNetworkMcp {
             name: None,
             // Where its Claude Code keeps the registry that names it: ours, which the daemon may not share.
             claude_dir: claude_dir_of(agent),
-            knows_no_transcript: false,
         };
         self.link.register(reg).await?;
         Ok(key)
