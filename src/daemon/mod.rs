@@ -201,9 +201,9 @@ struct Live {
     stop_gen: u64,
     /// Its MCP connection pushes into it (it registered as `push`, knowing the agent's inbox). Claude Code's only.
     mcp_push: bool,
-    /// Mail pushed into it while it confirms its pushes itself ([`SessionReg::enqueue_ack`]), by message id: how often
-    /// each was pushed ([`mail::GAVE_UP`] once that was as often as it gets). It may confirm these and no others.
-    pushed: HashMap<String, u8>,
+    /// Mail pushed into it while it confirms its pushes itself ([`SessionReg::enqueue_ack`]), by message id. It may
+    /// confirm these and no others.
+    pushed: HashMap<String, mail::Pushed>,
     /// It left a push unconfirmed as often as it gets: nothing is pushed into it until it confirms one or registers
     /// again.
     ack_missed: bool,

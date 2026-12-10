@@ -84,6 +84,21 @@ impl Link {
         })
     }
 
+    /// A link whose daemon is the test: the lines sent to it, and a way to answer them.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn fake() -> (Arc<Self>, mpsc::UnboundedReceiver<String>, impl Fn(&str)) {
+        let link = Self::existing();
+        let (tx, sent) = mpsc::unbounded_channel();
+        let conn = Conn {
+            tx,
+            pending: Pending::default(),
+            alive: Arc::new(AtomicBool::new(true)),
+            unmatched: Default::default(),
+        };
+        *link.conn.lock().await = Some(conn.clone());
+        (link, sent, move |line: &str| conn.dispatch(line, None))
+    }
+
     pub async fn call<T: DeserializeOwned>(self: &Arc<Self>, req: Request) -> Result<T> {
         let conn = self.connect().await?;
         let v = self.raw(&conn, &req).await?;

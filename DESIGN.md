@@ -351,9 +351,16 @@ A write to that inbox is an attempt: a session that was reconnecting may never h
 server registers with `enqueue_ack`, and a push into such a session stays unread, and in flight, until the session
 itself confirms it: the pushed text ends with a line naming the `acknowledge_delivery` tool and the message ids, and
 the tool sends `enqueued`. The daemon takes that only over the session's own connection and only for ids it pushed
-into that session; any other id is refused and changes nothing. Unconfirmed after 91 seconds, the same message is
+into that session; any other id is refused and changes nothing. Unconfirmed after 85 seconds, the same message is
 pushed again under the same id, three times in all; then it is left unread for the session's hooks and `check_inbox`
 (which such a session keeps), and nothing more is pushed into the session until it confirms a push or registers again.
+Claude Code takes a push between tool calls, so a session whose hooks say it is in a turn is not pushed to again: its
+85 seconds start when the turn pauses (after 10 minutes in a turn it is pushed again all the same, since an interrupted
+turn never says it ended), and the mail stays in flight meanwhile, so its hooks don't show it a second time. A session
+without hooks has only the time since the push.
+`acknowledge_delivery(ids)` is shown to Claude Code only, with the one rule about it in the server's instructions, and
+`setup` allows it in Claude Code's settings beside `ask_user`, so that confirming never waits on a permission prompt
+(a session set up before it is asked once; `doctor` calls it out of date until `setup` runs again).
 Everything `enqueue_ack` adds is left off the wire unless a registration asks for it. A server from before it (and
 Hermes, Antigravity, the bridge) doesn't: its `delivered` after the write is the whole acknowledgement, as it always
 was, and so is the daemon's own write into a session with no server. A new server on an older daemon is told nothing
@@ -418,8 +425,6 @@ Four tools, none of which an agent has to call unless it wants to message someon
   a machine without a desktop says so. With `notify`, `to` may be your own user: then only the pop-up, on each of
   your machines that is on (an agent that needs its user).
 - `check_inbox(wait_secs?)`: unread messages; can block waiting for a reply.
-- `acknowledge_delivery(ids)`: Claude Code only. Confirms the pushed messages the line after them names; until then
-  they are unread.
 - `ask_user(question, about?)`: asks the session's own person with a pop-up on its machine and waits (up to 10
   minutes) for Approve or Deny, with a note: on macOS and Windows a floating panel that doesn't take the keyboard
   (Return approves once it is clicked into, Escape denies), on Linux a notification with buttons (no note; libnotify

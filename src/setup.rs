@@ -330,7 +330,9 @@ fn claude(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     let mut r = Report { agent: "Claude Code", ..Default::default() };
     // A settings file it can't read is left alone: the rest of the setup still goes ahead.
     if let Err(e) = claude_allow_ask(remove, dry, &mut r) {
-        r.notes.push(format!("couldn't allow ask_user in Claude Code's settings ({e:#}): it asks once to allow it"));
+        r.notes.push(format!(
+            "couldn't allow ask_user and acknowledge_delivery in Claude Code's settings ({e:#}): it asks once to allow each"
+        ));
     }
     let get = |name: &str| -> Result<(bool, bool)> {
         let out = Command::new(&bin).args(["mcp", "get", name]).stdin(std::process::Stdio::null()).output()?;
@@ -384,29 +386,41 @@ fn claude(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     Ok(Some(r))
 }
 
-/// `ask_user` only shows the person a pop-up, so it is allowed: it never waits on a prompt in a terminal nobody is
-/// watching. The other tools keep Claude Code's own permission prompts.
+/// The tools Claude Code may call without asking. `ask_user` only shows the person a pop-up: it never waits on a prompt
+/// in a terminal nobody is watching. `acknowledge_delivery` only tells this machine's daemon that a message pushed into
+/// the session arrived: waiting on a prompt nobody answers, the push would never be confirmed. The other tools keep
+/// Claude Code's own permission prompts.
+const CLAUDE_ALLOWED: [&str; 2] = ["ask_user", "acknowledge_delivery"];
+
 fn claude_allow_ask(remove: bool, dry: bool, r: &mut Report) -> Result<()> {
-    let rule = format!("mcp__{AGENT_NAME}__ask_user");
     let path = paths::claude_dir().join("settings.json");
     let mut v = read_json(&path)?;
-    let perms = obj(obj(&mut v)?.entry("permissions").or_insert_with(|| json!({})))?;
+    claude_allow(&mut v, &path, remove)?;
+    r.write_json(&path, &v, dry)?;
+    Ok(())
+}
+
+/// Allows [`CLAUDE_ALLOWED`] in Claude Code's settings `v` (read from `path`), or takes those rules out again.
+fn claude_allow(v: &mut Value, path: &Path, remove: bool) -> Result<()> {
+    let perms = obj(obj(v)?.entry("permissions").or_insert_with(|| json!({})))?;
     let Some(allow) = perms.entry("allow").or_insert_with(|| json!([])).as_array_mut() else {
         return Err(anyhow!("{}: permissions.allow isn't a list", path.display()));
     };
-    if remove {
-        allow.retain(|x| *x != rule);
-    } else if !allow.iter().any(|x| *x == rule) {
-        allow.push(json!(rule));
+    for tool in CLAUDE_ALLOWED {
+        let rule = format!("mcp__{AGENT_NAME}__{tool}");
+        if remove {
+            allow.retain(|x| *x != rule);
+        } else if !allow.iter().any(|x| *x == rule) {
+            allow.push(json!(rule));
+        }
     }
     // Nothing of the user's own left: no empty lists behind.
     if allow.is_empty() {
         perms.remove("allow");
     }
     if perms.is_empty() {
-        obj(&mut v)?.remove("permissions");
+        obj(v)?.remove("permissions");
     }
-    r.write_json(&path, &v, dry)?;
     Ok(())
 }
 
@@ -1778,6 +1792,27 @@ mod tests {
             "[mcp_servers.reason-network]\ncommand = '{}'\nargs = [\"mcp\"]\nenv = {{ REASON_NETWORK_AGENT = \"codex\", REASON_NETWORK_HOME = \"{home}\" }}\ntool_timeout_sec = 660\n\n[mcp_servers.other]\ncommand = \"/bin/echo\"\n",
             exe.display()
         )
+    }
+
+    #[test]
+    fn claude_code_is_allowed_the_two_tools_that_must_not_wait_on_a_prompt() {
+        let path = Path::new("settings.json");
+        // One set up before `acknowledge_delivery`: it gets the new rule, once, and keeps what is its user's.
+        let mut v = json!({"model": "kept", "permissions": {"allow": ["Bash(ls)", "mcp__reason-network__ask_user"]}});
+        claude_allow(&mut v, path, false).unwrap();
+        claude_allow(&mut v, path, false).unwrap();
+        let rules = ["Bash(ls)", "mcp__reason-network__ask_user", "mcp__reason-network__acknowledge_delivery"];
+        assert_eq!(v, json!({"model": "kept", "permissions": {"allow": rules}}));
+        claude_allow(&mut v, path, true).unwrap();
+        assert_eq!(v, json!({"model": "kept", "permissions": {"allow": ["Bash(ls)"]}}));
+        // Nothing of the user's own: nothing is left behind.
+        let mut v = json!({});
+        claude_allow(&mut v, path, false).unwrap();
+        assert_eq!(v["permissions"]["allow"].as_array().map(Vec::len), Some(2));
+        claude_allow(&mut v, path, true).unwrap();
+        assert_eq!(v, json!({}));
+        let mut v = json!({"permissions": {"allow": "all"}});
+        assert!(claude_allow(&mut v, path, false).unwrap_err().to_string().contains("permissions.allow isn't a list"));
     }
 
     #[test]

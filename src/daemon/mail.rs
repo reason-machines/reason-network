@@ -1,7 +1,8 @@
 //! Sending, receiving and delivering messages.
 //!
 //! Delivery is at least once: a message stays unread until whoever showed it to the agent confirms
-//! with `Delivered`. Messages handed to a push channel or a hook are "in flight" meanwhile, so the inbox and hooks
+//! with `Delivered` (or, pushed into a session that asked to confirm its pushes itself, until that session does, with
+//! `Enqueued`). Messages handed to a push channel or a hook are "in flight" meanwhile, so the inbox and hooks
 //! don't show them a second time.
 
 use super::{Daemon, Inner, directory::Target, log};
@@ -33,14 +34,33 @@ const LOOP_WINDOW: Duration = Duration::from_secs(600);
 /// A push or hook not confirmed within this long is shown through the inbox and hooks again.
 const IN_FLIGHT_TTL: Duration = Duration::from_secs(90);
 /// How often a message is pushed into a session that confirms its pushes itself ([`SessionReg::enqueue_ack`]) and
-/// has yet to confirm this one: once, and twice more, each [`ENQUEUE_RETRY`] after the last. Then it is left unread for
-/// the session's hooks and `check_inbox`, and nothing is pushed into the session until it confirms a push or registers
-/// again.
+/// has yet to confirm this one: once, and twice more, each [`ENQUEUE_RETRY`] after the last (longer for a session in a
+/// turn, see [`Daemon::push_again`]). Then it is left unread for the session's hooks and `check_inbox`, and nothing is
+/// pushed into the session until it confirms a push or registers again.
 const ENQUEUE_ATTEMPTS: u8 = 3;
-/// How long such a session has to confirm a push before it is pushed again: until it is no longer in flight.
-const ENQUEUE_RETRY: Duration = Duration::from_secs(IN_FLIGHT_TTL.as_secs() + 1);
-/// In [`super::Live::pushed`]: pushed [`ENQUEUE_ATTEMPTS`] times and given up on. Never pushed again.
-pub(super) const GAVE_UP: u8 = u8::MAX;
+/// How long such a session has to confirm a push before it is pushed again: a little less than the push is in flight,
+/// so what becomes of it is decided before the session's hooks could show it as well.
+const ENQUEUE_RETRY: Duration = Duration::from_secs(IN_FLIGHT_TTL.as_secs() - 5);
+/// In [`Pushed::times`]: pushed [`ENQUEUE_ATTEMPTS`] times and given up on. Never pushed again.
+const GAVE_UP: u8 = u8::MAX;
+/// How long a push waits for a session in a turn to pause before it is made again all the same: an interrupted turn
+/// never says it ended, and mail must not wait on one for good.
+const TURN_PATIENCE: Duration = Duration::from_secs(600);
+/// Past this many, [`super::Live::pushed`] keeps only the mail its session has yet to read.
+const PUSHED_KEPT: usize = 256;
+
+/// A message pushed into a session that confirms its pushes itself.
+pub(super) struct Pushed {
+    /// How often ([`GAVE_UP`] once that was as often as it gets).
+    times: u8,
+    /// When it was last pushed (ms), which also tells that push from the ones before: a session that paused since
+    /// has had no time yet to confirm it.
+    at: i64,
+    /// Its mark in `Inner::in_flight` from that push: the push's own for as long as it is this one (a hook that takes
+    /// the message later puts its own).
+    mark: Instant,
+}
+
 /// How often a Codex session's rollout is checked while mail waits for a hook of its turn.
 const CODEX_TURN_POLL: Duration = Duration::from_secs(2);
 /// An offline Codex thread seen within this long gets its wake mail through `codex queue`, so the first message starts
@@ -166,7 +186,8 @@ const NOT_PUSHED_HERE: &str = "only acknowledge messages pushed into this sessio
 /// then, never ends this way.
 fn ack_line(ids: &[String]) -> String {
     let ids = serde_json::to_string(ids).expect("ids serialize");
-    format!("[Reason Network] Pushed to you: call acknowledge_delivery with ids {ids} so it counts as received.")
+    let tool = format!("mcp__{}__acknowledge_delivery", crate::AGENT_NAME);
+    format!("[Reason Network] Pushed to you: call {tool} with ids {ids} so it counts as received.")
 }
 
 /// The note for mail a session never confirmed, pushed as often as it gets.
@@ -665,11 +686,11 @@ impl Daemon {
                 };
                 let ev = Event::Deliver { key: key.to_string(), ids: ids.clone(), text, enqueue_ack: confirms };
                 let _ = tx.send(serde_json::to_string(&ev).expect("event serializes"));
+                for id in &ids {
+                    g.in_flight.insert(id.clone(), Instant::now());
+                }
                 if confirms {
                     self.await_enqueue(g, key, &ids);
-                }
-                for id in ids {
-                    g.in_flight.insert(id, Instant::now());
                 }
                 ("pushed".into(), "accepted by the delivery adapter; waiting for its handoff acknowledgment".into())
             }
@@ -826,9 +847,9 @@ impl Daemon {
         let Some(l) = g.live.get_mut(key).filter(|l| l.reg.enqueue_ack) else { return false };
         let (before, missed) = (msgs.len(), l.ack_missed);
         msgs.retain(|m| match l.pushed.get_mut(&m.id) {
-            Some(n) if *n >= ENQUEUE_ATTEMPTS => {
-                l.ack_missed |= *n != GAVE_UP;
-                *n = GAVE_UP;
+            Some(p) if p.times >= ENQUEUE_ATTEMPTS => {
+                l.ack_missed |= p.times != GAVE_UP;
+                p.times = GAVE_UP;
                 false
             }
             _ => true,
@@ -840,36 +861,110 @@ impl Daemon {
         msgs.len() < before
     }
 
-    /// Counts a push of `ids` into session `key`, which confirms its pushes itself, and looks again once it has had
-    /// its time to (see [`Self::push_again`]).
+    /// Counts a push of `ids` (in flight by now) into session `key`, which confirms its pushes itself, and looks at
+    /// them again once it has had its time to (see [`Self::push_again`]), for as long as there is something to look at.
     fn await_enqueue(self: &Arc<Self>, g: &mut Inner, key: &str, ids: &[String]) {
-        let Some(l) = g.live.get_mut(key) else { return };
+        let Inner { live, in_flight, store, .. } = g;
+        let Some(l) = live.get_mut(key) else { return };
+        // Kept so that it can confirm one twice: past a point, only for mail it has yet to read.
+        if l.pushed.len() >= PUSHED_KEPT {
+            let unread: Vec<String> =
+                store.unread(&self.addr(&l.name)).unwrap_or_default().into_iter().map(|m| m.id).collect();
+            l.pushed.retain(|id, _| unread.contains(id));
+        }
+        let mut pushes = Vec::new();
         for id in ids {
-            let n = l.pushed.entry(id.clone()).or_default();
-            *n = n.saturating_add(1);
+            let mark = *in_flight.entry(id.clone()).or_insert_with(Instant::now);
+            let p = l.pushed.entry(id.clone()).or_insert(Pushed { times: 0, at: 0, mark });
+            (p.times, p.at, p.mark) = (p.times.saturating_add(1), util::now_ms(), mark);
+            pushes.push((id.clone(), p.at));
         }
         // Weak: a daemon that is gone isn't kept, with its database open, for a retry nobody waits for.
-        let (this, key, ids) = (Arc::downgrade(self), key.to_string(), ids.to_vec());
+        let (this, key) = (Arc::downgrade(self), key.to_string());
         tokio::spawn(async move {
-            tokio::time::sleep(ENQUEUE_RETRY).await;
-            if let Some(this) = this.upgrade() {
-                this.push_again(&key, &ids);
+            let mut wait = ENQUEUE_RETRY;
+            loop {
+                tokio::time::sleep(wait).await;
+                match this.upgrade().and_then(|this| this.push_again(&key, &pushes)) {
+                    Some(more) => wait = more,
+                    None => return,
+                }
             }
         });
     }
 
-    /// Pushes again what of `ids` session `key` has neither confirmed nor read another way since they were pushed into
-    /// it: the same messages under the same ids, so a session that did get one knows it. [`Self::deliver`] stops it
-    /// at [`ENQUEUE_ATTEMPTS`].
-    fn push_again(self: &Arc<Self>, key: &str, ids: &[String]) {
+    /// Looks at `pushes` (message ids, each with when this push of it was made) into session `key`: what it has neither
+    /// confirmed nor read another way since is pushed again, the same message under the same id, so a session that
+    /// did get it knows ([`Self::deliver`] stops that at [`ENQUEUE_ATTEMPTS`]). Returns how long until the next look,
+    /// if there is to be one.
+    ///
+    /// Not while the session had no time to confirm it. Claude Code takes a push between tool calls, so a session
+    /// whose hooks say it is in a turn is not pushed to again: its time starts at its next pause, [`ENQUEUE_RETRY`]
+    /// from there, and the mail stays in flight meanwhile, so its hooks don't show it a second time either. For
+    /// [`TURN_PATIENCE`] at most. A session without hooks has only the time since the push.
+    fn push_again(self: &Arc<Self>, key: &str, pushes: &[(String, i64)]) -> Option<Duration> {
         let mut g = self.inner.lock().unwrap();
-        let Some(l) = g.live.get(key).filter(|l| l.reg.enqueue_ack) else { return };
-        let address = self.addr(&l.name);
-        let again: Vec<Message> =
-            g.pending(&address).unwrap_or_default().into_iter().filter(|m| m.wake && ids.contains(&m.id)).collect();
-        if !again.is_empty() {
-            self.deliver(&mut g, key, again, true);
+        let Inner { live, in_flight, store, .. } = &mut *g;
+        let l = live.get_mut(key).filter(|l| l.reg.enqueue_ack)?;
+        let unread = store.unread(&self.addr(&l.name)).unwrap_or_default();
+        let now = util::now_ms();
+        let (mut again, mut taken, mut pushed_ago) = (Vec::new(), None::<Duration>, None::<i64>);
+        for m in unread.into_iter().filter(|m| m.wake) {
+            let Some((_, at)) = pushes.iter().find(|(id, _)| *id == m.id) else { continue };
+            let p = l.pushed.get(&m.id);
+            // Pushed again since: that push has a look of its own. Given up on: there is nothing more to look at.
+            if p.is_some_and(|p| p.at != *at || p.times == GAVE_UP) {
+                continue;
+            }
+            match in_flight.get(&m.id).filter(|at| at.elapsed() < IN_FLIGHT_TTL) {
+                // In flight another way (a hook is showing it, or it was pushed before the session reconnected): looked
+                // at again once that is over.
+                Some(mark) if p.is_none_or(|p| p.mark != *mark) => {
+                    let left = IN_FLIGHT_TTL.saturating_sub(mark.elapsed()) + Duration::from_secs(1);
+                    taken = Some(taken.map_or(left, |t| t.min(left)));
+                }
+                _ => {
+                    if let Some(p) = p {
+                        let ago = (now - p.at).max(0);
+                        pushed_ago = Some(pushed_ago.map_or(ago, |a| a.min(ago)));
+                    }
+                    again.push(m);
+                }
+            }
         }
+        if again.is_empty() {
+            return taken;
+        }
+        let retry = ENQUEUE_RETRY.as_millis() as i64;
+        let wait = match (&l.status, pushed_ago) {
+            (Some(_), Some(ago)) if ago >= TURN_PATIENCE.as_millis() as i64 => None,
+            (Some((status, _)), Some(_)) if status == "busy" => Some(ENQUEUE_RETRY),
+            // It paused since the push: its time to confirm it starts there.
+            (Some((_, since)), Some(ago)) => {
+                let paused = (now - since).max(0);
+                (paused < ago.min(retry)).then(|| Duration::from_millis((retry - paused).unsigned_abs()))
+            }
+            _ => None,
+        };
+        if let Some(wait) = wait {
+            let mark = Instant::now();
+            for m in &again {
+                in_flight.insert(m.id.clone(), mark);
+                if let Some(p) = l.pushed.get_mut(&m.id) {
+                    p.mark = mark;
+                }
+            }
+            return Some(taken.map_or(wait, |t| t.min(wait)));
+        }
+        // Each push starts a look of its own; this one stays with what is in flight another way. What isn't pushed
+        // after all (the session waits in `check_inbox`, or was given up on) is there for its inbox and hooks.
+        for m in &again {
+            in_flight.remove(&m.id);
+        }
+        self.deliver(&mut g, key, again, true);
+        drop(g);
+        self.arrived.notify_waiters();
+        taken
     }
 
     /// Session `key` confirms, over its own connection `conn`, that mail pushed into it is in its conversation: it is
@@ -2555,12 +2650,14 @@ mod tests {
         d.inner.lock().unwrap().store.unread(address).unwrap().into_iter().map(|m| m.id).collect()
     }
 
-    /// The push of `ids` has had its time: they are no longer in flight, and the look that follows is taken.
-    fn retry_time_passes(d: &Arc<Daemon>, key: &str, ids: &[String]) {
-        for id in ids {
-            d.inner.lock().unwrap().in_flight.remove(id);
-        }
-        d.push_again(key, ids);
+    /// The last push of `ids` into `key` has had its time: the look that follows is taken. How long until the next.
+    fn retry_time_passes(d: &Arc<Daemon>, key: &str, ids: &[String]) -> Option<Duration> {
+        let pushed_at = |id: &String| {
+            let g = d.inner.lock().unwrap();
+            g.live.get(key).and_then(|l| l.pushed.get(id)).map_or(0, |p| p.at)
+        };
+        let pushes: Vec<(String, i64)> = ids.iter().map(|id| (id.clone(), pushed_at(id))).collect();
+        d.push_again(key, &pushes)
     }
 
     async fn stage(d: &Arc<Daemon>, from: &str, id: &str) -> String {
@@ -2616,7 +2713,11 @@ mod tests {
         let (mut rx, again) = pushed_into(&d, 8, claude_push(key, true));
         assert_eq!(again, to);
         assert!(rx.try_recv().is_err());
+        // While that push is in flight it is left alone, and looked at again when it no longer is.
+        assert!(retry_time_passes(&d, key, &first).is_some_and(|wait| wait <= IN_FLIGHT_TTL + Duration::from_secs(1)));
+        assert!(rx.try_recv().is_err());
         // That time over, the same message comes under the same id, and is read once the session confirms it.
+        d.inner.lock().unwrap().in_flight.clear();
         retry_time_passes(&d, key, &first);
         let (_, second) = next_push(&mut rx);
         assert_eq!(second, first);
@@ -2679,12 +2780,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_claude_code_session_in_a_turn_is_not_pushed_to_again_until_it_pauses() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let key = "claude-code:a";
+        let reg = SessionReg { agent_session_id: Some("a".into()), ..claude_push(key, true) };
+        let (mut rx, to) = pushed_into(&d, 7, reg);
+        let hook = |event: &str| HookCall { agent: agent::CLAUDE_CODE.into(), ..codex_hook("a", event, None) };
+        // Its hooks say it is in a turn: Claude Code takes a push between tool calls, and this one is in one.
+        d.hook(hook("prompt")).await.unwrap();
+        let ids = d.send("codex:1".into(), &to, "mid-turn", None, true, false, None, vec![]).await.unwrap().ids;
+        assert_eq!(next_push(&mut rx).1, ids);
+        let age = |ms: i64| {
+            let mut g = d.inner.lock().unwrap();
+            let Inner { live, in_flight, .. } = &mut *g;
+            let l = live.get_mut(key).unwrap();
+            let p = l.pushed.get_mut(&ids[0]).unwrap();
+            p.at -= ms;
+            l.status.as_mut().unwrap().1 -= ms;
+            // Its mark in flight ages with it, where this machine's clock goes back that far.
+            if let Some(mark) = in_flight.get_mut(&ids[0])
+                && let Some(aged) = mark.checked_sub(Duration::from_millis(ms.unsigned_abs()))
+            {
+                (*mark, p.mark) = (aged, aged);
+            }
+        };
+        let retry = ENQUEUE_RETRY.as_millis() as i64;
+        // Busy for longer than every push it would have got: one push, unread, in flight (no hook shows it as well),
+        // and nothing given up on.
+        for period in 1..=ENQUEUE_ATTEMPTS + 2 {
+            age(retry);
+            assert_eq!(retry_time_passes(&d, key, &ids), Some(ENQUEUE_RETRY), "period {period}");
+            assert!(rx.try_recv().is_err(), "period {period}: pushed again mid-turn");
+            assert!(d.hook(hook("tool")).await.unwrap().ids.is_empty(), "period {period}: shown by a hook as well");
+        }
+        {
+            let g = d.inner.lock().unwrap();
+            let l = &g.live[key];
+            assert_eq!((l.pushed[&ids[0]].times, l.ack_missed), (1, false));
+            assert!(g.in_flight.contains_key(&ids[0]));
+        }
+        assert_eq!(unread_ids(&d, &to), ids);
+        // Its turn pauses: its time to confirm starts there, not at the push.
+        assert!(d.hook(hook("stop")).await.unwrap().ids.is_empty());
+        let wait = retry_time_passes(&d, key, &ids).expect("waits on");
+        assert!(wait <= ENQUEUE_RETRY && wait > ENQUEUE_RETRY - Duration::from_secs(5), "{wait:?}");
+        assert!(rx.try_recv().is_err());
+        // That over and still unconfirmed, it is pushed again, the same message under the same id.
+        age(retry);
+        assert_eq!(retry_time_passes(&d, key, &ids), None);
+        assert_eq!(next_push(&mut rx).1, ids);
+        assert_eq!(d.inner.lock().unwrap().live[key].pushed[&ids[0]].times, 2);
+        // A turn that never says it ended (it was interrupted) holds mail back only so long.
+        d.hook(hook("prompt")).await.unwrap();
+        age(TURN_PATIENCE.as_millis() as i64);
+        assert_eq!(retry_time_passes(&d, key, &ids), None);
+        assert_eq!(next_push(&mut rx).1, ids);
+        d.handle(7, Request::Enqueued { key: key.into(), ids: ids.clone() }).await.unwrap();
+        assert!(unread_ids(&d, &to).is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_a_session_was_pushed_is_kept_only_so_far_back() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let key = "claude-code:a";
+        let (mut rx, to) = pushed_into(&d, 7, claude_push(key, true));
+        let send = async || d.send("codex:1".into(), &to, "hello", None, true, false, None, vec![]).await.unwrap().ids;
+        let unconfirmed = send().await;
+        {
+            let mut g = d.inner.lock().unwrap();
+            let l = g.live.get_mut(key).unwrap();
+            for n in 0..PUSHED_KEPT {
+                l.pushed.insert(format!("read-long-ago-{n}"), Pushed { times: 1, at: 0, mark: Instant::now() });
+            }
+        }
+        let next = send().await;
+        let kept: Vec<String> = {
+            let g = d.inner.lock().unwrap();
+            let mut kept: Vec<String> = g.live[key].pushed.keys().cloned().collect();
+            kept.sort();
+            kept
+        };
+        let mut unread = [unconfirmed.clone(), next.clone()].concat();
+        unread.sort();
+        assert_eq!(kept, unread, "only its unread mail");
+        // What it has yet to read it can still confirm.
+        let _ = (next_push(&mut rx), next_push(&mut rx));
+        d.handle(7, Request::Enqueued { key: key.into(), ids: [unconfirmed, next].concat() }).await.unwrap();
+        assert!(unread_ids(&d, &to).is_empty());
+    }
+
+    #[tokio::test]
     async fn hermes_and_antigravity_pushes_are_read_on_delivered_and_never_pushed_twice() {
         let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
         d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
         // Hermes registers through the bridge; an Antigravity conversation is attached to the sidecar's connection.
-        let hermes = SessionReg { agent: "hermes".into(), tier: Tier::Push, ..codex("hermes:h") };
-        let (mut hermes_rx, hermes_to) = pushed_into(&d, 7, hermes);
+        // Whatever such a client asks: only Claude Code's sessions confirm their pushes themselves.
+        let hermes = SessionReg { agent: "hermes".into(), tier: Tier::Push, enqueue_ack: true, ..codex("hermes:h") };
+        let (tx, mut hermes_rx) = tokio::sync::mpsc::unbounded_channel();
+        d.inner.lock().unwrap().conns.insert(7, tx);
+        let registered = d.handle(7, Request::Register { session: hermes }).await.unwrap();
+        assert!(registered.get("enqueue_ack").is_none(), "{registered}");
+        let hermes_to = registered["address"].as_str().unwrap().to_string();
         let antigravity = SessionReg { agent: "antigravity".into(), tier: Tier::Turn, ..codex("antigravity:c") };
         let antigravity_to = d.register(None, antigravity, crate::git::GitInfo::default()).unwrap().address;
         let (tx, mut antigravity_rx) = tokio::sync::mpsc::unbounded_channel();

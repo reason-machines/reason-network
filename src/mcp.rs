@@ -634,6 +634,55 @@ mod tests {
         assert!(text.contains("Reply to a message's `from` as given."), "{text}");
     }
 
+    /// What our server does with a push once it has written it into Claude Code's inbox: to a daemon that waits for
+    /// the session to confirm it, nothing; to any other (an older one, whose event doesn't say), `delivered`, as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_into_claude_code_is_the_delivery_unless_the_daemon_waits_for_the_session_to_confirm_it() {
+        use super::*;
+        use std::io::Read;
+        for (event, waits) in [
+            (r#"{"event":"deliver","key":"claude-code:a","ids":["01M"],"text":"hello"}"#, false),
+            (r#"{"event":"deliver","key":"claude-code:a","ids":["01M"],"text":"hello","enqueue_ack":true}"#, true),
+        ] {
+            let dir = std::env::temp_dir().join(format!("rn-mcp-{}", ulid::Ulid::generate()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("s");
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let posted = tokio::task::spawn_blocking(move || {
+                let mut text = String::new();
+                listener.accept().unwrap().0.read_to_string(&mut text).unwrap();
+                text
+            });
+            let (link, mut sent, answer) = Link::fake().await;
+            let server = ReasonNetworkMcp {
+                link,
+                env_agent: Some(agent::CLAUDE_CODE),
+                claude: Arc::new(Mutex::new(Some(Arc::new(ClaudeSocket { path, token: None })))),
+                client_agent: Default::default(),
+                hooks_linked: Default::default(),
+                tool_router: ReasonNetworkMcp::tool_router(),
+            };
+            let event: Event = serde_json::from_str(event).unwrap();
+            let pushing = tokio::spawn(async move { server.on_event(event).await });
+            assert!(posted.await.unwrap().contains("hello"));
+            let _ = std::fs::remove_dir_all(dir);
+            if waits {
+                pushing.await.unwrap();
+                assert!(sent.try_recv().is_err(), "the session confirms it, not the write");
+                continue;
+            }
+            let line = tokio::time::timeout(Duration::from_secs(10), sent.recv()).await.unwrap().unwrap();
+            let said: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                (&said["op"], &said["key"], &said["ids"][0]),
+                (&"delivered".into(), &"claude-code:a".into(), &"01M".into())
+            );
+            answer(&serde_json::to_string(&Reply::ok(said["id"].as_u64().unwrap(), Value::Null)).unwrap());
+            pushing.await.unwrap();
+        }
+    }
+
     #[test]
     fn only_a_claude_code_session_is_told_to_confirm_its_pushes_and_shown_the_tool_for_it() {
         use super::{ACK_RULE, ACK_TOOL, instructions, shown};

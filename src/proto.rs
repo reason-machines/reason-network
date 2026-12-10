@@ -180,7 +180,7 @@ pub enum Request {
         ids: Vec<String>,
     },
     /// The session has these pushed messages in its conversation (see [`SessionReg::enqueue_ack`]): they are read.
-    /// Only for mail the daemon pushed into this very session; anything else refuses the whole request. An older
+    /// Only for mail the daemon pushed into this very session: any other id is refused and changes nothing. An older
     /// daemon doesn't know the request: [`Registered::enqueue_ack`] says whether this one does.
     Enqueued {
         key: String,
