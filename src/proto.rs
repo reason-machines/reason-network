@@ -151,6 +151,11 @@ pub enum Request {
         wait_secs: u64,
         #[serde(default)]
         peek: bool,
+        /// This wait only hands mail on, to a reader that takes some of it (`mcp --no-register` takes the replies to
+        /// what it sent): the session doesn't count as waiting for messages, so what is sent to it meanwhile reports
+        /// as queued, not delivered. Left out when unset, so an older daemon gets the request it knows.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passive: bool,
     },
     /// A session's unread messages, counted.
     Unread {
@@ -187,6 +192,15 @@ pub enum Request {
     Attach {
         agent: String,
         cwd: String,
+    },
+    /// `mcp --no-register`, which registers no session: refused (as registering would be) when the calling session's
+    /// hooks said its folder is off, or, with no session id, while a session of `agent` in an off folder is mid-turn.
+    OffFor {
+        agent: String,
+        key: Option<String>,
+        /// With no key: the agent's process, for an agent known by its hooks (Gemini).
+        #[serde(default)]
+        pid: Option<u32>,
     },
     /// For agents that give their MCP servers no session id, only their hooks (Gemini): the session id the hooks of
     /// agent process `pid` registered, if any.
@@ -588,6 +602,18 @@ mod tests {
         // Without one, nothing new goes to an older daemon.
         let v = serde_json::to_value(Request::Hook(HookCall { codex_home: None, ..h })).unwrap();
         assert!(v.get("codex_home").is_none());
+    }
+
+    #[test]
+    fn an_inbox_wait_says_it_is_passive_only_when_it_is() {
+        let wait = |passive| Request::Inbox { key: "cli:tasks".into(), wait_secs: 5, peek: true, passive };
+        // Unset, nothing new goes to an older daemon; and a request from an older client reads as not passive.
+        let plain = serde_json::to_value(wait(false)).unwrap();
+        assert_eq!(plain, serde_json::json!({"op": "inbox", "key": "cli:tasks", "wait_secs": 5, "peek": true}));
+        assert!(matches!(serde_json::from_value(plain).unwrap(), Request::Inbox { passive: false, .. }));
+        let passive = serde_json::to_value(wait(true)).unwrap();
+        assert_eq!(passive["passive"], true);
+        assert!(matches!(serde_json::from_value(passive).unwrap(), Request::Inbox { passive: true, .. }));
     }
 
     #[test]

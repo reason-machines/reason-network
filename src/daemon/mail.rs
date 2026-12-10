@@ -1127,14 +1127,22 @@ impl Daemon {
 
     /// A session's unread messages. Waits up to `wait_secs` for one. Marks
     /// them read unless `peek`, in which case the client confirms with `Delivered`.
+    #[cfg(test)]
     pub(super) async fn inbox(&self, key: String, wait_secs: u64, peek: bool) -> Result<Inbox> {
+        self.inbox_as(key, wait_secs, peek, false).await
+    }
+
+    /// `inbox`, for a wait that may be `passive`: one that only hands mail on, to a reader that takes some of it and
+    /// leaves the rest (`mcp --no-register`, which takes the replies to what it sent). The session then doesn't count
+    /// as waiting for messages, so mail sent to it meanwhile reports as queued: no agent has it yet.
+    pub(super) async fn inbox_as(&self, key: String, wait_secs: u64, peek: bool, passive: bool) -> Result<Inbox> {
         let (agent, stop) = {
             let g = self.inner.lock().unwrap();
             let l = g.live.get(&key).ok_or_else(unregistered)?;
             (Some(l.reg.agent.clone()), l.stop_gen)
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
-        let _polling = (wait_secs > 0).then(|| Polling::start(self, &key));
+        let _polling = (wait_secs > 0 && !passive).then(|| Polling::start(self, &key));
         loop {
             // Register interest before checking, so a message landing in between still wakes us.
             let arrived = self.arrived.notified();
