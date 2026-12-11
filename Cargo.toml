@@ -51,3 +51,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 lto = true
 codegen-units = 1
 strip = true
+
+# iroh 1.4.1 with its QUIC address discovery cache fixed (n0-computer/iroh#4715): vendor/iroh/src/net_report.rs.
+[patch.crates-io]
+iroh = { path = "vendor/iroh" }
