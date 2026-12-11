@@ -726,16 +726,7 @@ impl Daemon {
     /// Forgets hook-only sessions whose agent is gone or has been silent too long.
     pub(super) fn prune(&self, g: &mut Inner) {
         let now = util::now_ms();
-        let dead: Vec<String> = g
-            .live
-            .iter()
-            .filter(|(_, l)| {
-                l.conn.is_none()
-                    && (l.reg.pid.is_some_and(|p| !util::pid_alive(p))
-                        || l.last_hook.is_none_or(|t| now - t > HOOK_TTL_MS))
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
+        let dead: Vec<String> = g.live.iter().filter(|(_, l)| l.expired(now)).map(|(k, _)| k.clone()).collect();
         for key in dead {
             if let Some(l) = g.live.remove(&key) {
                 let _ = g.store.touch_session(&l.name, now);
@@ -762,6 +753,13 @@ impl Daemon {
 }
 
 impl Live {
+    /// Hook-only sessions expire when their agent is gone or their last hook is too old.
+    pub(super) fn expired(&self, now: i64) -> bool {
+        self.conn.is_none()
+            && (self.reg.pid.is_some_and(|p| !util::pid_alive(p))
+                || self.last_hook.is_none_or(|t| now - t > HOOK_TTL_MS))
+    }
+
     /// Whether `name` reaches this session: its name, or the default one it went by before its title named it.
     pub(super) fn goes_by(&self, name: &str) -> bool {
         self.name == name || self.former.as_deref() == Some(name)

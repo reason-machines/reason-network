@@ -325,7 +325,9 @@ enum Cmd {
 async fn main() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
-    paths::migrate();
+    if !matches!(cmd, Some(Cmd::Doctor)) {
+        paths::migrate();
+    }
     match cmd {
         Some(Cmd::Daemon { service }) => {
             let r = daemon::run(service).await;
