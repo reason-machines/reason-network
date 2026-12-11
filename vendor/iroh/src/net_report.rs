@@ -871,7 +871,6 @@ async fn run_probe_v4(
                     }))
                     .ok();
             }
-            observer.set(None).ok();
         }
     });
     let handle = AbortOnDropHandle::new(handle);
@@ -937,7 +936,6 @@ async fn run_probe_v6(
                     }))
                     .ok();
             }
-            observer.set(None).ok();
         }
     });
     let handle = AbortOnDropHandle::new(handle);
