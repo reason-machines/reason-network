@@ -2,11 +2,12 @@
 //! own and re-register their sessions, so a daemon restart is invisible to the agent.
 
 use crate::{ipc, paths, proto::*};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
     collections::HashMap,
+    io,
     process::{Command, Stdio},
     sync::{
         Arc, Mutex, Weak,
@@ -19,7 +20,27 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>;
+type Pending = Arc<Mutex<HashMap<u64, PendingCall>>>;
+
+struct PendingCall {
+    tx: oneshot::Sender<Reply>,
+    diagnostics: bool,
+}
+
+#[derive(Debug)]
+pub struct DiagnosticsUnsupported;
+
+impl std::fmt::Display for DiagnosticsUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the network daemon does not support diagnostics")
+    }
+}
+
+impl std::error::Error for DiagnosticsUnsupported {}
+
+fn rejects_diagnostics(reply: &Reply) -> bool {
+    !reply.ok && reply.error.as_deref().is_some_and(|e| e.starts_with("bad request: unknown variant `diagnostics`"))
+}
 
 #[derive(Clone)]
 struct Conn {
@@ -98,9 +119,19 @@ impl Link {
     async fn raw_within(&self, conn: &Conn, req: &Request, patience: Duration) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        conn.pending.lock().unwrap().insert(id, tx);
         let line = serde_json::to_string(&Frame { id, body: req })?;
-        conn.tx.send(line).map_err(|_| anyhow!("network daemon connection closed"))?;
+        let diagnostics = matches!(req, Request::Diagnostics);
+        {
+            let mut pending = conn.pending.lock().unwrap();
+            if !conn.alive.load(Ordering::Relaxed) {
+                bail!("network daemon connection closed");
+            }
+            pending.insert(id, PendingCall { tx, diagnostics });
+        }
+        if conn.tx.send(line).is_err() {
+            conn.pending.lock().unwrap().remove(&id);
+            bail!("network daemon connection closed");
+        }
         let reply = match tokio::time::timeout(patience, rx).await {
             Ok(reply) => reply.map_err(|_| anyhow!("network daemon connection closed"))?,
             Err(_) => {
@@ -112,6 +143,8 @@ impl Link {
         };
         if reply.ok {
             Ok(reply.result.unwrap_or(Value::Null))
+        } else if diagnostics && rejects_diagnostics(&reply) {
+            Err(DiagnosticsUnsupported.into())
         } else {
             bail!(reply.error.unwrap_or_else(|| "unknown error".into()))
         }
@@ -185,9 +218,17 @@ impl Conn {
             return;
         }
         let Ok(reply) = serde_json::from_value::<Reply>(v) else { return };
-        match self.pending.lock().unwrap().remove(&reply.id) {
-            Some(tx) => {
-                let _ = tx.send(reply);
+        let mut pending = self.pending.lock().unwrap();
+        // Older daemons reject unknown requests under id 0. Only assign that reply when the connection has
+        // exactly one outstanding call and the rejection names it.
+        let id = if reply.id == 0 && rejects_diagnostics(&reply) && pending.len() == 1 {
+            pending.iter().find(|(_, call)| call.diagnostics).map_or(0, |(&id, _)| id)
+        } else {
+            reply.id
+        };
+        match pending.remove(&id) {
+            Some(call) => {
+                let _ = call.tx.send(reply);
             }
             None if !reply.ok => *self.unmatched.lock().unwrap() = reply.error,
             None => {}
@@ -223,12 +264,17 @@ fn holder(path: &std::path::Path) -> Option<u32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// No daemon is listening on the local socket (or named pipe), rather than replying with an error.
+pub fn daemon_not_running(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<io::Error>()
+        .is_some_and(|e| matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused))
+}
+
 async fn connect_or_start(start: bool) -> Result<ipc::Stream> {
-    if let Ok(s) = ipc::connect().await {
-        return Ok(s);
-    }
-    if !start {
-        bail!("the network daemon isn't running");
+    match ipc::connect().await {
+        Ok(s) => return Ok(s),
+        Err(e) if !start => return Err(e).context("could not connect to the network daemon"),
+        Err(_) => {}
     }
     // One is running (it may be starting or restarting): wait for it rather than start another.
     let mut child = None;
