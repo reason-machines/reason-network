@@ -1071,4 +1071,59 @@ mod tests {
         server.shutdown().await?;
         Ok(())
     }
+
+    /// The connection kept from a probe round keeps watching for observed addresses after the
+    /// round ends, so the next report sees an address change without dialing again.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_qad_conn_observes_after_round() -> Result {
+        use n0_watcher::Watcher;
+
+        let (server, relay) = test_utils::relay().await;
+        let relay = Arc::new(relay);
+        let client_config = iroh_relay::tls::make_dangerous_client_config();
+        let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let client_addr = ep.local_addr().anyerr()?;
+        let quic_client = iroh_relay::quic::QuicClient::new(ep.clone(), client_config);
+
+        // Run the probe the way a report round does, then end the round.
+        let round = CancellationToken::new();
+        let (_report, conn) = round
+            .child_token()
+            .run_until_cancelled_owned(super::super::run_probe_v4(
+                relay,
+                quic_client,
+                DnsResolver::default(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        round.cancel();
+        assert_eq!(conn.observer.get().map(|r| r.addr), Some(client_addr));
+
+        // Move the client to a new port: the relay observes and reports the new address.
+        let socket =
+            std::net::UdpSocket::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let new_addr = socket.local_addr().anyerr()?;
+        ep.rebind(socket).anyerr()?;
+        let mut watcher = conn.observer.watch();
+        time::timeout(Duration::from_secs(10), async {
+            while watcher.get().map(|r| r.addr) != Some(new_addr) {
+                // Send something so the relay sees the new address.
+                if let Some(path) = conn.conn.path(noq_proto::PathId::ZERO) {
+                    path.ping().ok();
+                }
+                time::timeout(Duration::from_millis(200), watcher.updated())
+                    .await
+                    .ok();
+            }
+        })
+        .await
+        .expect("the kept connection did not report the new address");
+
+        drop(conn);
+        ep.wait_idle().await;
+        server.shutdown().await?;
+        Ok(())
+    }
 }

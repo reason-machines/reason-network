@@ -52,6 +52,7 @@ lto = true
 codegen-units = 1
 strip = true
 
-# iroh 1.4.1 with its QUIC address discovery cache fixed (n0-computer/iroh#4715): vendor/iroh/src/net_report.rs.
+# iroh 1.4.2 with its QUIC address discovery cache fixed (n0-computer/iroh#4715): vendor/iroh/src/net_report.rs.
+# Drop this patch and vendor/iroh once upstream fixes n0-computer/iroh#4715.
 [patch.crates-io]
 iroh = { path = "vendor/iroh" }

@@ -1058,7 +1058,6 @@ mod tests {
         let ep = noq::Endpoint::client((Ipv6Addr::UNSPECIFIED, 0).into()).unwrap();
         let client_addr = SocketAddr::from((Ipv6Addr::LOCALHOST, ep.local_addr().unwrap().port()));
         let client = QuicClient::new(ep.clone(), client_crypto);
-        let shutdown = CancellationToken::new();
         let https_port = if server_addr.port() == 443 { 8443 } else { 443 };
         let relay = RelayConfig::new(
             format!("https://[::1]:{https_port}").parse().unwrap(),
@@ -1085,7 +1084,6 @@ mod tests {
         })
         .await;
 
-        shutdown.cancel();
         ep.close(0u32.into(), b"test complete");
         let (_, server_result) = time::timeout(Duration::from_secs(5), async {
             tokio::join!(ep.wait_idle(), server.shutdown())

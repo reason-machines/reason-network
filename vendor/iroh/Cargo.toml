@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.91"
 name = "iroh"
-version = "1.4.1"
+version = "1.4.2"
 authors = [
     "dignifiedquire <me@dignifiedquire.com>",
     "n0 team",
@@ -158,8 +158,9 @@ version = "1"
 [dependencies.ipnet]
 version = "2"
 
+# Pinned exactly: the iroh sibling crates must stay at the version of this vendored copy.
 [dependencies.iroh-base]
-version = "1.4.1"
+version = "=1.4.2"
 features = [
     "key",
     "relay",
@@ -167,14 +168,14 @@ features = [
 default-features = false
 
 [dependencies.iroh-dns]
-version = "1.4.1"
+version = "=1.4.2"
 
 [dependencies.iroh-metrics]
 version = "1.0.2"
 default-features = false
 
 [dependencies.iroh-relay]
-version = "1.4.1"
+version = "=1.4.2"
 default-features = false
 
 [dependencies.n0-error]
@@ -187,7 +188,7 @@ version = "0.3"
 version = "1.0.0"
 
 [dependencies.netwatch]
-version = "0.19.3"
+version = "0.20.2"
 
 [dependencies.noq]
 version = "1.4.0"
@@ -333,7 +334,7 @@ features = [
 default-features = false
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies.portmapper]
-version = "0.19.3"
+version = "0.20.2"
 optional = true
 default-features = false
 
@@ -367,7 +368,7 @@ version = "0.18"
 features = ["tokio"]
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies.iroh-base]
-version = "1.4.1"
+version = "=1.4.2"
 features = [
     "key",
     "relay",
@@ -375,7 +376,7 @@ features = [
 default-features = false
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies.iroh-relay]
-version = "1.4.1"
+version = "=1.4.2"
 features = [
     "test-utils",
     "server",
