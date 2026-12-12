@@ -302,7 +302,7 @@ enum Cmd {
     /// Wait for the next message to a named session, print it, and exit (for agents without Reason Network's tools, e.g.
     /// cloud agents: run it again after replying)
     Listen {
-        /// The session's name; reachable as <you>/<name>
+        /// The session's name; reachable as <you>/<name>. Only one listener can run per name.
         #[arg(long = "as", default_value = "agent")]
         name: String,
         /// Give up after this many seconds
@@ -626,6 +626,11 @@ async fn cli(cmd: Cmd) -> Result<()> {
             if id.is_empty() {
                 bail!("a session name needs letters or digits");
             }
+            paths::ensure_home()?;
+            // Keep another CLI from peeking at the same mail before we print and acknowledge it.
+            let Some(_listener) = util::lock(&paths::home().join(format!("listen-{id}.lock")), false)? else {
+                bail!("already listening as {id}");
+            };
             let address = cli_session(&link, &id, "stop").await?.address.unwrap_or_default();
             let key = format!("cli:{id}");
             let i: Inbox = link.call(Request::Inbox { key: key.clone(), wait_secs: wait, peek: true }).await?;
@@ -634,7 +639,12 @@ async fn cli(cmd: Cmd) -> Result<()> {
             } else if i.messages.is_empty() {
                 println!("No messages in {wait}s. You are {address}; run this again to keep listening.");
             } else {
-                println!("{}", i.text);
+                {
+                    use std::io::Write;
+                    let mut out = std::io::stdout().lock();
+                    writeln!(out, "{}", i.text)?;
+                    out.flush()?;
+                }
                 let ids = i.messages.iter().map(|m| m.id.clone()).collect();
                 link.call::<serde_json::Value>(Request::Delivered { key, ids }).await?;
                 // Busy until it listens again.
