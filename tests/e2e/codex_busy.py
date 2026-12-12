@@ -1,4 +1,8 @@
-"""Codex delivery routing against an isolated daemon, a queue-accepting fake CLI and fake rollouts.
+"""Codex busy/idle and delivery routing against an isolated daemon, a queue-accepting fake CLI and fake rollouts.
+
+The directory says a thread is busy while its turn runs, however long, and idle once its rollout records the turn's
+end, also when no Stop hook said so (#274): the turn was interrupted or failed, or it was an internal subagent's, whose
+hooks run as the thread's own.
 
 Mail to a Codex turn that is still running waits for its next PostToolUse (or Stop), however long the turn runs.
 Mail to a thread whose last turn ended (completed, interrupted or failed: the last two run no Stop hook) wakes it
@@ -80,10 +84,10 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
             with open(self.rollout, "a") as f:
                 f.write(json.dumps(line) + "\n")
 
-        def hook(self, event, cwd=None):
+        def hook(self, event, cwd=None, rollout=None):
             payload = {"session_id": f"thread-{self.name}", "cwd": cwd or self.cwd}
-            if self.rollout:
-                payload["transcript_path"] = self.rollout
+            if rollout or self.rollout:
+                payload["transcript_path"] = rollout or self.rollout
             return run("hook", "codex", event, payload=payload, cwd=cwd or self.cwd, home=self.home)
 
         def start_turn(self):
@@ -92,6 +96,11 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
 
         def send(self, body, *flags):
             return run("send", self.name, *flags, body)
+
+        def status(self):
+            """What the directory says the thread is: busy or idle."""
+            sessions = json.loads(run("who", "--json"))["sessions"]
+            return next((s["status"] for s in sessions if s["name"] == self.name), None)
 
     def queued(body=None):
         """How many queue commands carried `body`; without one, the bodies queued so far (for failure details)."""
@@ -168,7 +177,9 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         t = Thread("interrupted")
         t.start_turn()
         t.hook("post-tool-use")
+        check("interrupted: busy while the turn runs", t.status() == "busy", t.status())
         t.record("turn_aborted", turn_id="t", reason="interrupted")  # no Stop
+        check("interrupted: idle once the rollout records it, with no Stop hook", t.status() == "idle", t.status())
         t.send("after interrupt")
         check("interrupted: new mail wakes through codex queue right away", queued_within("after interrupt", 10),
               queued())
@@ -246,6 +257,7 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         t = Thread("norollout", transcript=False)
         t.hook("user-prompt-submit")
         t.hook("post-tool-use")
+        check("no rollout known: busy as its hooks said", t.status() == "busy", t.status())
         t.send("no rollout message")
         check("no rollout known: woken through codex queue, as before", queued_within("no rollout message", 5),
               queued())
@@ -340,8 +352,51 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         t.hook("post-tool-use")
         t.record("task_complete", turn_id="t", last_agent_message=None,
                  error={"message": "stream disconnected"})  # a failed turn: no Stop
+        check("failed turn: idle once the rollout records it, with no Stop hook", t.status() == "idle", t.status())
         t.send("after failure")
         check("failed turn: mail wakes through codex queue right away", queued_within("after failure", 10), queued())
+
+    def starting():
+        # The next prompt's hook runs before Codex has written that turn's start: the rollout still ends with the
+        # turn before, which says nothing of this one.
+        t = Thread("starting")
+        t.start_turn()
+        t.hook("stop")
+        t.record("task_complete", turn_id="t")
+        check("turn starting: idle after Stop", t.status() == "idle", t.status())
+        t.hook("user-prompt-submit")
+        time.sleep(3)
+        check("turn starting: busy before the rollout records its start", t.status() == "busy", t.status())
+        t.record("task_started", turn_id="u")
+        check("turn starting: busy once it does", t.status() == "busy", t.status())
+        t.record("task_complete", turn_id="u", error={"message": "stream disconnected"})  # no Stop
+        check("turn starting: idle once the rollout records its end", t.status() == "idle", t.status())
+
+    def subagent():
+        # A subagent's hooks run under its thread's session id and name the subagent's own rollout; no Stop hook runs
+        # for an internal one.
+        t = Thread("subagent")
+        sub = os.path.join(d, "rollout-subagent-child.jsonl")
+
+        def record(kind):
+            with open(sub, "a") as f:
+                f.write(json.dumps({"type": "event_msg", "payload": {"type": kind, "turn_id": "s"}}) + "\n")
+
+        t.start_turn()
+        record("task_started")
+        t.hook("post-tool-use", rollout=sub)
+        record("task_complete")
+        check("subagent done: busy while the turn that started it runs", t.status() == "busy", t.status())
+        t.hook("post-tool-use")
+        t.hook("stop")
+        t.record("task_complete", turn_id="t")
+        check("subagent: idle after Stop", t.status() == "idle", t.status())
+        # One still at work after the thread's own turn ended.
+        record("task_started")
+        t.hook("post-tool-use", rollout=sub)
+        check("subagent after the turn: busy while it runs", t.status() == "busy", t.status())
+        record("task_complete")
+        check("subagent after the turn: idle once its rollout records the end", t.status() == "idle", t.status())
 
     def continued():
         # Stop hands over mail (decision: block), so the turn goes on; mail for it still waits for the hook.
@@ -364,6 +419,7 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         t.start_turn()
         t.hook("post-tool-use")
         time.sleep(LONG)
+        check("long tool call: still busy, with no hook since it began", t.status() == "busy", t.status())
         t.send("during the long call")
         time.sleep(3)
         check("long tool call: mail during it is not queued behind the turn", queued("during the long call") == 0,
@@ -443,8 +499,9 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
             cx.kill()
             cx.wait()
 
-        scenarios = [busy, idle, ending, interrupted, interrupted_pending, unconfirmed, failed, continued, no_rollout,
-                     other_home, resumed, refused, off_folder, stale, long_call, long_gap, long_turn]
+        scenarios = [busy, idle, ending, interrupted, interrupted_pending, unconfirmed, failed, starting, subagent,
+                     continued, no_rollout, other_home, resumed, refused, off_folder, stale, long_call, long_gap,
+                     long_turn]
         print(f"Running {len(scenarios)} scenarios at once; the long ones wait {LONG} seconds", flush=True)
         threads = [threading.Thread(target=s) for s in scenarios]
         for th in threads:
