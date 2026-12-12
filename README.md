@@ -135,6 +135,12 @@ To work out why connections drop or switch to a relay, `debug_log = true` (also 
 networking library's events to `~/.reason/network/debug.log`, on this computer only and without message text, links
 or keys. It's off by default; see [DESIGN.md](DESIGN.md#troubleshooting).
 
+The Codex app keeps its sessions connected for as long as it is open, so a chat that is done for now stays in the list.
+`codex_idle_minutes = 30` (also at the top, read when the daemon starts) takes an idle Codex session offline that many
+minutes after its last turn ended. Nothing changes in Codex: the session keeps its name and mail as any offline session
+does, and its next prompt in that chat brings it back. A session with a turn running or unread mail stays online. It's
+off by default; see [DESIGN.md](DESIGN.md#config).
+
 ## Uninstall
 
 ```sh

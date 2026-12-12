@@ -67,6 +67,7 @@ enum Place {
 impl Daemon {
     /// This machine's sessions: running ones, plus (if `unmanaged`) Claude Code sessions without Reason Network.
     pub(super) async fn local_rows(self: &Arc<Self>, me: Option<&str>, unmanaged: bool) -> Result<Vec<SessionInfo>> {
+        self.idle_codex_offline().await;
         // Sessions of Claude Code run with another `CLAUDE_CONFIG_DIR` than ours are listed in that directory.
         let dirs: Vec<std::path::PathBuf> = {
             let g = self.inner.lock().unwrap();

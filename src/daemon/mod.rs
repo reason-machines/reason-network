@@ -176,6 +176,10 @@ struct Inner {
     /// Codex sessions whose last `codex queue` failed: while they are offline, their mail waits for their hooks, until
     /// their next SessionStart or a `codex queue` that works.
     codex_failed: HashSet<String>,
+    /// Codex sessions `codex_idle_minutes` took offline while their agent's MCP server held a connection, with that
+    /// connection and what it had registered: the server registers a session once, so its next call for one makes
+    /// that registration stand again (see `back_from_idle`).
+    idled: HashMap<String, (u64, SessionReg)>,
 }
 
 /// A session running on this machine.
@@ -311,6 +315,7 @@ impl Daemon {
                 off: HashMap::new(),
                 codex_watch: HashSet::new(),
                 codex_failed: HashSet::new(),
+                idled: HashMap::new(),
             }),
             arrived: Notify::new(),
             git_cache: Mutex::new(HashMap::new()),
@@ -408,6 +413,14 @@ impl Daemon {
     }
 
     async fn handle(self: &Arc<Self>, conn: u64, req: Request) -> Result<Value> {
+        // A session `codex_idle_minutes` took offline is back when its MCP server next speaks for it.
+        if let Request::Send { from: key, .. }
+        | Request::Inbox { key, .. }
+        | Request::Ask { key, .. }
+        | Request::SetStatus { key, .. } = &req
+        {
+            self.back_from_idle(conn, key).await;
+        }
         let operation = match &req {
             Request::Who { .. } => Some("who"),
             Request::Send { .. } => Some("send"),

@@ -546,6 +546,7 @@ Or paste the invite line into any agent.
 | `auto_update` | `true` | install new releases when they come out (checked every few hours) |
 | `reason` | `false` | list your live Reason sessions (set by `reason-network setup`) |
 | `debug_log` | `false` | write the networking library's events to `debug.log`, on this computer only (read when the daemon starts) |
+| `codex_idle_minutes` | none | take an idle Codex session offline this many minutes after its last turn ended, e.g. `30` (read when the daemon starts; see below) |
 | `inbound` | accept | see above |
 | `folders` | none | folders whose sessions are never shared, e.g. `"~/personal" = "off"` (`reason-network folder <path> off`, `on` undoes it) |
 
@@ -557,6 +558,19 @@ it off by its id, and while one of them is mid-turn (until its turn ends, at mos
 tool call), every call of that agent that names no session, from folders that are on too, is refused with "try again
 in a few minutes", never handed another session's identity. Known limit: a session of such an agent whose hooks don't
 run (Codex before `/hooks` trusts them) is judged by the MCP process's folder.
+
+The Codex app keeps its MCP server's connection open for as long as the app runs, and a session whose agent holds a
+connection stays online, so a chat that is done for now stays listed. With `codex_idle_minutes` set, a Codex session
+goes offline once it has been idle that long: since its last hook, or since it was found idle if that was later. Nothing
+in Codex is touched, and nothing changes for other agents' sessions. Offline is what it is for any session: the name and
+its mail are kept by the same rules, and wake mail for a thread seen within the last day goes into it with `codex
+queue`. Its next hook (its next prompt in that thread) registers it again under its name, with the mail that waited, and
+its MCP server's next call for it makes it that connection's again. A session with unread mail stays online (mail on its
+way in is unread until its handoff is confirmed), and so does one whose rollout records a turn that still runs, whatever
+its hooks said last. Known limits: a session whose hooks never ran is never idle, so it stays; and after a daemon
+restart a session the app's MCP server registers again stays until its next turn ends, since nothing says yet that it is
+idle. Left out (or `0`), nothing changes: a session goes offline when its connection closes, or without one when its
+process exits or six hours after its last hook.
 
 ## Troubleshooting
 
