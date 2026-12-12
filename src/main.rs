@@ -328,7 +328,9 @@ fn main() -> Result<()> {
 }
 
 async fn command(cmd: Option<Cmd>) -> Result<()> {
-    paths::migrate();
+    if !matches!(cmd, Some(Cmd::Doctor)) {
+        paths::migrate();
+    }
     match cmd {
         Some(Cmd::Daemon { service }) => {
             let r = daemon::run(service).await;

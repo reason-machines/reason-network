@@ -109,9 +109,9 @@ fn short_dir(stem: &str) -> PathBuf {
     PathBuf::from(format!("/tmp/{name}-{}", unsafe { libc::getuid() }))
 }
 
-/// Moves state an earlier build left under the old names (see the module docs), once. Every command runs it first;
-/// it costs a stat or two when there is nothing to move. One process moves while the others wait for it, and anything
-/// that goes wrong leaves the old state in place, where [`home`] keeps finding it, to be moved next time.
+/// Moves state an earlier build left under the old names (see the module docs), once. Except for `doctor`, commands
+/// run it first; it costs a stat or two when there is nothing to move. One process moves while the others wait for it,
+/// and anything that goes wrong leaves the old state in place, where [`home`] keeps finding it.
 pub fn migrate() {
     #[cfg(unix)]
     let _ = migrate_unix();

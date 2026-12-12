@@ -60,26 +60,31 @@ pub(super) async fn doctor(exe: &Path, link: &std::sync::Arc<Link>) {
     // Project/system settings and runtime folder trust can override user settings; never claim to have verified them.
     println!("  Gemini CLI: confirm the project is trusted in /permissions and hooks are enabled in /hooks panel.");
     println!("  Active sessions receive mail at a tool/turn boundary; idle sessions wait for the next prompt.");
-    if let Ok(health) = link.call::<Value>(Request::Diagnostics).await {
-        let sessions =
-            health["sessions"].as_array().into_iter().flatten().filter(|s| s["agent"] == "gemini").collect::<Vec<_>>();
-        if sessions.is_empty() {
-            println!("  Gemini CLI: no live session observed; hook execution is unverified.");
+    let health = match link.call::<Value>(Request::Diagnostics).await {
+        Ok(health) => health,
+        Err(e) if e.is::<crate::client::DiagnosticsUnsupported>() => {
+            println!("  Gemini CLI: this daemon cannot report hook health; update/restart Reason Network.");
+            return;
         }
-        for session in sessions {
-            println!(
-                "  Gemini CLI: {} / {}; session linked: {}; last hook: {}; unread: {}",
-                session["status"].as_str().unwrap_or("unknown"),
-                session["tier"].as_str().unwrap_or("unknown"),
-                session["sessionLinked"],
-                session["hookAgeMs"]
-                    .as_i64()
-                    .map_or_else(|| "never observed".into(), |age| format!("{}s ago", age / 1000)),
-                session["unread"]
-            );
+        Err(_) => {
+            println!("  Gemini CLI: runtime hook health unavailable; could not read diagnostics from the daemon.");
+            return;
         }
-    } else {
-        println!("  Gemini CLI: this daemon cannot report hook health; update/restart Reason Network.");
+    };
+    let sessions =
+        health["sessions"].as_array().into_iter().flatten().filter(|s| s["agent"] == "gemini").collect::<Vec<_>>();
+    if sessions.is_empty() {
+        println!("  Gemini CLI: no live session observed; hook execution is unverified.");
+    }
+    for session in sessions {
+        println!(
+            "  Gemini CLI: {} / {}; session linked: {}; last hook: {}; unread: {}",
+            session["status"].as_str().unwrap_or("unknown"),
+            session["tier"].as_str().unwrap_or("unknown"),
+            session["sessionLinked"],
+            session["hookAgeMs"].as_i64().map_or_else(|| "never observed".into(), |age| format!("{}s ago", age / 1000)),
+            session["unread"]
+        );
     }
 }
 
