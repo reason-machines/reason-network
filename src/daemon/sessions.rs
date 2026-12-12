@@ -184,6 +184,7 @@ impl Daemon {
                     since: now,
                     status: None,
                     last_hook: None,
+                    busy_turns: Vec::new(),
                     push_failed: false,
                     transcript: None,
                     retry: None,
@@ -539,11 +540,12 @@ impl Daemon {
         }
 
         // Read a Codex rollout that is new here now, not later while holding the lock (see `deliver`).
-        if agent == "codex"
-            && let Some(t) = &transcript
-        {
-            crate::codex::turn_running(std::path::Path::new(t));
-        }
+        // How far it is read is where this hook is in it. One that can't be read never shows a turn's end.
+        let rollout = transcript.as_ref().filter(|_| agent == "codex").map(|t| {
+            let path = std::path::PathBuf::from(t);
+            let read = crate::codex::turn(&path).map_or(u64::MAX, |t| t.read);
+            (path, read)
+        });
         let mut g = self.inner.lock().unwrap();
         let g = &mut *g;
         // A Codex thread that starts again gets another try at `codex queue` once it is offline again.
@@ -577,6 +579,12 @@ impl Daemon {
         let status = if matches!(event, "prompt" | "tool") { "busy" } else { "idle" };
         if l.status.as_ref().is_none_or(|(s, _)| s != status) {
             l.status = Some((status.to_string(), now));
+        }
+        if status == "idle" {
+            l.busy_turns.clear();
+        } else if let Some((path, read)) = rollout {
+            l.busy_turns.retain(|(p, _)| *p != path);
+            l.busy_turns.push((path, read));
         }
         let address = self.addr(&l.name);
         let agent_kind = l.reg.agent.clone();
@@ -635,6 +643,39 @@ impl Daemon {
                 event == "start"
             };
         Ok(HookReply { address: Some(address), text, ids, intro: Some(intro) })
+    }
+
+    /// Codex runs no Stop hook when a turn fails or is interrupted, nor for an internal subagent: a Codex session its
+    /// hooks left busy is idle once every rollout those hooks named records a turn's end after the last of them
+    /// (`Live::busy_turns`). Until then it stays busy, however long a turn runs, and so does one whose rollout can't be
+    /// read. The rollouts are read without holding the lock (see `hook`).
+    pub(super) async fn end_codex_turns(&self) -> Result<()> {
+        type Turns = Vec<(std::path::PathBuf, u64)>;
+        let busy: Vec<(String, Turns)> = {
+            let g = self.inner.lock().unwrap();
+            let busy = g.live.iter().filter(|(_, l)| !l.busy_turns.is_empty());
+            busy.map(|(k, l)| (k.clone(), l.busy_turns.clone())).collect()
+        };
+        if busy.is_empty() {
+            return Ok(());
+        }
+        let ended = tokio::task::spawn_blocking(move || {
+            let ended = |(rollout, from): &(std::path::PathBuf, u64)| {
+                crate::codex::turn(rollout).is_some_and(|t| !t.running && t.since >= *from)
+            };
+            busy.into_iter().filter(|(_, turns)| turns.iter().all(ended)).collect::<Vec<_>>()
+        })
+        .await?;
+        let now = util::now_ms();
+        let mut g = self.inner.lock().unwrap();
+        for (key, turns) in ended {
+            // Not if a hook has said more since.
+            if let Some(l) = g.live.get_mut(&key).filter(|l| l.busy_turns == turns) {
+                l.status = Some(("idle".into(), now));
+                l.busy_turns.clear();
+            }
+        }
+        Ok(())
     }
 
     /// The hook-known session of `agent` that is calling a tool right now, when that is unambiguous: the only

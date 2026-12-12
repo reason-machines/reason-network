@@ -191,6 +191,11 @@ struct Live {
     /// From hooks: `busy`/`idle` and when it changed.
     status: Option<(String, i64)>,
     last_hook: Option<i64>,
+    /// The rollouts a Codex session's hooks named since they last said it is busy (its own and its subagents', whose
+    /// hooks run as its own), and how far each was read at the last such hook. No Stop hook runs when a turn fails or
+    /// is interrupted, nor for an internal subagent: the session is idle once each of these records a turn's end
+    /// after that (see `end_codex_turns`).
+    busy_turns: Vec<(std::path::PathBuf, u64)>,
     /// Its push channel failed (e.g. `codex queue`); stick to hooks from now on.
     push_failed: bool,
     /// The agent's transcript (from its hooks), which says what the session is doing.
