@@ -131,6 +131,39 @@ try:
     cli("olga", "send", "alex/t", "--from", "olga/t", "hello back")
     out = cli("alex", "listen", "--as", "t", "--wait", "10")
     check("and back", "hello back" in out, out)
+
+    # Mail from the older machine that this build drops (held, then turned down): the notice goes back to it, where it
+    # is an ordinary message, and mail keeps going both ways after it.
+    cfg = os.path.join(D, "alex", "config.toml")
+    plain = open(cfg).read() if os.path.exists(cfg) else ""
+    with open(cfg, "w") as f:
+        f.write(plain.replace("[inbound.people]", '[inbound.people]\nolga = "hold"', 1) if "[inbound.people]" in plain
+                else plain + '\n[inbound.people]\nolga = "hold"\n')
+    cli("alex", "stop")
+    cli("alex", "team")  # its daemon again, with the policy
+    until("olga", ["team"], lambda o: re.search(r"alex \(verified\)\s+laptop\s+(direct|relay)", o))
+    out = cli("olga", "send", "alex/t", "--from", "olga/t", "for the hold (mixed e2e)\nnot quoted")
+    check("the older machine sends to this build, which holds it", "→ alex/t" in out, out)
+    out = until("alex", ["held"], lambda o: "for the hold (mixed e2e)" in o)
+    check("…held there", "for the hold (mixed e2e)" in out, out)
+    out = cli("alex", "reject", "--all")
+    check("…and turned down", "Dropped 1." in out, out)
+    # (A notice for another machine goes out with the outbox's next retry: within a minute.)
+    out = cli("olga", "listen", "--as", "t", "--wait", "70")
+    check("the older machine gets the notice as an ordinary message, with why",
+          'Not delivered: your message to alex/t' in out and '"for the hold (mixed e2e)". alex turned it down' in out
+          and "not quoted" not in out, out)
+    with open(cfg, "w") as f:
+        f.write(plain)
+    cli("alex", "stop")
+    cli("alex", "listen", "--as", "t", "--wait", "0")
+    sent = until("alex", ["send", "olga/t", "--from", "alex/t", "still friends"], lambda o: "→ olga/t" in o and "no session" not in o)
+    # (Just started again, this machine may queue it until it is connected.)
+    out = until("olga", ["listen", "--as", "t", "--wait", "5"], lambda o: "still friends" in o, secs=90)
+    check("…and mail still goes both ways: this build to the older one", "still friends" in out, (sent, out))
+    cli("olga", "send", "alex/t", "--from", "olga/t", "still friends back")
+    out = cli("alex", "listen", "--as", "t", "--wait", "10")
+    check("…and back", "still friends back" in out, out)
     for w in ("alex", "olga"):
         cli(w, "stop")
     cli("olga", "team")

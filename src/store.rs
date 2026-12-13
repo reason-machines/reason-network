@@ -1977,6 +1977,77 @@ mod tests {
     }
 
     #[test]
+    fn a_database_a_released_engine_left_opens_and_its_mail_still_tells_its_sender() {
+        let dir = std::env::temp_dir().join(format!("reason-network-0.12.13-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("network.db");
+        {
+            // The schema exactly as the released 0.12.13 left it (its `.schema`), before receipts, send keys and
+            // notices, with mail in it: unread from a teammate and from the terminal here, one read, one held, one
+            // in the outbox.
+            let old = Connection::open(&db).unwrap();
+            old.execute_batch(
+                "CREATE TABLE messages (
+                    id TEXT PRIMARY KEY, sender TEXT NOT NULL, sender_agent TEXT, sender_repo TEXT,
+                    recipient TEXT NOT NULL, via TEXT, reply_to TEXT, body TEXT NOT NULL, wake INTEGER NOT NULL,
+                    sent_at INTEGER NOT NULL, read_at INTEGER, held INTEGER NOT NULL DEFAULT 0
+                 , approval TEXT, files TEXT);
+                 CREATE INDEX messages_unread ON messages (recipient, read_at);
+                 CREATE TABLE outbox (id TEXT PRIMARY KEY, target TEXT NOT NULL, msg TEXT NOT NULL,
+                    created_at INTEGER NOT NULL);
+                 CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE sessions (name TEXT PRIMARY KEY, key TEXT NOT NULL, agent TEXT NOT NULL,
+                    cwd TEXT NOT NULL, repo TEXT, branch TEXT, doing TEXT, tier TEXT NOT NULL,
+                    last_seen INTEGER NOT NULL, attached INTEGER NOT NULL DEFAULT 1, mailbox INTEGER NOT NULL DEFAULT 0);
+                 CREATE INDEX sessions_key ON sessions (key);
+                 CREATE TABLE counts (day TEXT PRIMARY KEY, sent INTEGER NOT NULL DEFAULT 0,
+                    received INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO sessions (name, key, agent, cwd, tier, last_seen, mailbox) VALUES
+                    ('terminal', 'cli:terminal', 'cli', '~', 'pull', 0, 1),
+                    ('gone', 'codex:gone', 'codex', '~', 'pull', 0, 0);
+                 INSERT INTO messages (id, sender, recipient, body, wake, sent_at, read_at, held) VALUES
+                    ('01TEAMMATE', 'sven/web', 'lars/gone', 'from a teammate\nmore', 1, 1000, NULL, 0),
+                    ('01TERMINAL', 'lars/terminal', 'lars/gone', 'from the terminal', 1, 2000, NULL, 0),
+                    ('01READ', 'sven/web', 'lars/gone', 'read already', 1, 3000, 3500, 0),
+                    ('01HELD', 'sven/web', 'lars/api', 'held', 1, 4000, NULL, 1);",
+            )
+            .unwrap();
+            let out = Message { from: "lars/terminal".into(), ..message("01OUT", "sven/web") };
+            old.execute(
+                "INSERT INTO outbox (id, target, msg, created_at) VALUES ('01OUT', 'sven-box', ?1, 5000)",
+                [serde_json::to_string(&out).unwrap()],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db, temp_inbox()).unwrap();
+        // Everything kept: the unread mail, the held, the outbox.
+        let ids = |ms: Vec<Message>| ms.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(store.unread("lars/gone").unwrap()), ["01TEAMMATE", "01TERMINAL"]);
+        assert_eq!(ids(store.held().unwrap()), ["01HELD"]);
+        assert_eq!(ids(store.outbox_for("sven-box", 5000).unwrap().0), ["01OUT"]);
+        // Unread and held mail from then doesn't say which machine it came from (`find_sources` looks); read mail is
+        // past telling anyone.
+        let unknown: Vec<String> = store.sourceless().unwrap().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(unknown, ["01TEAMMATE", "01TERMINAL", "01HELD"]);
+        drop(store);
+        // Opened again, nothing changes.
+        let store = Store::open(&db, temp_inbox()).unwrap();
+        assert_eq!(store.sourceless().unwrap().len(), 3);
+        // Once placed (the terminal's: sent here; the teammate's: never found), a drop tells only who it can.
+        store.set_sources(&[("01TERMINAL".into(), String::new(), Some("cli:terminal".into()))]).unwrap();
+        store.forget_session(&conversation("gone", "codex:gone"), "lars").unwrap();
+        assert!(!store.has("01TEAMMATE").unwrap() && !store.has("01TERMINAL").unwrap());
+        let told: Vec<(String, Option<String>)> =
+            store.take_notices().into_iter().map(|m| (m.to, m.reply_to)).collect();
+        assert_eq!(told, [("lars/terminal".to_string(), Some("01TERMINAL".to_string()))]);
+        // Mail from then in the outbox, refused once queued: no session's key was kept, so nobody is told.
+        store.outbox_done("01OUT", false, false, "no session called sven/web").unwrap();
+        assert!(store.take_notices().is_empty() && store.outbox_for("sven-box", 5000).unwrap().0.is_empty());
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn messages_sent_the_same_millisecond_come_out_in_the_order_they_came_in() {
         let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
         // Ids within one millisecond are random: here the later message has the smaller one.
