@@ -407,7 +407,7 @@ Four tools, none of which an agent has to call unless it wants to message someon
   your machines that is on (an agent that needs its user).
 - `check_inbox(wait_secs?)`: unread messages; can block waiting for a reply. Hidden when Claude Code's MCP server
   knows its push inbox; pending FYI mail accompanies the next pushed wake message, without waking the session on its
-  own. The unread notice names `check_inbox` only when it was listed.
+  own. The unread notice names `check_inbox` for pull-only sessions, even before they list tools.
 - `ask_user(question, about?)`: asks the session's own person with a pop-up on its machine and waits (up to 10
   minutes) for Approve or Deny, with a note: on macOS and Windows a floating panel that doesn't take the keyboard
   (Return approves once it is clicked into, Escape denies), on Linux a notification with buttons (no note; libnotify

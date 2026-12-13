@@ -456,16 +456,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unread_notices_name_check_inbox_only_when_listed() {
-        for listed in [false, true] {
-            assert_eq!(unread_notice(&Unread { count: 0, from: vec![] }, listed), None);
+    fn unread_notices_name_check_inbox_for_pull_sessions() {
+        for pull in [false, true] {
+            assert_eq!(unread_notice(&Unread { count: 0, from: vec![] }, pull), None);
             for count in [1, 2] {
                 let u = Unread { count, from: vec!["alice/api".into(), "bob/web".into()] };
-                let text = unread_notice(&u, listed).unwrap();
+                let text = unread_notice(&u, pull).unwrap();
                 let plural = if count == 1 { "" } else { "s" };
                 assert!(text.contains(&format!("{count} unread message{plural} from alice/api, bob/web.")));
-                assert_eq!(text.contains("Call check_inbox to read."), listed);
-                assert_eq!(text.contains("FYI mail accompanies the next pushed wake message."), !listed);
+                assert_eq!(text.contains("Call check_inbox to read."), pull);
+                assert_eq!(text.contains("FYI mail accompanies the next pushed wake message."), !pull);
             }
         }
     }

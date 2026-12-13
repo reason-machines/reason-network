@@ -1,4 +1,4 @@
-//! Unread notices must agree with the tools the MCP client was shown.
+//! Unread notices depend on whether the session receives pushed mail.
 #![cfg(unix)]
 
 use serde_json::{Value, json};
@@ -27,7 +27,7 @@ impl Drop for Server {
 }
 
 #[test]
-fn unread_notice_obeys_the_tool_list_even_before_the_first_listing() {
+fn unread_notice_matches_session_delivery_with_or_without_listing_tools() {
     for (pushed, listed) in [(true, true), (false, true), (true, false), (false, false)] {
         let home = Home(std::env::temp_dir().join(format!("rn-unread-{}-{pushed}-{listed}", std::process::id())));
         fs::create_dir_all(&home.0).unwrap();
@@ -94,7 +94,8 @@ fn unread_notice_obeys_the_tool_list_even_before_the_first_listing() {
         let result = reply_to(3);
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("1 unread message from alice/api."), "{text}");
-        assert_eq!(text.contains("Call check_inbox"), listed && !pushed, "{text}");
+        assert_eq!(text.contains("Call check_inbox to read."), !pushed, "{text}");
+        assert_eq!(text.contains("FYI mail accompanies the next pushed wake message."), pushed, "{text}");
         drop(server);
         reader.join().unwrap();
         daemon.join().unwrap();
