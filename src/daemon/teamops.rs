@@ -91,7 +91,7 @@ impl Daemon {
         let team = self.team_state().ok_or_else(|| anyhow!("not in a team"))?;
         self.stop_net_now().await;
         let relay = team.meta.body.relay.as_deref();
-        let endpoint = net::bind(self.key.clone(), relay, self.cfg.lan(), self.cfg.port()).await?;
+        let endpoint = net::bind(self.key.clone(), relay, self.cfg.lan(), self.cfg.port(), self.cfg.relay_tls).await?;
         // Last known presence of each machine, so `who --all` shows offline teammates after a restart.
         let mut remote = HashMap::new();
         {
@@ -257,7 +257,7 @@ impl Daemon {
             state.attest(&self.key.public(), p);
         }
         if let Some(u) = &relay {
-            net::check_relay(self.key.clone(), u).await?;
+            net::check_relay(self.key.clone(), u, self.cfg.relay_tls).await?;
             state.set_relay(&self.key, relay.clone());
         }
         {
@@ -337,7 +337,8 @@ impl Daemon {
             }
             None => bail!("that's not an invite code (four words, like plum-tiger-lake-orbit)"),
         };
-        let (endpoint, relays) = net::bind_settled(self.key.clone(), relay.as_deref(), self.cfg.lan()).await?;
+        let (endpoint, relays) =
+            net::bind_settled(self.key.clone(), relay.as_deref(), self.cfg.lan(), self.cfg.relay_tls).await?;
         let req = JoinRequest {
             team: team.clone(),
             secret,
@@ -673,7 +674,7 @@ impl Daemon {
 
     pub(super) async fn set_relay(self: &Arc<Self>, url: Option<String>) -> Result<String> {
         if let Some(u) = &url {
-            net::check_relay(self.key.clone(), u).await?;
+            net::check_relay(self.key.clone(), u, self.cfg.relay_tls).await?;
         }
         let state = {
             let mut g = self.inner.lock().unwrap();
