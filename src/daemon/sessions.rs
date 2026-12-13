@@ -22,6 +22,16 @@ use std::{
 
 /// A hook-only session that hasn't fired a hook for this long is considered gone.
 pub(super) const HOOK_TTL: Duration = Duration::from_secs(6 * 3600);
+
+/// How long after a start sessions gone a day aren't forgotten yet (see `Daemon::forgetting`): `HOOK_TTL`. Debug builds
+/// take `REASON_NETWORK_FORGET_GRACE_MS` instead, for tests.
+pub(super) fn startup_grace() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = crate::paths::env_var("FORGET_GRACE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return Duration::from_millis(ms);
+    }
+    HOOK_TTL
+}
 const HOOK_TTL_MS: i64 = HOOK_TTL.as_millis() as i64;
 /// A session gone this long isn't coming back: it is forgotten, with the mail it never read.
 pub(super) const FORGET_MS: i64 = 24 * 3_600_000;
@@ -129,7 +139,10 @@ impl Daemon {
                 l.attached = true;
                 l.mcp_push = reg.tier == Tier::Push;
             }
-            l.reg.tier = if l.push_failed { l.reg.tier.max(Tier::Turn) } else { l.reg.tier.min(reg.tier) };
+            // A hosted assistant the relay carries stays `pull`, whatever tier it is registered with again.
+            if !l.relayed() {
+                l.reg.tier = if l.push_failed { l.reg.tier.max(Tier::Turn) } else { l.reg.tier.min(reg.tier) };
+            }
             l.attached |= l.reg.tier == Tier::Push;
             if l.last_hook.is_none() {
                 l.reg.cwd = reg.cwd;
@@ -566,7 +579,8 @@ impl Daemon {
         }
         l.through_reason = through_reason;
         l.last_hook = Some(now);
-        l.reg.tier = l.reg.tier.min(self.hook_tier(agent, l.push_failed));
+        // These hooks are the relay's, not the assistant's: they don't make it any faster to reach.
+        l.reg.tier = if l.relayed() { Tier::Pull } else { l.reg.tier.min(self.hook_tier(agent, l.push_failed)) };
         if pid.is_some() {
             l.reg.pid = pid;
         }
@@ -722,16 +736,7 @@ impl Daemon {
     /// Forgets hook-only sessions whose agent is gone or has been silent too long.
     pub(super) fn prune(&self, g: &mut Inner) {
         let now = util::now_ms();
-        let dead: Vec<String> = g
-            .live
-            .iter()
-            .filter(|(_, l)| {
-                l.conn.is_none()
-                    && (l.reg.pid.is_some_and(|p| !util::pid_alive(p))
-                        || l.last_hook.is_none_or(|t| now - t > HOOK_TTL_MS))
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
+        let dead: Vec<String> = g.live.iter().filter(|(_, l)| l.expired(now)).map(|(k, _)| k.clone()).collect();
         for key in dead {
             if let Some(l) = g.live.remove(&key) {
                 let _ = g.store.touch_session(&l.name, now);
@@ -758,9 +763,25 @@ impl Daemon {
 }
 
 impl Live {
+    /// Hook-only sessions expire when their agent is gone or their last hook is too old.
+    pub(super) fn expired(&self, now: i64) -> bool {
+        self.conn.is_none()
+            && (self.reg.pid.is_some_and(|p| !util::pid_alive(p))
+                || self.last_hook.is_none_or(|t| now - t > HOOK_TTL_MS))
+    }
+
     /// Whether `name` reaches this session: its name, or the default one it went by before its title named it.
     pub(super) fn goes_by(&self, name: &str) -> bool {
         self.name == name || self.former.as_deref() == Some(name)
+    }
+
+    /// A hosted assistant the Reason CLI's relay carries (an app connected through Reason), as its hooks say
+    /// ([`HookCall::through_reason`]). The relay's `check_inbox` waits on it only hand its mail to Reason's inbox,
+    /// where the assistant sees it at its next `check_inbox` (or when its wake webhook starts it). Never one of the
+    /// person's own Reason sessions: those carry the same flag from their registration (see `register_quiet`), but
+    /// their mail is sent into them with `reason session send`.
+    pub(super) fn relayed(&self) -> bool {
+        self.through_reason == Some(true) && self.reg.agent != "reason"
     }
 }
 
@@ -801,7 +822,7 @@ fn remembered(l: &Live, now: i64) -> Remembered {
 }
 
 /// The key of a machine's own terminal mailbox (`<you>/terminal`).
-const TERMINAL: &str = "cli:terminal";
+pub(super) const TERMINAL: &str = "cli:terminal";
 
 /// What a machine's presence says when its engine shows a message from another machine's terminal as from
 /// `<person>/terminal@<machine>`, so its agents' replies reach the one it came from.
@@ -1571,6 +1592,37 @@ mod tests {
         d.register_quiet(Some(conn), reg, GitInfo::default()).unwrap();
     }
 
+    /// A hook the Reason CLI's relay sends for a hosted assistant it carries (an app connected through Reason).
+    fn relay_hook(id: &str, event: &str) -> HookCall {
+        HookCall { through_reason: Some(true), agent: "grok".into(), ..gemini(id, event) }
+    }
+
+    #[tokio::test]
+    async fn an_app_connected_through_reason_stays_pull_across_its_relays_hooks() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let tier = |key: &str| d.inner.lock().unwrap().live[key].reg.tier;
+        for event in ["start", "prompt", "tool", "stop", "start"] {
+            d.hook(relay_hook("app", event)).await.unwrap();
+            assert_eq!(tier("grok:app"), Tier::Pull, "{event}");
+            // The same agent running here, whose hooks are its own: they show it its mail at its turns.
+            d.hook(HookCall { through_reason: Some(false), ..relay_hook("own", event) }).await.unwrap();
+            assert_eq!(tier("grok:own"), Tier::Turn, "{event}");
+        }
+        // Only reporting what it is doing says nothing of how it is reached, either way.
+        d.hook(HookCall { doing: Some("reading mail".into()), ..relay_hook("app", "doing") }).await.unwrap();
+        assert_eq!(tier("grok:app"), Tier::Pull);
+        // Registered again as faster to reach: still pull, where a session of its own would be raised.
+        for (id, raised) in [("app", Tier::Pull), ("own", Tier::Push)] {
+            let key = format!("grok:{id}");
+            let again = SessionReg { tier: Tier::Push, agent_session_id: Some(id.into()), ..named(&key, "grok", None) };
+            d.register_quiet(Some(conn_of(&key)), again, GitInfo::default()).unwrap();
+            assert_eq!(tier(&key), raised, "{id}");
+        }
+        // And across the relay's hooks after that.
+        d.hook(relay_hook("app", "stop")).await.unwrap();
+        assert_eq!(tier("grok:app"), Tier::Pull);
+    }
+
     fn live_sessions(d: &Daemon) -> Vec<(String, String, Tier)> {
         let g = d.inner.lock().unwrap();
         let mut v: Vec<_> = g.live.iter().map(|(k, l)| (k.clone(), l.name.clone(), l.reg.tier)).collect();
@@ -2104,11 +2156,11 @@ mod tests {
             d.inner.lock().unwrap().store.record_sent("claude-code:z", &sent(id), "bob/web-claude", "queued").unwrap();
         }
         // Turned away for now, or for good: the receipt keeps the address it was sent to.
-        d.acked(&bob.public(), busy, "retry", Some("bob/web-fix".into()));
-        d.acked(&bob.public(), refused, "refused", Some("bob/web-fix".into()));
+        d.acked(&bob.public(), busy, "retry", "", Some("bob/web-fix".into()), true);
+        d.acked(&bob.public(), refused, "refused", "", Some("bob/web-fix".into()), true);
         assert_eq!((recipient(busy), recipient(refused)), ("bob/web-claude".into(), "bob/web-claude".into()));
         // Taken, at the name its chat goes by now: the receipt waits for a reply from there.
-        d.acked(&bob.public(), busy, "queued", Some("bob/web-fix".into()));
+        d.acked(&bob.public(), busy, "queued", "", Some("bob/web-fix".into()), true);
         assert_eq!(recipient(busy), "bob/web-fix");
     }
 
