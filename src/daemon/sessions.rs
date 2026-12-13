@@ -2952,6 +2952,35 @@ mod tests {
         assert!(d.handle(1, status()).await.is_err());
     }
 
+    /// Another connection registers a session that went offline idle (its thread opened in another Codex process):
+    /// it is that connection's, and the one that held it before can't take it back by speaking for it.
+    #[tokio::test]
+    async fn a_codex_session_another_connection_registered_since_it_went_offline_idle_stays_that_connections() {
+        let d = idling(Some(30));
+        let was = d.register(Some(1), codex("t1"), GitInfo::default()).unwrap();
+        codex_turn(&d, "t1").await;
+        minutes_pass(&d, "codex:t1", 31);
+        assert_eq!(status_of(&d, &was.name).await.as_deref(), Some("offline"));
+        assert_eq!(d.inner.lock().unwrap().idled["codex:t1"].0, 1, "connection 1 held it");
+        // Connection 2 registers it: back under its name, and nothing is kept for connection 1.
+        let now = d.register(Some(2), codex("t1"), GitInfo::default()).unwrap();
+        assert_eq!(now.name, was.name);
+        assert_eq!(d.inner.lock().unwrap().live["codex:t1"].conn, Some(2));
+        // Connection 1 speaks for it, as its MCP server would: the session stays connection 2's.
+        let status =
+            Request::SetStatus { key: "codex:t1".into(), doing: Some("back".into()), name: None, reclaim: false };
+        d.handle(1, status).await.unwrap();
+        {
+            let g = d.inner.lock().unwrap();
+            assert_eq!((g.live["codex:t1"].name.as_str(), g.live["codex:t1"].conn), (was.name.as_str(), Some(2)));
+            assert!(g.idled.is_empty());
+        }
+        // So connection 1 closing leaves it online, and connection 2 closing is what ends it.
+        d.drop_conn(1);
+        assert_eq!(d.inner.lock().unwrap().live["codex:t1"].conn, Some(2));
+        assert_eq!(in_presence(&d, &was.name).await, (true, false));
+    }
+
     #[tokio::test]
     async fn codex_idle_minutes_leaves_other_agents_sessions_and_codex_sessions_without_hooks_online() {
         let d = idling(Some(30));
