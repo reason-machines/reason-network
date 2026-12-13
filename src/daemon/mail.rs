@@ -2207,6 +2207,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sender_renamed_since_hears_at_its_new_name_and_one_that_took_its_old_name_does_not() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let at = |key: &str, cwd: &str| SessionReg { cwd: cwd.into(), ..codex(key) };
+        let old = d.register(Some(1), at("codex:renamed", "/work/api"), Default::default()).unwrap().address;
+        let plain = d.register(Some(2), at("codex:plain", "/work/web"), Default::default()).unwrap().address;
+        d.register(Some(3), at("codex:receiver", "/work/docs"), Default::default()).unwrap();
+        let receiver = gone(&d, "codex:receiver", 3 * HOUR);
+        let to = d.addr(&receiver);
+        let mut sent = Vec::new();
+        for from in ["codex:renamed", "codex:plain"] {
+            let s = d.send(from.into(), &to, "the plan", None, true, false, None, Vec::new()).await.unwrap();
+            sent.push(s.ids[0].clone());
+        }
+        // One sender renames itself, still live under the same key; a new conversation in its folder takes the old name.
+        let renamed = d.set_status("codex:renamed", None, Some("renamed".into()), Rename::Explicit).unwrap().address;
+        assert_ne!(renamed, old);
+        let taker = d.register(Some(4), at("codex:taker", "/work/api"), Default::default()).unwrap().address;
+        assert_eq!(taker, old);
+        {
+            let g = d.inner.lock().unwrap();
+            let r = g.store.session_by_name(&receiver).unwrap().unwrap();
+            g.store.forget_session(&r, &d.person).unwrap();
+        }
+        d.deliver_notices();
+        let told = |key: &str| {
+            let d = d.clone();
+            let key = key.to_string();
+            async move {
+                let inbox = d.inbox(key, 0, false).await.unwrap();
+                inbox.messages.into_iter().map(|m| (m.to, m.reply_to.unwrap_or_default())).collect::<Vec<_>>()
+            }
+        };
+        // Each sender hears of its own mail, at the name it goes by now; the one under the old name hears nothing.
+        assert_eq!(told("codex:renamed").await, [(renamed, sent[0].clone())]);
+        assert_eq!(told("codex:plain").await, [(plain, sent[1].clone())]);
+        assert!(told("codex:taker").await.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_session_here_hears_when_its_mail_to_a_forgotten_session_is_dropped() {
         let d = Arc::new(super::super::test_daemon(Default::default()));
         d.register(Some(1), codex("codex:sender"), Default::default()).unwrap();

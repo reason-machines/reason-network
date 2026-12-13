@@ -734,17 +734,19 @@ impl Store {
             self.outbox_add(machine, &n, None)?;
             return Ok(None);
         }
-        // A sender here has an address without a machine on it. A later conversation under the name isn't told:
-        // the mail and its first line were another's. Nor one known only by its process (see `Remembered::kept`): a
-        // later process given the same id would pass for it.
-        let here = n.to.split_once('/').filter(|(p, name)| *p == person && !name.contains('@')).map(|(_, name)| name);
-        if let (Some(name), Some(key)) = (here, key)
-            && self.session_by_name(name)?.is_some_and(|s| s.key == key && s.kept())
-            && self.insert(&mut n, false)?
-        {
-            return Ok(Some(n));
+        // A sender here has an address without a machine on it. It is told by its key, at the name it goes by now
+        // (it may have been renamed since): a later conversation under the old name isn't told, as the mail and its
+        // first line were another's. Nor one known only by its process (see `Remembered::kept`): a later process
+        // given the same id would pass for it.
+        let here = n.to.split_once('/').is_some_and(|(p, name)| p == person && !name.contains('@'));
+        let Some(sender) = key.filter(|_| here).map(|k| self.session_by_key(k)).transpose()?.flatten() else {
+            return Ok(None);
+        };
+        if !sender.kept() {
+            return Ok(None);
         }
-        Ok(None)
+        n.to = format!("{person}/{}", sender.name);
+        Ok(self.insert(&mut n, false)?.then_some(n))
     }
 
     /// Unread and held mail kept from before notices, which doesn't say which machine it came from: ids and senders.
@@ -2283,6 +2285,28 @@ mod tests {
             attached: true,
             mailbox: false,
         }
+    }
+
+    #[test]
+    fn a_notice_finds_its_sender_by_its_key_after_a_rename_and_never_whoever_took_the_old_name() {
+        let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
+        for (name, key) in [("api", "codex:api"), ("web", "codex:web"), ("gone", "codex:gone")] {
+            store.upsert_session(&conversation(name, key), "lars").unwrap();
+        }
+        for (name, key) in [("api", "codex:api"), ("web", "codex:web")] {
+            let m = Message { from: format!("lars/{name}"), ..message(&format!("01IN-{name}"), "lars/gone") };
+            store.insert_sent(&mut m.clone(), key).unwrap();
+        }
+        // api's conversation renames itself (same key), and another takes the name it left.
+        store.rename("lars", "api", "api-renamed", Some("codex:api")).unwrap();
+        store.upsert_session(&conversation("api", "codex:other"), "lars").unwrap();
+        store.forget_session(&conversation("gone", "codex:gone"), "lars").unwrap();
+        let told: Vec<(String, Option<String>)> =
+            store.take_notices().into_iter().map(|m| (m.to, m.reply_to)).collect();
+        let to = |name: &str, id: &str| (format!("lars/{name}"), Some(id.to_string()));
+        assert_eq!(told, [to("api-renamed", "01IN-api"), to("web", "01IN-web")]);
+        assert_eq!(store.unread("lars/api-renamed").unwrap().len(), 1);
+        assert!(store.unread("lars/api").unwrap().is_empty());
     }
 
     #[test]
