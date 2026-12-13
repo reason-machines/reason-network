@@ -79,6 +79,7 @@ pub async fn run(service: bool) -> Result<()> {
     if crate::managed() {
         tokio::spawn(daemon.clone().relay_loop());
     }
+    tokio::spawn(daemon.clone().notices_loop());
     tokio::spawn(crate::migrate::run(log));
     tokio::spawn(daemon.clone().relays_loop());
     daemon.retry_kept_codex_mail();
@@ -196,6 +197,8 @@ struct Inner {
     /// app-server answered on their home's control socket, or whether the person archived them was not known in
     /// time): tried again with backoff until it goes through, they start again, or the mail is read.
     codex_retry: HashMap<String, mail::CodexRetry>,
+    /// Some mail kept from before notices doesn't say which machine it came from yet (see `find_sources`).
+    sourceless: bool,
 }
 
 /// A session running on this machine.
@@ -309,7 +312,7 @@ impl Daemon {
             store.get("team")?.and_then(|s| serde_json::from_str(&s).ok()).map(TeamState::without_odd_names);
         // In a team, who we are is what the signed roster says, whatever the config file says.
         let member = team.as_ref().and_then(|t| t.member(&key.public()).cloned());
-        Ok(Daemon {
+        let daemon = Daemon {
             usage: Default::default(),
             person: member.as_ref().map_or_else(|| cfg.person(), |m| m.person.clone()),
             machine: member.map_or_else(|| util::hostname(cfg.machine.as_deref()), |m| m.machine),
@@ -334,6 +337,7 @@ impl Daemon {
                 codex_unresumed: HashMap::new(),
                 codex_handing: HashMap::new(),
                 codex_retry: HashMap::new(),
+                sourceless: false,
             }),
             arrived: Notify::new(),
             git_cache: Mutex::new(HashMap::new()),
@@ -342,7 +346,7 @@ impl Daemon {
             rate: Mutex::new(HashMap::new()),
             shown: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
-            startup_grace_ends: Instant::now() + sessions::HOOK_TTL,
+            startup_grace_ends: Instant::now() + sessions::startup_grace(),
             plain_until: Mutex::new(None),
             codex_resume_flag: Mutex::new(None),
             capped: Default::default(),
@@ -352,7 +356,11 @@ impl Daemon {
             fake_codex_app_server: Mutex::new(Some(true)),
             #[cfg(test)]
             fake_codex_resume: Mutex::new((0, false)),
-        })
+        };
+        if let Err(e) = daemon.find_sources(&mut daemon.inner.lock().unwrap()) {
+            log(&format!("finding where mail from before notices came from: {e:#}"));
+        }
+        Ok(daemon)
     }
 
     /// The agent's own CLI `bin` on this machine (in a test, its fake).
@@ -597,10 +605,18 @@ impl Daemon {
 
 /// A daemon on an in-memory store, outside any team, with `cfg`.
 #[cfg(test)]
-fn test_daemon(cfg: Config) -> Daemon {
+pub(crate) fn test_daemon(cfg: Config) -> Daemon {
     let inbox = std::env::temp_dir().join(format!("reason-network-inbox-{}", ulid::Ulid::generate()));
     let store = Store::open(std::path::Path::new(":memory:"), inbox).unwrap();
     Daemon::with(cfg, store, SecretKey::generate()).unwrap()
+}
+
+#[cfg(test)]
+impl Daemon {
+    /// Its store and its person, for tests outside the daemon.
+    pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store, &str) -> R) -> R {
+        f(&self.inner.lock().unwrap().store, &self.person)
+    }
 }
 
 #[cfg(test)]
