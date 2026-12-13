@@ -53,6 +53,10 @@ pub struct SessionReg {
     pub tier: Tier,
     #[serde(default)]
     pub name: Option<String>,
+    /// The Claude Code directory (`CLAUDE_CONFIG_DIR`, else `~/.claude`) of the session's Claude Code, whose registry
+    /// names it. The daemon may run with another's (one started by another profile, or by no Claude at all).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +109,9 @@ pub enum Request {
         doing: Option<String>,
         #[serde(default)]
         name: Option<String>,
+        /// Only an explicit rename may take an offline conversation's name and waiting mail.
+        #[serde(default)]
+        reclaim: bool,
     },
     Who {
         #[serde(default)]
@@ -409,6 +416,8 @@ pub struct Registered {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Directory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_warning: Option<String>,
     pub team: Option<String>,
     pub person: String,
     pub machine: String,

@@ -265,7 +265,7 @@ impl Daemon {
             approval: None,
             files: Vec::new(),
         };
-        if let Err(e) = g.store.insert(&mut msg, false) {
+        if let Err(e) = g.store.insert_sent(&mut msg, super::sessions::TERMINAL) {
             return log(&format!("couldn't keep a late answer: {e}"));
         }
         self.deliver(&mut g, key, vec![msg], true);
@@ -570,6 +570,7 @@ mod tests {
             pid: None,
             tier: crate::proto::Tier::Pull,
             name: None,
+            claude_dir: None,
         };
         let address = d.register(None, reg, crate::git::GitInfo::default()).unwrap().address;
         d.answer_later("codex:1", "ship it?", &Answer::Approved(String::new()));

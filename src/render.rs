@@ -38,6 +38,9 @@ const CYAN: &str = "36";
 pub fn directory(d: &Directory, agent: bool, paint: Paint) -> String {
     let now = util::now_ms();
     let mut out = String::new();
+    if let Some(warning) = &d.config_warning {
+        let _ = writeln!(out, "! {warning}");
+    }
     let team = d.team.as_deref().map_or_else(
         || paint.on(DIM, "no team yet (this machine only)"),
         |t| format!("{} {}", paint.on(DIM, "team"), paint.on(BOLD, t)),
@@ -293,7 +296,15 @@ pub fn for_agent(msgs: &[Message], agent: Option<&str>, cli: bool) -> String {
         // After the frame, which the body can't close: a list inside it would be the sender's words.
         out.push_str(&files(m));
     }
-    let Some(last) = msgs.last() else { return out };
+    let notice = |m: &&Message| m.from_agent.as_deref() == Some(crate::store::NOTICE_AGENT);
+    // A notice that mail was dropped is Reason Network's, not a teammate's to answer: the line on how to reply is for
+    // the last message that is one.
+    let Some(last) = msgs.iter().rev().find(|m| !notice(m)) else {
+        let Some(last) = msgs.last() else { return out };
+        let person = last.from.split_once('/').map_or(last.from.as_str(), |(p, _)| p);
+        let _ = write!(out, "From Reason Network on {person}'s machine.");
+        return out;
+    };
     // Every message comes from an agent session (`person/session`).
     let person = last.from.split_once('/').map_or(last.from.as_str(), |(p, _)| p);
     let who = if from_terminal(&last.from) {
@@ -506,6 +517,7 @@ mod tests {
             is_me: false,
         };
         Directory {
+            config_warning: None,
             team: Some(team.into()),
             person: "alex".into(),
             machine: "mbp".into(),
@@ -662,6 +674,49 @@ mod tests {
             for_agent(std::slice::from_ref(&m), Some("codex"), true)
                 .ends_with(&format!("Reply if useful: {ENGINE} send alice/api --from alex/web \"<reply>\""))
         );
+    }
+
+    #[test]
+    fn a_notice_that_mail_was_dropped_has_no_line_on_how_to_reply() {
+        let mail = Message {
+            id: "01MAIL".into(),
+            from: "alice/api".into(),
+            from_agent: None,
+            from_repo: None,
+            to: "alex/web".into(),
+            via: None,
+            reply_to: None,
+            body: "the plan".into(),
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: Vec::new(),
+        };
+        let notice = Message {
+            id: "01NOTICE".into(),
+            from: "lars/terminal@box".into(),
+            from_agent: Some(crate::store::NOTICE_AGENT.into()),
+            reply_to: Some("01SENT".into()),
+            body: "Not delivered: your message to lars/api (sent 2026-10-29 03:04 UTC). The machine it was for refused it."
+                .into(),
+            ..mail.clone()
+        };
+        for (agent, cli) in
+            [(None, true), (Some("claude-code"), false), (Some("codex"), false), (Some("hermes"), false)]
+        {
+            let out = for_agent(std::slice::from_ref(&notice), agent, cli);
+            assert!(out.contains("The machine it was for refused it.\n</reason-message>"), "{out}");
+            assert!(out.ends_with("</reason-message>\nFrom Reason Network on lars's machine."), "{agent:?}: {out}");
+            assert!(!out.contains("Reply"), "{agent:?}: {out}");
+            // With mail beside it, the line is for that mail, whichever comes last.
+            for batch in [[mail.clone(), notice.clone()], [notice.clone(), mail.clone()]] {
+                let out = for_agent(&batch, agent, cli);
+                let tail = out.rsplit("</reason-message>\n").next().unwrap();
+                assert!(tail.starts_with("From alice's agent. Reply if useful"), "{out}");
+                assert!(tail.contains("alice/api") && !tail.contains("lars"), "{out}");
+            }
+        }
     }
 
     #[test]

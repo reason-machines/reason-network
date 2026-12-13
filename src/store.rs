@@ -1,23 +1,30 @@
 //! SQLite: messages, and the sessions this machine has seen: live ones, ones gone for less than a day, and the
 //! person's own mailboxes (`terminal`, `listen --as` names). Files that came with messages are saved in the inbox folder, one
-//! folder per message, and go with their message.
+//! folder per message, and go with their message. Mail dropped unread tells its sender (see [`notice`]).
 
 use crate::{
     files,
     proto::{Attachment, DayCount, Message, Tier},
+    render, util,
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
 pub struct Store {
     db: Connection,
     inbox: PathBuf,
+    /// Notices stored for senders here since the daemon last took them, for it to deliver.
+    notices: RefCell<Vec<Message>>,
 }
+
+/// The agent a notice that mail was dropped comes from: Reason Network itself. A message from it never gets a notice.
+pub const NOTICE_AGENT: &str = "reason-network";
 
 /// What the `files` column keeps of a message's files: their folder in the inbox folder, named by an id made here
 /// (never the sender's message id, which a teammate could pick to name another's folder, in another case, or a device
@@ -152,7 +159,8 @@ impl Store {
             "INSERT OR IGNORE INTO sent_receipts VALUES (?1,?2,?3,?4,?5,?6,?6)",
             params![message.id, key, message.from, recipient, stage, message.sent_at],
         )?;
-        Ok(())
+        // Mail went from it: a reply goes to the name it sent from (see `settle_name`).
+        self.settle_name(key)
     }
     pub fn handoff(&self, ids: &[String], now: i64) -> Result<()> {
         for id in ids {
@@ -241,6 +249,16 @@ impl Store {
     pub fn open(path: &Path, inbox: PathBuf) -> Result<Self> {
         let db = Connection::open(path)?;
         db.execute_batch(SCHEMA)?;
+        // Added when a title could name a session: a session remembered from before may have had its name chosen, and
+        // nothing says which, so a title names none of them. One transaction, so the table is never there without them.
+        {
+            let tx = db.unchecked_transaction()?;
+            if !tx.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settled_names'")?.exists([])? {
+                tx.execute("CREATE TABLE settled_names (key TEXT PRIMARY KEY)", [])?;
+                tx.execute("INSERT INTO settled_names (key) SELECT DISTINCT key FROM sessions", [])?;
+            }
+            tx.commit()?;
+        }
         // Deleted rows are overwritten, not just let go (see `scrub`).
         db.execute_batch("PRAGMA secure_delete = ON;")?;
         // Only this user reads it, like machine.key: it holds the team link. (SQLite gives the log files the mode the
@@ -287,6 +305,11 @@ impl Store {
             ("native_dirs", "TEXT NOT NULL DEFAULT '[]'"),
             // The `CODEX_HOME` a Codex session's hooks named, for mail to reach it while it is offline.
             ("codex_home", "TEXT"),
+            // The default name a session went by before its conversation's title named it: still its own, with its
+            // mail, for as long as the session is remembered (see `session_by_name`).
+            ("former", "TEXT"),
+            // Its hooks have told it the name it goes by now, in place of `former`.
+            ("told_renamed", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name=?1")?.exists([column])? {
                 db.execute(&format!("ALTER TABLE sessions ADD COLUMN {column} {definition}"), [])?;
@@ -296,7 +319,27 @@ impl Store {
             // Empty preserves the identity derivation of an unfinished send from an earlier engine. New keys get a nonce.
             db.execute("ALTER TABLE send_keys ADD COLUMN nonce TEXT NOT NULL DEFAULT ''", [])?;
         }
-        Ok(Store { db, inbox })
+        // Added with notices: the teammate's machine a message came from, which its notice goes back to, or empty for
+        // one sent here. Mail kept from before has none (see `sourceless`).
+        if !db.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'source'")?.exists([])? {
+            db.execute("ALTER TABLE messages ADD COLUMN source TEXT", [])?;
+        }
+        // Added with them too: the key of the session here that sent a message, or put it in the outbox, so a notice
+        // goes to that conversation and not to a later one under its name. None for others, and for mail from before.
+        for table in ["messages", "outbox"] {
+            if !db
+                .prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'sender_key'"))?
+                .exists([])?
+            {
+                db.execute(&format!("ALTER TABLE {table} ADD COLUMN sender_key TEXT"), [])?;
+            }
+        }
+        // What `sourceless` looks through, rather than all mail ever read.
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS messages_sourceless ON messages (id) WHERE source IS NULL AND read_at IS NULL",
+            [],
+        )?;
+        Ok(Store { db, inbox, notices: RefCell::default() })
     }
 
     /// A folder named in the `files` column: only one of the ids made here (a ULID), so always just inside the inbox.
@@ -316,6 +359,20 @@ impl Store {
     /// Stores a message; false if one with this id is already here (a retried delivery). Unless it is held, its files
     /// are saved in a new folder of their own first, and `m` then lists them by path.
     pub fn insert(&self, m: &mut Message, held: bool) -> Result<bool> {
+        self.insert_with(m, held, None, None)
+    }
+
+    /// The same, for a message from a teammate's machine (`source`, its endpoint id; `None`: sent here).
+    pub fn insert_from(&self, m: &mut Message, held: bool, source: Option<&str>) -> Result<bool> {
+        self.insert_with(m, held, source, None)
+    }
+
+    /// The same, for a message a session here sent (`key`, its key).
+    pub fn insert_sent(&self, m: &mut Message, key: &str) -> Result<bool> {
+        self.insert_with(m, false, None, Some(key))
+    }
+
+    fn insert_with(&self, m: &mut Message, held: bool, source: Option<&str>, key: Option<&str>) -> Result<bool> {
         if self.has(&m.id)? {
             return Ok(false);
         }
@@ -332,7 +389,7 @@ impl Store {
         }
         let n = self.db.execute(
             &format!(
-                "INSERT OR IGNORE INTO messages ({MESSAGE_COLS}, held) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                "INSERT OR IGNORE INTO messages ({MESSAGE_COLS}, held, source, sender_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
             ),
             params![
                 m.id,
@@ -347,11 +404,22 @@ impl Store {
                 m.sent_at,
                 m.approval.as_ref().map(|a| serde_json::to_string(a).expect("approvals serialize")),
                 kept.as_ref().map(|k| serde_json::to_string(k).expect("files serialize")),
-                held
+                held,
+                source.unwrap_or_default(),
+                key
             ],
         );
         if n.as_ref().is_ok_and(|n| *n == 1) && !held {
             let _ = self.observe_reply(m);
+        }
+        // Mail went to the session with this name: its name is settled (see `settle_name`).
+        if n.as_ref().is_ok_and(|n| *n == 1)
+            && let Some((_, name)) = m.to.split_once('/')
+        {
+            let _ = self.db.execute(
+                "INSERT OR IGNORE INTO settled_names (key) SELECT key FROM sessions WHERE name = ?1",
+                [name.split('@').next().unwrap_or(name)],
+            );
         }
         match (n, saved, kept) {
             (Ok(n), Some(dir), Some(k)) => {
@@ -373,7 +441,38 @@ impl Store {
         Ok(self.db.query_row(&sql, [id], |r| self.row(r)).optional()?)
     }
 
+    /// The machine that took message `id` delivered it to `to`, the name the session it was sent to (at `from`, the
+    /// default name it went by before its title named it) goes by now: a reply from there is the one it waits for.
+    /// A reply from there that came before this (its machine sent it first, as it flushed its outbox on a reconnect)
+    /// counts now, checked as `observe_reply` checks one.
+    pub fn readdress_receipt(&self, id: &str, from: &str, to: &str) -> Result<()> {
+        let transaction = self.db.unchecked_transaction()?;
+        let n = transaction.execute(
+            "UPDATE sent_receipts SET recipient = ?3 WHERE id = ?1 AND recipient = ?2",
+            params![id, from, to],
+        )?;
+        if n > 0 {
+            transaction.execute(
+                "UPDATE sent_receipts SET stage = 'replied', updated_at = ?2 WHERE id = ?1 AND stage <> 'replied' \
+                 AND EXISTS (SELECT 1 FROM messages m WHERE m.reply_to = ?1 AND m.held = 0 \
+                 AND m.sender = sent_receipts.recipient AND m.recipient = sent_receipts.sender)",
+                params![id, crate::util::now_ms()],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Who message `id` was sent to, as its receipt says.
+    pub fn receipt_recipient(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT recipient FROM sent_receipts WHERE id = ?1", [id], |r| r.get(0)).optional()?)
+    }
+
     fn observe_reply(&self, message: &Message) -> Result<()> {
+        // A notice names the message it is about as the one it answers, but the mail was dropped, not replied to.
+        if message.from_agent.as_deref() == Some(NOTICE_AGENT) {
+            return Ok(());
+        }
         if let Some(reply) = &message.reply_to {
             self.db.execute("UPDATE sent_receipts SET stage='replied',updated_at=?4 WHERE id=?1 AND recipient=?2 AND sender=?3 AND stage <> 'replied'", params![reply,message.from,message.to,crate::util::now_ms()])?;
         }
@@ -448,8 +547,7 @@ impl Store {
             let fresh = came.is_some_and(|t| t > now - files::KEEP_UNREAD_MS);
             if held {
                 if !fresh {
-                    self.discard_receipt(&id, "expired", now)?;
-                    self.db.execute("DELETE FROM messages WHERE id = ?1", [&id])?;
+                    self.drop_unread(&[id], Dropped::Unapproved)?;
                 }
             } else if (read_at.is_none() && fresh) || read_at.is_some_and(|t| t > now - files::KEEP_MS) {
                 if let Some(k) = &kept {
@@ -477,10 +575,7 @@ impl Store {
         let (mut done, mut unsaved) = (Vec::new(), Vec::new());
         for mut m in picked {
             if !release {
-                let transaction = self.db.unchecked_transaction()?;
-                self.discard_receipt(&m.id, "rejected", crate::util::now_ms())?;
-                self.db.execute("DELETE FROM messages WHERE id = ?1", [&m.id])?;
-                transaction.commit()?;
+                self.drop_unread(std::slice::from_ref(&m.id), Dropped::TurnedDown)?;
                 done.push(m);
                 continue;
             }
@@ -517,25 +612,35 @@ impl Store {
         Ok((done, unsaved))
     }
 
-    pub fn outbox_add(&self, target: &str, m: &Message) -> Result<()> {
+    /// Queues a message for a teammate's machine; `key`: the session here that sent it, if one did.
+    pub fn outbox_add(&self, target: &str, m: &Message, key: Option<&str>) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO outbox (id, target, msg, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![m.id, target, serde_json::to_string(m)?, m.sent_at],
+            "INSERT OR REPLACE INTO outbox (id, target, msg, created_at, sender_key) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![m.id, target, serde_json::to_string(m)?, m.sent_at, key],
         )?;
         Ok(())
     }
 
     /// Undelivered messages for a machine; older than a week are given up on.
     pub fn outbox_for(&self, target: &str, now: i64) -> Result<(Vec<Message>, usize)> {
-        let expired = self.db.execute("DELETE FROM outbox WHERE created_at < ?1", [now - 7 * 86_400_000])?;
+        let mut st = self.db.prepare_cached("SELECT id FROM outbox WHERE created_at < ?1")?;
+        let old: Vec<String> = st.query_map([now - 7 * 86_400_000], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut expired = 0;
+        for id in old {
+            expired += usize::from(self.drop_outbox(&id, Dropped::Unreachable)?);
+        }
         let mut st = self.db.prepare_cached("SELECT msg FROM outbox WHERE target = ?1 ORDER BY created_at, rowid")?;
         let rows = st.query_map([target], |r| r.get::<_, String>(0))?;
         Ok((rows.filter_map(|r| r.ok().and_then(|s| serde_json::from_str(&s).ok())).collect(), expired))
     }
 
     /// The receiving machine answered for a message: it leaves the outbox, and counts as sent if that machine took it
-    /// (once, however many answers come).
-    pub fn outbox_done(&self, id: &str, taken: bool) -> Result<bool> {
+    /// (once, however many answers come). One it refused that its sender didn't see refused (`seen`, in the reply to
+    /// sending it) gets a notice, with what that machine said (`note`). True if it was still in the outbox.
+    pub fn outbox_done(&self, id: &str, taken: bool, seen: bool, note: &str) -> Result<bool> {
+        if !taken && !seen {
+            return self.drop_outbox(id, Dropped::Refused(note));
+        }
         let transaction = self.db.unchecked_transaction()?;
         let removed = self.db.execute("DELETE FROM outbox WHERE id = ?1", [id])? == 1;
         if removed {
@@ -549,6 +654,127 @@ impl Store {
         }
         transaction.commit()?;
         Ok(removed)
+    }
+
+    /// Deletes messages that were never read, and tells their senders why: all or none. A receipt for one, kept here if
+    /// it was sent here, says so too (see [`Dropped::stage`]).
+    fn drop_unread(&self, ids: &[String], why: Dropped) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut told = Vec::new();
+        for id in ids {
+            told.extend(self.drop_unread_in(id, why)?);
+        }
+        tx.commit()?;
+        self.notices.borrow_mut().extend(told);
+        Ok(())
+    }
+
+    /// The same for one, in the caller's transaction: returns the notice stored here, to take once that commits.
+    fn drop_unread_in(&self, id: &str, why: Dropped) -> Result<Option<Message>> {
+        let row: Option<(Option<String>, Option<String>)> = self
+            .db
+            .query_row("SELECT source, sender_key FROM messages WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let mut told = None;
+        // (Mail from before notices whose machine wasn't found, see `sourceless`, goes without one.)
+        if let (Some((Some(source), key)), Some(m)) = (row, self.message(id)?) {
+            // Mail here is for this machine's person.
+            let person = m.to.split_once('/').map_or(m.to.as_str(), |(p, _)| p);
+            let source = Some(source.as_str()).filter(|s| !s.is_empty());
+            told = self.tell(&m, source, key.as_deref(), person, why)?;
+        }
+        if let Some(stage) = why.stage() {
+            self.discard_receipt(id, stage, util::now_ms())?;
+        }
+        self.db.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+        Ok(told)
+    }
+
+    /// Gives up on a message in the outbox, and tells its sender here why: both or neither. Its receipt says so too, if
+    /// it does (see [`Dropped::stage`]). True if it was still there.
+    fn drop_outbox(&self, id: &str, why: Dropped) -> Result<bool> {
+        let tx = self.db.unchecked_transaction()?;
+        let row: Option<(String, Option<String>)> = self
+            .db
+            .query_row("SELECT msg, sender_key FROM outbox WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let mut told = None;
+        if let Some((m, key)) = row
+            && let Ok(m) = serde_json::from_str::<Message>(&m)
+        {
+            let person = m.from.split_once('/').map_or(m.from.as_str(), |(p, _)| p);
+            told = self.tell(&m, None, key.as_deref(), person, why)?;
+        }
+        let removed = self.db.execute("DELETE FROM outbox WHERE id = ?1", [id])? == 1;
+        if removed && let Some(stage) = why.stage() {
+            self.discard_receipt(id, stage, util::now_ms())?;
+        }
+        tx.commit()?;
+        self.notices.borrow_mut().extend(told);
+        Ok(removed)
+    }
+
+    /// Keeps the notice that `m` was dropped on `person`'s machine: in the outbox for the teammate's machine it came
+    /// from (`source`), or, sent here, in its sender's inbox, if the session under its name is still the one that sent
+    /// it (`key`) and could come back. Returns that one.
+    fn tell(
+        &self,
+        m: &Message,
+        source: Option<&str>,
+        key: Option<&str>,
+        person: &str,
+        why: Dropped,
+    ) -> Result<Option<Message>> {
+        let Some(mut n) = notice(m, &format!("{person}/terminal"), util::now_ms(), why) else { return Ok(None) };
+        if let Some(machine) = source {
+            // That machine knows its terminal without its own name on it. It goes to whichever session has the name
+            // there when it arrives: which conversation sent the mail isn't said between machines, and saying it
+            // would change what they send each other.
+            n.to = render::without_machine(&n.to).to_string();
+            self.outbox_add(machine, &n, None)?;
+            return Ok(None);
+        }
+        // A sender here has an address without a machine on it. It is told by its key, at the name it goes by now
+        // (it may have been renamed since): a later conversation under the old name isn't told, as the mail and its
+        // first line were another's. Nor one known only by its process (see `Remembered::kept`): a later process
+        // given the same id would pass for it.
+        let here = n.to.split_once('/').is_some_and(|(p, name)| p == person && !name.contains('@'));
+        let Some(sender) = key.filter(|_| here).map(|k| self.session_by_key(k)).transpose()?.flatten() else {
+            return Ok(None);
+        };
+        if !sender.kept() {
+            return Ok(None);
+        }
+        n.to = format!("{person}/{}", sender.name);
+        Ok(self.insert(&mut n, false)?.then_some(n))
+    }
+
+    /// Unread and held mail kept from before notices, which doesn't say which machine it came from: ids and senders.
+    /// Through an index of just those, as it is looked for on every presence while there are some.
+    pub fn sourceless(&self) -> Result<Vec<(String, String)>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT id, sender FROM messages INDEXED BY messages_sourceless
+             WHERE source IS NULL AND read_at IS NULL ORDER BY rowid",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Where messages came from, found later (see `insert_from`): ids, sources, and for those sent here the key of the
+    /// session that did (see `insert_sent`). In one go.
+    pub fn set_sources(&self, found: &[(String, String, Option<String>)]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        for (id, source, key) in found {
+            self.db
+                .execute("UPDATE messages SET source = ?2, sender_key = ?3 WHERE id = ?1", params![id, source, key])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The notices stored for senders here since the last call.
+    pub fn take_notices(&self) -> Vec<Message> {
+        self.notices.take()
     }
 
     /// Adds one to today's count (by UTC day). Only numbers are kept, and only for the last few days.
@@ -623,15 +849,20 @@ impl Store {
         Ok(changed)
     }
 
-    /// A renamed session keeps its unread mail.
-    pub fn rename(&self, old_name: &str, new_name: &str, old_addr: &str, new_addr: &str) -> Result<()> {
+    /// Unread mail follows a rename. On reclaim, keep the claimant attached so a later registration cannot inherit the mail.
+    pub fn rename(&self, person: &str, old_name: &str, new_name: &str, claimant: Option<&str>) -> Result<()> {
         let transaction = self.db.unchecked_transaction()?;
         transaction.execute(
             "UPDATE messages SET recipient = ?2 WHERE recipient = ?1 AND read_at IS NULL",
-            params![old_addr, new_addr],
+            params![format!("{person}/{old_name}"), format!("{person}/{new_name}")],
         )?;
         transaction.execute("DELETE FROM sessions WHERE name = ?1", [new_name])?;
-        transaction.execute("UPDATE sessions SET name = ?2 WHERE name = ?1", params![old_name, new_name])?;
+        let moved = transaction.execute(
+            "UPDATE sessions SET name = ?2, attached = max(attached, ?3 IS NOT NULL)
+             WHERE name = ?1 AND (?3 IS NULL OR key = ?3)",
+            params![old_name, new_name, claimant],
+        )?;
+        anyhow::ensure!(claimant.is_none() || moved == 1, "the session being renamed is no longer registered");
         transaction.commit()?;
         Ok(())
     }
@@ -644,7 +875,7 @@ impl Store {
             st.query_map(params![s.key, s.name], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
         for old in before {
-            self.rename(&old, &s.name, &format!("{person}/{old}"), &format!("{person}/{}", s.name))?;
+            self.rename(person, &old, &s.name, None)?;
         }
         // Once reachable, a session stays so for as long as it is remembered.
         self.db.execute(
@@ -657,7 +888,9 @@ impl Store {
                  native_app = CASE WHEN key = ?2 THEN native_app ELSE 0 END,
                  native_hook_at = CASE WHEN key = ?2 THEN native_hook_at ELSE NULL END,
                  native_dirs = CASE WHEN key = ?2 THEN native_dirs ELSE '[]' END,
-                 codex_home = CASE WHEN key = ?2 THEN codex_home ELSE NULL END"
+                 codex_home = CASE WHEN key = ?2 THEN codex_home ELSE NULL END,
+                 former = CASE WHEN key = ?2 THEN former ELSE NULL END,
+                 told_renamed = CASE WHEN key = ?2 THEN told_renamed ELSE 0 END"
             ),
             params![
                 s.name,
@@ -706,13 +939,17 @@ impl Store {
         };
         let name = r.name.as_str();
         let to = format!("{person}/{name}");
-        let mut cols = self.db.prepare_cached(&format!("SELECT files {unread} AND files IS NOT NULL"))?;
-        let cols: Vec<String> = cols.query_map([&to], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        self.db.execute(&format!("UPDATE sent_receipts SET stage='expired',updated_at=?2 WHERE id IN (SELECT id {unread}) AND stage NOT IN ('handed_to_agent','replied')"),params![to,crate::util::now_ms()])?;
-        self.db.execute(&format!("DELETE {unread}"), [&to])?;
+        let mut st = self.db.prepare_cached(&format!("SELECT id, files {unread}"))?;
+        let rows: Vec<(String, Option<String>)> =
+            st.query_map([&to], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut told = Vec::new();
+        for (id, _) in &rows {
+            told.extend(self.drop_unread_in(id, Dropped::Forgotten)?);
+        }
         self.db.execute("DELETE FROM sessions WHERE name = ?1", [name])?;
         transaction.commit()?;
-        for kept in cols.iter().filter_map(|c| serde_json::from_str::<Kept>(c).ok()) {
+        self.notices.borrow_mut().extend(told);
+        for kept in rows.iter().filter_map(|(_, c)| serde_json::from_str::<Kept>(c.as_deref()?).ok()) {
             if let Some(dir) = self.dir(&kept) {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -720,14 +957,67 @@ impl Store {
         Ok(())
     }
 
+    /// Settles a session's name: a title never renames it. Someone chose it (`/rename`, `set_name`, a name it
+    /// registered with), it came from the conversation's title, or mail went to or from it (a reply goes to the name
+    /// the mail had).
+    pub fn settle_name(&self, key: &str) -> Result<()> {
+        self.db.execute("INSERT OR IGNORE INTO settled_names (key) VALUES (?1)", [key])?;
+        Ok(())
+    }
+
+    pub fn name_settled(&self, key: &str) -> Result<bool> {
+        Ok(self.db.prepare_cached("SELECT 1 FROM settled_names WHERE key = ?1")?.exists([key])?)
+    }
+
     pub fn session_by_key(&self, key: &str) -> Result<Option<Remembered>> {
         let sql = format!("SELECT {SESSION_COLS} FROM sessions WHERE key = ?1 ORDER BY last_seen DESC LIMIT 1");
         Ok(self.db.query_row(&sql, [key], remembered).optional()?)
     }
 
+    /// The session remembered as `name`: by its name, or else by the default name it went by before its title named
+    /// it (`former`), which stays its own while it is remembered.
     pub fn session_by_name(&self, name: &str) -> Result<Option<Remembered>> {
-        let sql = format!("SELECT {SESSION_COLS} FROM sessions WHERE name = ?1");
+        let sql = format!(
+            "SELECT {SESSION_COLS} FROM sessions WHERE name = ?1 OR former = ?1 ORDER BY name = ?1 DESC, last_seen DESC \
+             LIMIT 1"
+        );
         Ok(self.db.query_row(&sql, [name], remembered).optional()?)
+    }
+
+    /// Remembers the default name the session `name` went by before its title named it (`None`: no such name), and
+    /// whether its hooks have told it the name it goes by now.
+    pub fn set_former(&self, name: &str, former: Option<&str>, told: bool) -> Result<()> {
+        self.db.execute(
+            "UPDATE sessions SET former = ?2, told_renamed = ?3 WHERE name = ?1",
+            params![name, former, former.is_some() && told],
+        )?;
+        Ok(())
+    }
+
+    /// The default name the session `key` went by before its title named it, as remembered, and whether its hooks
+    /// told it its name now.
+    pub fn former(&self, key: &str) -> Result<Option<(String, bool)>> {
+        let sql = "SELECT former, told_renamed FROM sessions WHERE key = ?1 ORDER BY last_seen DESC LIMIT 1";
+        let row: Option<(Option<String>, bool)> =
+            self.db.query_row(sql, [key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(row.and_then(|(f, told)| Some((f?, told))))
+    }
+
+    /// `key` takes `name`: a remembered session that went by it before its title named it, and has not kept it, gives
+    /// it up for good, so it never comes back to that session after a restart.
+    pub fn give_up_former(&self, name: &str, key: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE sessions SET former = NULL, told_renamed = 0 WHERE former = ?1 AND key <> ?2",
+            params![name, key],
+        )?;
+        Ok(())
+    }
+
+    /// Each remembered session's former default name (see `set_former`), by its name now.
+    pub fn formers(&self) -> Result<HashMap<String, String>> {
+        let mut st = self.db.prepare_cached("SELECT name, former FROM sessions WHERE former IS NOT NULL")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn sessions(&self) -> Result<Vec<Remembered>> {
@@ -788,6 +1078,85 @@ impl Store {
     }
 }
 
+/// Why mail was dropped unread. Its notice says it, so the sender's agent can tell whether to send it again later or to
+/// someone else.
+#[derive(Clone, Copy, Debug)]
+pub enum Dropped<'a> {
+    /// The session it was for was gone more than a day, and is forgotten with the mail it hadn't read.
+    Forgotten,
+    /// Held a week for the person's approval, and never approved.
+    Unapproved,
+    /// Held for the person's approval, and turned down.
+    TurnedDown,
+    /// A week in the outbox: the machine it was for couldn't be reached.
+    Unreachable,
+    /// The machine it was for refused it after it was queued, saying this.
+    Refused(&'a str),
+}
+
+impl Dropped<'_> {
+    /// What the message's receipt says now, if this changes it.
+    fn stage(self) -> Option<&'static str> {
+        match self {
+            Dropped::Forgotten | Dropped::Unapproved => Some("expired"),
+            Dropped::TurnedDown | Dropped::Refused(_) => Some("rejected"),
+            Dropped::Unreachable => None,
+        }
+    }
+
+    /// The reason, as its notice gives it; `to`, whom the message was for.
+    fn says(self, to: &str) -> String {
+        let person = to.split_once('/').map_or(to, |(p, _)| p);
+        match self {
+            Dropped::Forgotten => format!(
+                "{to} was offline for more than a day and is forgotten, with the mail it hadn't read. Send it to a session \
+                 that is around now."
+            ),
+            Dropped::Unapproved => format!("It waited a week for {person}'s approval and wasn't approved."),
+            Dropped::TurnedDown => format!("{person} turned it down when it was held for approval."),
+            Dropped::Unreachable => {
+                "The machine it was for couldn't be reached for a week. Send it again once it is online.".into()
+            }
+            // The other machine's words: on one line, and not too long.
+            Dropped::Refused(note) => match util::one_line(note, 200) {
+                note if note.is_empty() => "The machine it was for refused it.".into(),
+                note => format!("The machine it was for refused it: {note}"),
+            },
+        }
+    }
+}
+
+/// The notice to `m`'s sender, from `from`, that it was dropped unread and why: who it was for, when it was sent, and its
+/// first line, to tell which it was. An ordinary message, which an engine from before notices shows like any other. None
+/// for a notice: a dropped one never makes another.
+pub fn notice(m: &Message, from: &str, now: i64, why: Dropped) -> Option<Message> {
+    // Only to stop a loop of notices. Anyone can put this in a message (a teammate's machine passes its agent on as
+    // it says), so nothing may be granted or trusted on it.
+    if m.from_agent.as_deref() == Some(NOTICE_AGENT) {
+        return None;
+    }
+    // Its first line with something on it; none, for a message of blank lines.
+    let first = m.body.lines().map(|l| util::one_line(l, 100)).find(|l| !l.is_empty());
+    let quoted = first.map_or_else(String::new, |f| format!(": \"{f}\""));
+    let to = render::without_machine(&m.to);
+    Some(Message {
+        id: ulid::Ulid::generate().to_string(),
+        from: from.to_string(),
+        from_agent: Some(NOTICE_AGENT.into()),
+        from_repo: None,
+        // As it shows here, a teammate's terminal with its machine, until it is known where the notice goes.
+        to: m.from.clone(),
+        via: None,
+        reply_to: Some(m.id.clone()),
+        body: format!("Not delivered: your message to {to} (sent {}){quoted}. {}", util::utc(m.sent_at), why.says(to)),
+        wake: m.wake,
+        notify: false,
+        sent_at: now,
+        approval: None,
+        files: Vec::new(),
+    })
+}
+
 fn message(r: &Row) -> rusqlite::Result<Message> {
     Ok(Message {
         id: r.get(0)?,
@@ -829,8 +1198,9 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn a_failed_rename_keeps_the_sessions_and_their_unread_mail() {
-        let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
+    fn a_failed_reclaim_keeps_the_sessions_and_their_unread_mail() {
+        let inbox = temp_inbox();
+        let store = Store::open(Path::new(":memory:"), inbox.clone()).unwrap();
         for name in ["old", "new"] {
             store
                 .upsert_session(
@@ -844,7 +1214,7 @@ mod tests {
                         doing: None,
                         tier: Tier::Pull,
                         last_seen: 0,
-                        attached: true,
+                        attached: name == "new",
                         mailbox: false,
                     },
                     "lars",
@@ -852,6 +1222,12 @@ mod tests {
                 .unwrap();
         }
         store.insert(&mut message("pending", "lars/old"), false).unwrap();
+        store.insert(&mut with_files("held", "lars/new"), true).unwrap();
+        store.insert(&mut message("already-read", "lars/old"), false).unwrap();
+        store.mark_read(&["already-read".into()], 1).unwrap();
+        for key in ["old", "new"] {
+            store.remember_codex_home(key, Some(key)).unwrap();
+        }
         store
             .db
             .execute_batch(
@@ -859,15 +1235,67 @@ mod tests {
             BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
             )
             .unwrap();
-        assert!(store.rename("old", "new", "lars/old", "lars/new").is_err());
+        assert!(store.rename("lars", "old", "new", Some("old")).is_err());
         assert_eq!(store.unread("lars/old").unwrap().len(), 1);
         assert!(store.unread("lars/new").unwrap().is_empty());
-        assert_eq!(store.sessions().unwrap().len(), 2);
+        assert!(!store.session_by_name("old").unwrap().unwrap().attached);
+        assert_eq!(store.session_by_name("new").unwrap().unwrap().key, "new");
+        assert_eq!(store.held().unwrap()[0].id, "held");
         store.db.execute_batch("DROP TRIGGER fail_rename").unwrap();
-        store.rename("old", "new", "lars/old", "lars/new").unwrap();
+        store.rename("lars", "old", "new", Some("old")).unwrap();
         assert!(store.unread("lars/old").unwrap().is_empty());
         assert_eq!(store.unread("lars/new").unwrap().len(), 1);
-        assert_eq!(store.sessions().unwrap().len(), 1);
+        let owner = store.session_by_name("new").unwrap().unwrap();
+        assert_eq!(owner.key, "old");
+        assert!(owner.kept());
+        assert!(store.session_by_key("new").unwrap().is_none());
+        assert_eq!(store.codex_home("old").unwrap().as_deref(), Some("old"));
+        assert_eq!(store.message("already-read").unwrap().unwrap().to, "lars/old");
+        let (released, errors) = store.settle_held(&["held".into()], true).unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(released[0].to, "lars/new");
+        assert_eq!(std::fs::read_to_string(folder(&released[0]).join("notes.md")).unwrap(), "# notes\n");
+        std::fs::remove_dir_all(inbox).unwrap();
+    }
+
+    #[test]
+    fn sessions_remembered_from_before_titles_keep_their_names() {
+        let dir = std::env::temp_dir().join(format!("reason-network-store-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("network.db");
+        let session = Remembered {
+            name: "api-claude-3".into(),
+            key: "claude-code:old".into(),
+            agent: "claude-code".into(),
+            cwd: "/work/api".into(),
+            repo: None,
+            branch: None,
+            doing: None,
+            tier: Tier::Pull,
+            last_seen: 0,
+            attached: true,
+            mailbox: false,
+        };
+        // A database from an engine before titles named sessions: whether `api-claude-3` was chosen, nothing says.
+        {
+            let store = Store::open(&db, temp_inbox()).unwrap();
+            store.upsert_session(&session, "alex").unwrap();
+            store.db.execute("DROP TABLE settled_names", []).unwrap();
+            // A migration cut short (the engine stopped before the backfill) leaves no table behind to skip it next time.
+            let tx = store.db.unchecked_transaction().unwrap();
+            tx.execute("CREATE TABLE settled_names (key TEXT PRIMARY KEY)", []).unwrap();
+            drop(tx);
+        }
+        let store = Store::open(&db, temp_inbox()).unwrap();
+        assert!(store.name_settled("claude-code:old").unwrap());
+        assert!(!store.name_settled("claude-code:new").unwrap());
+        // Opened again, it settles no more: a session since is the one it was.
+        store
+            .upsert_session(&Remembered { name: "api-claude".into(), key: "claude-code:new".into(), ..session }, "alex")
+            .unwrap();
+        drop(store);
+        assert!(!Store::open(&db, temp_inbox()).unwrap().name_settled("claude-code:new").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1007,11 +1435,11 @@ mod tests {
         // Sent: once the other machine takes it (answered twice, after a lost answer), not when it refuses it or it
         // expires in the outbox.
         for id in ["01TAKEN", "01REFUSED", "01EXPIRED"] {
-            store.outbox_add("peer", &with_files(id, "sven/api")).unwrap();
+            store.outbox_add("peer", &with_files(id, "sven/api"), None).unwrap();
         }
-        store.outbox_done("01TAKEN", true).unwrap();
-        store.outbox_done("01TAKEN", true).unwrap();
-        store.outbox_done("01REFUSED", false).unwrap();
+        store.outbox_done("01TAKEN", true, true, "").unwrap();
+        store.outbox_done("01TAKEN", true, false, "").unwrap();
+        store.outbox_done("01REFUSED", false, true, "no").unwrap();
         assert!(store.outbox_for("peer", util::now_ms() + 8 * 86_400_000).unwrap().0.is_empty());
         assert_eq!(totals(&store), (1, 0));
         // Received: held, it counts once approved. Dropped, then sent again after a lost answer, it counts once.
@@ -1178,13 +1606,13 @@ mod tests {
         let mut outgoing = message("refused", "bob/terminal");
         outgoing.sent_at = crate::util::now_ms();
         store.record_sent("sender", &outgoing, "bob/terminal@laptop", "queued").unwrap();
-        store.outbox_add("peer", &outgoing).unwrap();
-        store.outbox_done("refused", false).unwrap();
+        store.outbox_add("peer", &outgoing, None).unwrap();
+        store.outbox_done("refused", false, true, "no").unwrap();
         assert_eq!(store.delivery_status("sender", &["refused".into()]).unwrap()[0]["stage"], "rejected");
         outgoing.id = "accepted".into();
         store.record_sent("sender", &outgoing, "bob/terminal@laptop", "queued").unwrap();
-        store.outbox_add("peer", &outgoing).unwrap();
-        store.outbox_done("accepted", true).unwrap();
+        store.outbox_add("peer", &outgoing, None).unwrap();
+        store.outbox_done("accepted", true, true, "").unwrap();
         let stage = || store.delivery_status("sender", &["accepted".into()]).unwrap()[0]["stage"].clone();
         let mut reply = message("wrong-machine", &outgoing.from);
         reply.from = "bob/terminal@desktop".into();
@@ -1198,6 +1626,19 @@ mod tests {
         store.settle_held(&[reply.id], true).unwrap();
         assert_eq!(stage(), "replied");
         assert_eq!(store.delivery_status("other-session", &["accepted".into()]).unwrap()[0]["stage"], "unknown");
+    }
+
+    #[test]
+    fn a_notice_for_a_message_is_not_taken_for_its_reply() {
+        let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
+        let mut outgoing = message("01SENT", "bob/terminal");
+        outgoing.sent_at = crate::util::now_ms();
+        store.record_sent("sender", &outgoing, "bob/terminal@laptop", "queued").unwrap();
+        // Held on bob's machine and turned down there: the notice comes back from that machine's terminal.
+        let mut n = notice(&outgoing, "bob/terminal", crate::util::now_ms(), Dropped::TurnedDown).unwrap();
+        n.from = "bob/terminal@laptop".into();
+        store.insert(&mut n, false).unwrap();
+        assert_eq!(store.delivery_status("sender", &["01SENT".into()]).unwrap()[0]["stage"], "queued");
     }
 
     #[test]
@@ -1262,6 +1703,248 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_says_who_a_dropped_message_was_for_when_it_was_sent_its_first_line_and_why() {
+        let m = Message {
+            from: "sven/terminal@desktop".into(),
+            body: "  please   rebase\non main".into(),
+            sent_at: 1_793_243_096_000,
+            wake: true,
+            ..message("01DROPPED", "lars/api")
+        };
+        let n = notice(&m, "lars/terminal", 5, Dropped::Forgotten).unwrap();
+        assert_eq!(
+            n.body,
+            "Not delivered: your message to lars/api (sent 2026-10-29 03:04 UTC): \"please rebase\". lars/api was offline \
+             for more than a day and is forgotten, with the mail it hadn't read. Send it to a session that is around now."
+        );
+        // To the sender as it shows here, from Reason Network, as an answer to the message it names.
+        assert_eq!((n.from.as_str(), n.to.as_str()), ("lars/terminal", "sven/terminal@desktop"));
+        assert_eq!((n.from_agent.as_deref(), n.reply_to.as_deref()), (Some(NOTICE_AGENT), Some("01DROPPED")));
+        assert!(n.wake && !n.notify && n.files.is_empty() && n.approval.is_none() && n.sent_at == 5);
+        assert!(ulid::Ulid::from_string(&n.id).is_ok());
+        // Each reason says whether to send it again later or to someone else; a refusal, in the other machine's words,
+        // on one line.
+        let why = |why: Dropped| notice(&m, "lars/terminal", 5, why).unwrap().body;
+        let start = "Not delivered: your message to lars/api (sent 2026-10-29 03:04 UTC): \"please rebase\". ";
+        for (reason, says) in [
+            (Dropped::Unapproved, "It waited a week for lars's approval and wasn't approved."),
+            (Dropped::TurnedDown, "lars turned it down when it was held for approval."),
+            (
+                Dropped::Unreachable,
+                "The machine it was for couldn't be reached for a week. Send it again once it is online.",
+            ),
+            (
+                Dropped::Refused("no session called\nlars/api on box"),
+                "The machine it was for refused it: no session called lars/api on box",
+            ),
+            (Dropped::Refused(" "), "The machine it was for refused it."),
+        ] {
+            assert_eq!(why(reason), format!("{start}{says}"), "{reason:?}");
+        }
+        let long = "x".repeat(500);
+        assert_eq!(
+            why(Dropped::Refused(&long)),
+            format!("{start}The machine it was for refused it: {}", "x".repeat(200))
+        );
+        // A first line with nothing on it isn't quoted, but the first that has something; a blank message has none.
+        let body = |body: &str| {
+            notice(&Message { body: body.into(), ..m.clone() }, "lars/terminal", 5, Dropped::TurnedDown).unwrap().body
+        };
+        assert!(body("\n \t\n  the plan\nmore").contains(" UTC): \"the plan\". lars turned"), "{}", body("\nthe plan"));
+        assert!(body(" \n").contains("(sent 2026-10-29 03:04 UTC). lars turned"), "{}", body(" \n"));
+        // An FYI makes an FYI notice; a notice makes none.
+        assert!(!notice(&Message { wake: false, ..m }, "lars/terminal", 5, Dropped::Forgotten).unwrap().wake);
+        assert!(notice(&n, "sven/terminal", 6, Dropped::Forgotten).is_none());
+    }
+
+    #[test]
+    fn mail_dropped_unread_tells_its_sender_once_wherever_it_is() {
+        let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
+        let session = |name: &str| Remembered {
+            name: name.into(),
+            key: format!("codex:{name}"),
+            agent: "codex".into(),
+            cwd: "~".into(),
+            repo: None,
+            branch: None,
+            doing: None,
+            tier: Tier::Pull,
+            last_seen: 0,
+            attached: true,
+            mailbox: false,
+        };
+        for name in ["gone", "api"] {
+            store.upsert_session(&session(name), "lars").unwrap();
+        }
+        let notices = |store: &Store, target: &str| -> Vec<String> {
+            store.outbox_for(target, 0).unwrap().0.into_iter().filter_map(|m| m.reply_to).collect()
+        };
+        // From a teammate's machine: the notice waits in the outbox for that machine.
+        store.insert_from(&mut message("01REMOTE", "lars/gone"), false, Some("peer")).unwrap();
+        // From a session here: it goes to that session's inbox, for the daemon to deliver.
+        store
+            .insert_sent(&mut Message { from: "lars/api".into(), ..message("01LOCAL", "lars/gone") }, "codex:api")
+            .unwrap();
+        // From before notices, its machine named later (see `sourceless`): back to it, as that machine knows its
+        // terminal. One whose machine wasn't found goes without a notice.
+        for id in ["01OLD", "01LOST"] {
+            let m = Message { from: "sven/terminal@desktop".into(), ..message(id, "lars/gone") };
+            store.insert(&mut m.clone(), false).unwrap();
+            store.db.execute("UPDATE messages SET source = NULL WHERE id = ?1", [id]).unwrap();
+        }
+        let old: Vec<String> =
+            store.sourceless().unwrap().into_iter().map(|(id, from)| format!("{id} {from}")).collect();
+        assert_eq!(old, ["01OLD sven/terminal@desktop", "01LOST sven/terminal@desktop"]);
+        store.set_sources(&[("01OLD".into(), "peer".into(), None)]).unwrap();
+        store.forget_session(&session("gone"), "lars").unwrap();
+        assert_eq!(notices(&store, "peer"), ["01REMOTE", "01OLD"]);
+        assert!(
+            store.outbox_for("peer", 0).unwrap().0.iter().all(|n| n.to == "sven/claude" || n.to == "sven/terminal")
+        );
+        let here: Vec<Message> = store.take_notices();
+        assert_eq!(here.iter().map(|m| m.reply_to.as_deref()).collect::<Vec<_>>(), [Some("01LOCAL")]);
+        assert_eq!(store.unread("lars/api").unwrap()[0].id, here[0].id);
+        assert!(store.take_notices().is_empty());
+        // Held and turned down: the same.
+        store.insert_from(&mut message("01HELD", "lars/api"), true, Some("peer")).unwrap();
+        store.settle_held(&["01HELD".into()], false).unwrap();
+        assert_eq!(notices(&store, "peer"), ["01REMOTE", "01OLD", "01HELD"]);
+        // Each says why: forgotten (send it to another session), or turned down.
+        let why: Vec<String> = store.outbox_for("peer", 0).unwrap().0.into_iter().map(|m| m.body).collect();
+        assert!(why[..2].iter().all(|b| b.contains(". lars/gone was offline for more than a day")), "{why:?}");
+        assert!(why[2].ends_with(". lars turned it down when it was held for approval."), "{why:?}");
+        // Sent from here: refused once it was queued, or expired, the sender gets a notice; refused in the reply to
+        // sending it, it already knows.
+        for id in ["01REFUSED", "01SEEN", "01EXPIRED"] {
+            let m = Message { from: "lars/api".into(), ..message(id, "sven/web") };
+            store.outbox_add("sven-box", &m, Some("codex:api")).unwrap();
+        }
+        store.outbox_done("01REFUSED", false, false, "no session called sven/web on box").unwrap();
+        store.outbox_done("01SEEN", false, true, "no session called sven/web on box").unwrap();
+        assert!(store.outbox_for("sven-box", 8 * 86_400_000).unwrap().0.is_empty());
+        let told: Vec<(Option<String>, String)> =
+            store.take_notices().into_iter().map(|m| (m.reply_to, m.body)).collect();
+        assert_eq!(
+            told.iter().map(|(id, _)| id.as_deref()).collect::<Vec<_>>(),
+            [Some("01REFUSED"), Some("01EXPIRED")]
+        );
+        // With what the other machine said when it refused it, or that it couldn't be reached.
+        assert!(
+            told[0].1.ends_with(". The machine it was for refused it: no session called sven/web on box"),
+            "{told:?}"
+        );
+        assert!(
+            told[1]
+                .1
+                .ends_with(". The machine it was for couldn't be reached for a week. Send it again once it is online.")
+        );
+        // A notice dropped in turn makes no other: neither expired in the outbox nor forgotten unread.
+        assert!(store.outbox_for("peer", util::now_ms() + 8 * 86_400_000).unwrap().0.is_empty());
+        store.forget_session(&session("api"), "lars").unwrap();
+        assert!(store.take_notices().is_empty());
+        assert!(
+            store.outbox_for("peer", 0).unwrap().0.is_empty() && store.outbox_for("sven-box", 0).unwrap().0.is_empty()
+        );
+    }
+
+    #[test]
+    fn a_drop_whose_notice_cant_be_kept_keeps_its_message_and_changes_nothing() {
+        let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
+        let session = Remembered {
+            name: "api".into(),
+            key: "codex:api".into(),
+            agent: "codex".into(),
+            cwd: "~".into(),
+            repo: None,
+            branch: None,
+            doing: None,
+            tier: Tier::Pull,
+            last_seen: 0,
+            attached: true,
+            mailbox: false,
+        };
+        store.upsert_session(&session, "lars").unwrap();
+        let rows = |table: &str| -> Vec<Vec<rusqlite::types::Value>> {
+            let mut st = store.db.prepare(&format!("SELECT * FROM {table} ORDER BY rowid")).unwrap();
+            let n = st.column_count();
+            let rows = st.query_map([], |r| (0..n).map(|i| r.get(i)).collect()).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let noticed = |id: &str| -> (bool, bool) {
+            let here = store.db.prepare("SELECT 1 FROM messages WHERE reply_to = ?1").unwrap().exists([id]).unwrap();
+            let mut st = store.db.prepare("SELECT msg FROM outbox").unwrap();
+            let msgs = st.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            let queued = msgs
+                .map(|m| serde_json::from_str::<Message>(&m.unwrap()).unwrap())
+                .any(|m| m.reply_to.as_deref() == Some(id));
+            (here, queued)
+        };
+        // Mail from a teammate's machine (its notice goes to the outbox), mail from a session here (to its inbox), and
+        // mail sent from here (from the outbox, its notice to the sender's inbox); with others left alone beside them.
+        store.insert_from(&mut message("01REMOTE", "lars/gone"), false, Some("peer")).unwrap();
+        store
+            .insert_sent(&mut Message { from: "lars/api".into(), ..message("01LOCAL", "lars/gone") }, "codex:api")
+            .unwrap();
+        store
+            .outbox_add(
+                "sven-box",
+                &Message { from: "lars/api".into(), ..message("01SENT", "sven/web") },
+                Some("codex:api"),
+            )
+            .unwrap();
+        store.insert_from(&mut message("01OTHER", "lars/gone"), false, Some("peer")).unwrap();
+        store
+            .outbox_add(
+                "sven-box",
+                &Message { from: "lars/api".into(), ..message("01QUEUED", "sven/web") },
+                Some("codex:api"),
+            )
+            .unwrap();
+        type Drop = fn(&Store, &str) -> Result<()>;
+        let cases: [(&str, Drop, &str); 3] = [
+            ("01REMOTE", |s, id| s.drop_unread(&[id.into()], Dropped::Forgotten), "outbox"),
+            ("01LOCAL", |s, id| s.drop_unread(&[id.into()], Dropped::Forgotten), "messages"),
+            ("01SENT", |s, id| s.drop_outbox(id, Dropped::Unreachable).map(|_| ()), "messages"),
+        ];
+        for (id, drop, noticed_in) in cases {
+            // The notice is written, then fails: only the drop writes to that table, and only its notice. Only the
+            // drop's transaction can take that row back (FAIL keeps what the statement did).
+            store
+                .db
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER fail AFTER INSERT ON {noticed_in} BEGIN SELECT RAISE(FAIL, 'injected'); END"
+                ))
+                .unwrap();
+            let before = (rows("messages"), rows("outbox"));
+            let err = drop(&store, id).unwrap_err();
+            assert!(err.to_string().contains("injected"), "{id}: {err}");
+            assert_eq!((rows("messages"), rows("outbox")), before, "{id}");
+            let (unread, queued) = (
+                store.db.prepare("SELECT 1 FROM messages WHERE id = ?1 AND read_at IS NULL").unwrap().exists([id]),
+                store.db.prepare("SELECT 1 FROM outbox WHERE id = ?1").unwrap().exists([id]),
+            );
+            assert!(if id == "01SENT" { queued.unwrap() } else { unread.unwrap() }, "{id} is gone");
+            assert_eq!(noticed(id), (false, false), "{id}");
+            assert!(store.take_notices().is_empty(), "{id}");
+            // Without the failure, the same drop goes through: the message goes, and its notice is kept.
+            store.db.execute_batch("DROP TRIGGER fail").unwrap();
+            drop(&store, id).unwrap();
+            assert!(
+                !store.has(id).unwrap()
+                    && !store.db.prepare("SELECT 1 FROM outbox WHERE id = ?1").unwrap().exists([id]).unwrap()
+            );
+            assert_eq!(noticed(id), (noticed_in == "messages", noticed_in == "outbox"), "{id}");
+            let told: Vec<Option<String>> = store.take_notices().into_iter().map(|m| m.reply_to).collect();
+            assert_eq!(told, if noticed_in == "messages" { vec![Some(id.to_string())] } else { vec![] }, "{id}");
+        }
+        assert!(store.has("01OTHER").unwrap());
+        assert_eq!(
+            store.outbox_for("sven-box", 0).unwrap().0.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["01QUEUED"]
+        );
+    }
+
+    #[test]
     fn a_store_from_before_keeps_the_persons_mailboxes_but_not_the_clis_ask_sessions() {
         let dir = std::env::temp_dir().join(format!("reason-network-mailbox-{}", ulid::Ulid::generate()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1296,6 +1979,77 @@ mod tests {
     }
 
     #[test]
+    fn a_database_a_released_engine_left_opens_and_its_mail_still_tells_its_sender() {
+        let dir = std::env::temp_dir().join(format!("reason-network-0.12.13-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("network.db");
+        {
+            // The schema exactly as the released 0.12.13 left it (its `.schema`), before receipts, send keys and
+            // notices, with mail in it: unread from a teammate and from the terminal here, one read, one held, one
+            // in the outbox.
+            let old = Connection::open(&db).unwrap();
+            old.execute_batch(
+                "CREATE TABLE messages (
+                    id TEXT PRIMARY KEY, sender TEXT NOT NULL, sender_agent TEXT, sender_repo TEXT,
+                    recipient TEXT NOT NULL, via TEXT, reply_to TEXT, body TEXT NOT NULL, wake INTEGER NOT NULL,
+                    sent_at INTEGER NOT NULL, read_at INTEGER, held INTEGER NOT NULL DEFAULT 0
+                 , approval TEXT, files TEXT);
+                 CREATE INDEX messages_unread ON messages (recipient, read_at);
+                 CREATE TABLE outbox (id TEXT PRIMARY KEY, target TEXT NOT NULL, msg TEXT NOT NULL,
+                    created_at INTEGER NOT NULL);
+                 CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE sessions (name TEXT PRIMARY KEY, key TEXT NOT NULL, agent TEXT NOT NULL,
+                    cwd TEXT NOT NULL, repo TEXT, branch TEXT, doing TEXT, tier TEXT NOT NULL,
+                    last_seen INTEGER NOT NULL, attached INTEGER NOT NULL DEFAULT 1, mailbox INTEGER NOT NULL DEFAULT 0);
+                 CREATE INDEX sessions_key ON sessions (key);
+                 CREATE TABLE counts (day TEXT PRIMARY KEY, sent INTEGER NOT NULL DEFAULT 0,
+                    received INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO sessions (name, key, agent, cwd, tier, last_seen, mailbox) VALUES
+                    ('terminal', 'cli:terminal', 'cli', '~', 'pull', 0, 1),
+                    ('gone', 'codex:gone', 'codex', '~', 'pull', 0, 0);
+                 INSERT INTO messages (id, sender, recipient, body, wake, sent_at, read_at, held) VALUES
+                    ('01TEAMMATE', 'sven/web', 'lars/gone', 'from a teammate\nmore', 1, 1000, NULL, 0),
+                    ('01TERMINAL', 'lars/terminal', 'lars/gone', 'from the terminal', 1, 2000, NULL, 0),
+                    ('01READ', 'sven/web', 'lars/gone', 'read already', 1, 3000, 3500, 0),
+                    ('01HELD', 'sven/web', 'lars/api', 'held', 1, 4000, NULL, 1);",
+            )
+            .unwrap();
+            let out = Message { from: "lars/terminal".into(), ..message("01OUT", "sven/web") };
+            old.execute(
+                "INSERT INTO outbox (id, target, msg, created_at) VALUES ('01OUT', 'sven-box', ?1, 5000)",
+                [serde_json::to_string(&out).unwrap()],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db, temp_inbox()).unwrap();
+        // Everything kept: the unread mail, the held, the outbox.
+        let ids = |ms: Vec<Message>| ms.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(store.unread("lars/gone").unwrap()), ["01TEAMMATE", "01TERMINAL"]);
+        assert_eq!(ids(store.held().unwrap()), ["01HELD"]);
+        assert_eq!(ids(store.outbox_for("sven-box", 5000).unwrap().0), ["01OUT"]);
+        // Unread and held mail from then doesn't say which machine it came from (`find_sources` looks); read mail is
+        // past telling anyone.
+        let unknown: Vec<String> = store.sourceless().unwrap().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(unknown, ["01TEAMMATE", "01TERMINAL", "01HELD"]);
+        drop(store);
+        // Opened again, nothing changes.
+        let store = Store::open(&db, temp_inbox()).unwrap();
+        assert_eq!(store.sourceless().unwrap().len(), 3);
+        // Once placed (the terminal's: sent here; the teammate's: never found), a drop tells only who it can.
+        store.set_sources(&[("01TERMINAL".into(), String::new(), Some("cli:terminal".into()))]).unwrap();
+        store.forget_session(&conversation("gone", "codex:gone"), "lars").unwrap();
+        assert!(!store.has("01TEAMMATE").unwrap() && !store.has("01TERMINAL").unwrap());
+        let told: Vec<(String, Option<String>)> =
+            store.take_notices().into_iter().map(|m| (m.to, m.reply_to)).collect();
+        assert_eq!(told, [("lars/terminal".to_string(), Some("01TERMINAL".to_string()))]);
+        // Mail from then in the outbox, refused once queued: no session's key was kept, so nobody is told.
+        store.outbox_done("01OUT", false, false, "no session called sven/web").unwrap();
+        assert!(store.take_notices().is_empty() && store.outbox_for("sven-box", 5000).unwrap().0.is_empty());
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn messages_sent_the_same_millisecond_come_out_in_the_order_they_came_in() {
         let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
         // Ids within one millisecond are random: here the later message has the smaller one.
@@ -1303,7 +2057,7 @@ mod tests {
         for (id, body) in [("01M5Z", "do X"), ("01M5A", "never mind X")] {
             store.insert(&mut msg(id, body), false).unwrap();
             store.insert(&mut msg(&format!("{id}H"), body), true).unwrap();
-            store.outbox_add("peer", &msg(id, body)).unwrap();
+            store.outbox_add("peer", &msg(id, body), None).unwrap();
         }
         let bodies = |ms: Vec<Message>| ms.into_iter().map(|m| m.body).collect::<Vec<_>>();
         assert_eq!(bodies(store.unread("lars/api").unwrap()), ["do X", "never mind X"]);
@@ -1515,5 +2269,117 @@ mod tests {
         assert!(store.held().unwrap().is_empty());
         assert_eq!(store.files_kept().unwrap(), 0);
         std::fs::remove_dir_all(&inbox).unwrap();
+    }
+
+    fn conversation(name: &str, key: &str) -> Remembered {
+        Remembered {
+            name: name.into(),
+            key: key.into(),
+            agent: "codex".into(),
+            cwd: "~".into(),
+            repo: None,
+            branch: None,
+            doing: None,
+            tier: Tier::Pull,
+            last_seen: 0,
+            attached: true,
+            mailbox: false,
+        }
+    }
+
+    #[test]
+    fn a_notice_finds_its_sender_by_its_key_after_a_rename_and_never_whoever_took_the_old_name() {
+        let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
+        for (name, key) in [("api", "codex:api"), ("web", "codex:web"), ("gone", "codex:gone")] {
+            store.upsert_session(&conversation(name, key), "lars").unwrap();
+        }
+        for (name, key) in [("api", "codex:api"), ("web", "codex:web")] {
+            let m = Message { from: format!("lars/{name}"), ..message(&format!("01IN-{name}"), "lars/gone") };
+            store.insert_sent(&mut m.clone(), key).unwrap();
+        }
+        // api's conversation renames itself (same key), and another takes the name it left.
+        store.rename("lars", "api", "api-renamed", Some("codex:api")).unwrap();
+        store.upsert_session(&conversation("api", "codex:other"), "lars").unwrap();
+        store.forget_session(&conversation("gone", "codex:gone"), "lars").unwrap();
+        let told: Vec<(String, Option<String>)> =
+            store.take_notices().into_iter().map(|m| (m.to, m.reply_to)).collect();
+        let to = |name: &str, id: &str| (format!("lars/{name}"), Some(id.to_string()));
+        assert_eq!(told, [to("api-renamed", "01IN-api"), to("web", "01IN-web")]);
+        assert_eq!(store.unread("lars/api-renamed").unwrap().len(), 1);
+        assert!(store.unread("lars/api").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_notice_goes_to_the_conversation_that_sent_the_mail_not_a_later_one_under_its_name() {
+        let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
+        for (name, key) in [("api", "codex:old"), ("web", "codex:web"), ("gone", "codex:gone")] {
+            store.upsert_session(&conversation(name, key), "lars").unwrap();
+        }
+        // lars/api and lars/web each queue mail for a teammate, and leave mail here for a session that goes.
+        for (name, key) in [("api", "codex:old"), ("web", "codex:web")] {
+            let from = format!("lars/{name}");
+            let out = Message { from: from.clone(), ..message(&format!("01OUT-{name}"), "sven/web") };
+            store.outbox_add("sven-box", &out, Some(key)).unwrap();
+            store.insert_sent(&mut Message { from, ..message(&format!("01IN-{name}"), "lars/gone") }, key).unwrap();
+        }
+        // Queued before sessions' keys were kept: which conversation sent it isn't known.
+        let before = Message { from: "lars/web".into(), ..message("01OUT-BEFORE", "sven/web") };
+        store.outbox_add("sven-box", &before, None).unwrap();
+        // api's conversation is forgotten, and a new one takes the name.
+        store.forget_session(&conversation("api", "codex:old"), "lars").unwrap();
+        store.upsert_session(&conversation("api", "codex:new"), "lars").unwrap();
+        // The outbox gives up a week on, and the session the mail here was for is forgotten: only web is told.
+        assert!(store.outbox_for("sven-box", util::now_ms() + 8 * 86_400_000).unwrap().0.is_empty());
+        store.forget_session(&conversation("gone", "codex:gone"), "lars").unwrap();
+        let told: Vec<(String, Option<String>)> =
+            store.take_notices().into_iter().map(|m| (m.to, m.reply_to)).collect();
+        let web = |id: &str| ("lars/web".to_string(), Some(id.to_string()));
+        assert_eq!(told, [web("01OUT-web"), web("01IN-web")]);
+        assert!(store.unread("lars/api").unwrap().is_empty());
+        assert_eq!(store.unread("lars/web").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_session_known_only_by_its_process_is_not_told_as_a_later_one_could_have_its_id() {
+        let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
+        // An MCP client with no session id of its own (Zed's) is known by its process, and leaves mail for a session
+        // that goes.
+        for (name, key) in [("api", "proc:111"), ("gone", "codex:gone")] {
+            store.upsert_session(&conversation(name, key), "lars").unwrap();
+        }
+        let mut m = Message { from: "lars/api".into(), ..message("01PROC", "lars/gone") };
+        store.insert_sent(&mut m, "proc:111").unwrap();
+        // Its key could come back on another process (and nothing says it hasn't): its notice isn't kept under the
+        // name, for whichever process takes it next to read.
+        store.forget_session(&conversation("gone", "codex:gone"), "lars").unwrap();
+        assert!(store.take_notices().is_empty());
+        store.upsert_session(&conversation("api", "proc:222"), "lars").unwrap();
+        assert!(store.unread("lars/api").unwrap().is_empty());
+    }
+
+    #[test]
+    fn held_mail_that_expires_unapproved_tells_its_sender() {
+        let inbox = temp_inbox();
+        let store = Store::open(Path::new(":memory:"), inbox.clone()).unwrap();
+        store.insert_from(&mut with_files("01HELD", "lars/api"), true, Some("peer")).unwrap();
+        let now = util::now_ms();
+        store.sweep_files(now).unwrap();
+        assert_eq!(store.held().unwrap().len(), 1);
+        assert!(store.outbox_for("peer", 0).unwrap().0.is_empty());
+        // A week on, unapproved, it goes with its files: its sender's machine gets the notice.
+        store.sweep_files(now + files::KEEP_UNREAD_MS + 1).unwrap();
+        assert!(store.held().unwrap().is_empty() && !store.has("01HELD").unwrap());
+        let told = store.outbox_for("peer", 0).unwrap().0;
+        assert_eq!(
+            told.iter().map(|m| (m.to.as_str(), m.reply_to.as_deref())).collect::<Vec<_>>(),
+            [("sven/claude", Some("01HELD"))]
+        );
+        assert!(
+            told[0].body.starts_with("Not delivered: your message to lars/api ")
+                && told[0]
+                    .body
+                    .ends_with(": \"see the files\". It waited a week for lars's approval and wasn't approved.")
+        );
+        let _ = std::fs::remove_dir_all(&inbox);
     }
 }
