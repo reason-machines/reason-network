@@ -845,8 +845,9 @@ impl Daemon {
                 .to_string()
         } else {
             // An archived thread's mail stays unread here, so it goes with the thread when that is forgotten, as any
-            // offline session's does ([`offline_note`]); its sender then gets the "Not delivered" notice.
-            let dropped = drop_note(r, now).map(|d| format!(": {d}, and you are told when it is")).unwrap_or_default();
+            // offline session's does ([`offline_note`]). The "Not delivered" notice then goes to each sender that
+            // notice reaches, not to one known only by its process (`Remembered::kept`), so the note promises none.
+            let dropped = drop_note(r, now).map(|d| format!(": {d}")).unwrap_or_default();
             format!(
                 "Codex is asked to load that same thread again, which starts a turn with it; with no app-server to \
                  load it (Codex Desktop), it starts when they open it. If the person archived it, it waits here until \
@@ -2545,7 +2546,7 @@ mod tests {
         assert!(
             told.note.ends_with(
                 "If the person archived it, it waits here until they unarchive it: unread mail is dropped after about \
-                 20h if it stays offline, and you are told when it is"
+                 20h if it stays offline"
             ),
             "{}",
             told.note
