@@ -69,15 +69,22 @@ for name in ("open", "xdg-open", "osascript", "notify-send"):
     os.chmod(os.path.join(FAKE_BIN, name), 0o755)
 
 try:
-    print(f"this build: {cli('alex', '--version')} · older: {cli('olga', '--version')}")
+    older = cli("olga", "--version")
+    print(f"this build: {cli('alex', '--version')} · older: {older}")
+    # rn1 links came with 0.11.0: an older build before it reads only tincan1 ones.
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", older)
+    reads_rn1 = m is not None and tuple(map(int, m.groups())) >= (0, 11, 0)
     ep = {w: cli(w, "endpoint") for w in ("alex", "nina", "nina2", "nina3", "mal")}
     out = cli("alex", "init", "mixed", "--proof", proof("u_alex", "alex", ep["alex"]), "--no-setup")
     check("this build starts a team, signed in", "You are alex on laptop." in out, out)
     link = link_of(cli("alex", "link"))
     out = cli("olga", "join", link, "--as", "olga", "--no-setup")
-    check("the older build can't read an rn1 link", "Joined" not in out, out)
-    out = cli("olga", "join", link.replace("#rn1-", "#tincan1"), "--as", "olga", "--no-setup")
-    check("…but joins with the same link as tincan1", "Joined team mixed as olga on oldbox." in out, out)
+    if reads_rn1:
+        check("the older build (0.11.0 or later) joins with the rn1 link", "Joined team mixed as olga on oldbox." in out, out)
+    else:
+        check("the older build can't read an rn1 link", "Joined" not in out, out)
+        out = cli("olga", "join", link.replace("#rn1-", "#tincan1"), "--as", "olga", "--no-setup")
+        check("…but joins with the same link as tincan1", "Joined team mixed as olga on oldbox." in out, out)
     out = until("alex", ["team"], lambda o: re.search(r"olga\s+oldbox\s+(direct|relay)", o))
     check("the older machine is connected, and alex still verified after its state came back",
           re.search(r"olga\s+oldbox\s+(direct|relay)", out) is not None and "alex (verified)" in out, out)
