@@ -283,15 +283,25 @@ fn offline_note(r: Option<&Remembered>, now: i64) -> String {
         NAME
     };
     let seen = util::ago(r.last_seen, now);
-    let forgotten = r.last_seen.saturating_add(super::sessions::FORGET_MS);
+    match drop_note(r, now) {
+        None => format!("queued: last seen {seen} ago; {who}"),
+        Some(dropped) => format!("queued: last seen {seen} ago; {dropped}; {who}"),
+    }
+}
+
+/// When the mail an offline session hasn't read is dropped, as its senders are told: how long is left of the day after
+/// it was last seen, or that the day is over. None for one of the person's own mailboxes, which are never forgotten.
+fn drop_note(r: &Remembered, now: i64) -> Option<String> {
     if r.mailbox {
-        format!("queued: last seen {seen} ago; {who}")
-    } else if forgotten <= now {
-        format!("queued: last seen {seen} ago; unread mail may be dropped any time; {who}")
+        return None;
+    }
+    let forgotten = r.last_seen.saturating_add(super::sessions::FORGET_MS);
+    Some(if forgotten <= now {
+        "unread mail may be dropped any time".into()
     } else {
         let left = util::ago(now, forgotten);
-        format!("queued: last seen {seen} ago; unread mail is dropped after about {left} if it stays offline; {who}")
-    }
+        format!("unread mail is dropped after about {left} if it stays offline")
+    })
 }
 
 impl Daemon {
@@ -828,13 +838,20 @@ impl Daemon {
         let then = if retrying {
             "whether the person archived it could not be told in time last time, so the mail is kept here and tried \
              again (or the thread's hooks show it if the person opens it first)"
+                .to_string()
         } else if unresumed {
             "Codex took earlier mail but could not load it again, so it is asked to load that same thread again until \
              it can (or the mail waits in the thread for the person to open it)"
+                .to_string()
         } else {
-            "Codex is asked to load that same thread again, which starts a turn with it; with no app-server to load \
-             it (Codex Desktop), it starts when they open it. If the person archived it, it waits here until they \
-             unarchive it"
+            // An archived thread's mail stays unread here, so it goes with the thread when that is forgotten, as any
+            // offline session's does ([`offline_note`]); its sender then gets the "Not delivered" notice.
+            let dropped = drop_note(r, now).map(|d| format!(": {d}, and you are told when it is")).unwrap_or_default();
+            format!(
+                "Codex is asked to load that same thread again, which starts a turn with it; with no app-server to \
+                 load it (Codex Desktop), it starts when they open it. If the person archived it, it waits here until \
+                 they unarchive it{dropped}"
+            )
         };
         ("pushed".into(), format!("for the Codex thread, which is offline (last seen {seen} ago): {then}"))
     }
@@ -2498,6 +2515,76 @@ mod tests {
             assert!(!g.codex_retry.contains_key("codex:t2") && !g.codex_failed.contains("codex:t2"));
         }
         assert!(commands.iter().all(|c| c.starts_with(&format!("{home_s}|"))), "{commands:?}");
+        let _ = std::fs::remove_dir_all(log.parent().unwrap());
+    }
+
+    /// With #153 on main: an archived thread's mail waits here unread, so it goes with the thread once that has been
+    /// offline a day, like any offline session's. The sender's note says so, with the time left, and the sender gets
+    /// the "Not delivered" notice when a prune forgets the thread. Not before: a prune within the day keeps both.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_archived_codex_thread_offline_past_a_day_is_forgotten_and_its_sender_told() {
+        let mut d = super::super::test_daemon(crate::config::Config::default());
+        // Past the startup grace: day-old sessions are forgotten on each prune.
+        d.startup_grace_ends = std::time::Instant::now();
+        let d = Arc::new(d);
+        let log = fake_codex(&d, false);
+        let home = log.parent().unwrap().join("codex-home");
+        std::fs::create_dir_all(home.join("sessions/2026/11/11")).unwrap();
+        std::fs::create_dir_all(home.join("archived_sessions")).unwrap();
+        std::fs::write(home.join("archived_sessions/rollout-2026-11-10T09-00-00-t2.jsonl"), "{}\n").unwrap();
+        d.register(Some(1), gemini("gemini:1"), crate::git::GitInfo::default()).unwrap();
+        d.hook(codex_hook("t2", "start", home.to_str())).await.unwrap();
+        // Half an hour past 3 h, so the time left reads 20h however long the test takes to get to the note.
+        let name = gone(&d, "codex:t2", 3 * HOUR + HOUR / 2);
+        let to = d.addr(&name);
+        let sent = d.send("gemini:1".into(), &name, "the build is green", None, true, false, None, Vec::new());
+        let mut sent = sent.await.unwrap();
+        let (id, told) = (sent.ids.remove(0), sent.recipients.remove(0));
+        assert_eq!(told.state, "pushed");
+        assert!(
+            told.note.ends_with(
+                "If the person archived it, it waits here until they unarchive it: unread mail is dropped after about \
+                 20h if it stays offline, and you are told when it is"
+            ),
+            "{}",
+            told.note
+        );
+        for _ in 0..400 {
+            if d.inner.lock().unwrap().codex_handing.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Archived: no `codex queue` ran, and the mail is unread here.
+        assert!(codex_commands(&log).iter().all(|c| !c.contains("--thread t2 ")), "{:?}", codex_commands(&log));
+        let kept = |d: &Daemon| {
+            let g = d.inner.lock().unwrap();
+            (g.store.session_by_key("codex:t2").unwrap().is_some(), g.store.unread(&to).unwrap().len())
+        };
+        let notices = || {
+            let d = d.clone();
+            async move { d.inbox("gemini:1".into(), 0, false).await.unwrap() }
+        };
+        // Within the day a prune keeps the thread and its mail, and the sender hears nothing.
+        d.prune(&mut d.inner.lock().unwrap());
+        d.deliver_notices();
+        assert_eq!(kept(&d), (true, 1));
+        assert!(notices().await.messages.is_empty());
+        // Still offline, and archived, a day after it was last seen: the next prune forgets it with its unread mail.
+        let past = util::now_ms() - crate::daemon::sessions::FORGET_MS - HOUR;
+        d.inner.lock().unwrap().store.touch_session(&name, past).unwrap();
+        d.prune(&mut d.inner.lock().unwrap());
+        d.deliver_notices();
+        assert_eq!(kept(&d), (false, 0));
+        let inbox = notices().await;
+        assert_eq!(inbox.messages.len(), 1, "{}", inbox.text);
+        assert_eq!(inbox.messages[0].reply_to.as_ref(), Some(&id));
+        let text = &inbox.text;
+        assert!(text.contains(&format!("Not delivered: your message to {to}")), "{text}");
+        assert!(text.contains(": \"the build is green\". "), "{text}");
+        assert!(text.contains(&format!("{to} was offline for more than a day and is forgotten")), "{text}");
+        assert!(codex_commands(&log).iter().all(|c| !c.contains("--thread t2 ")), "{:?}", codex_commands(&log));
         let _ = std::fs::remove_dir_all(log.parent().unwrap());
     }
 
