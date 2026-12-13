@@ -1152,14 +1152,19 @@ impl Net {
                 };
                 let _ = tx.send(Wire::Ack { id, state, note, to });
             }
-            Wire::Ack { id, state, note, to } => {
-                daemon.acked(&peer, &id, &state, to);
-                if let Some(waiter) = self.acks.lock().unwrap().remove(&id) {
-                    let _ = waiter.send((state, note));
-                }
-            }
+            Wire::Ack { id, state, note, to } => self.acked(&daemon, &peer, id, state, note, to),
         }
         Ok(())
+    }
+
+    /// The receiving machine's answer for a message. The sender saw it if it reached `send_msg` still waiting for it
+    /// (see `Daemon::outbox_done`).
+    fn acked(&self, daemon: &Daemon, peer: &EndpointId, id: String, state: String, note: String, to: Option<String>) {
+        let waiter = self.acks.lock().unwrap().remove(&id);
+        // Handed over before anything waits on the daemon: `send_msg` may give up in the meantime, and then didn't see
+        // it, waiter or not.
+        let seen = waiter.is_some_and(|w| w.send((state.clone(), note.clone())).is_ok());
+        daemon.acked(peer, &id, &state, &note, to, seen);
     }
 }
 
@@ -1505,6 +1510,80 @@ mod tests {
             }
             Some(sock)
         }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_its_sender_waited_for_makes_no_notice_but_one_after_it_gave_up_does() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let relay = "https://relay.example.com";
+        let net = Net::start(
+            &daemon,
+            bind(SecretKey::generate(), Some(relay), false, None).await.unwrap(),
+            Some(relay),
+            HashMap::new(),
+        );
+        daemon.with_store(|store, person| {
+            let api = crate::store::Remembered {
+                name: "api".into(),
+                key: "codex:api".into(),
+                agent: "codex".into(),
+                cwd: "~".into(),
+                repo: None,
+                branch: None,
+                doing: None,
+                tier: crate::proto::Tier::Pull,
+                last_seen: 0,
+                attached: true,
+                mailbox: false,
+            };
+            store.upsert_session(&api, person).unwrap();
+            for id in ["01SEEN", "01LATE", "01GAVEUP"] {
+                let m = Message {
+                    id: id.into(),
+                    from: format!("{person}/api"),
+                    from_agent: None,
+                    from_repo: None,
+                    to: "sven/web".into(),
+                    via: None,
+                    reply_to: None,
+                    body: "hi".into(),
+                    wake: true,
+                    notify: false,
+                    sent_at: 0,
+                    approval: None,
+                    files: Vec::new(),
+                };
+                store.outbox_add("sven-box", &m, Some("codex:api")).unwrap();
+            }
+        });
+        let peer = SecretKey::generate().public();
+        let refused = |id: &str| {
+            net.acked(&daemon, &peer, id.into(), "refused".into(), "no session called sven/web".into(), None)
+        };
+        // Answered within ACK_TIMEOUT: `send_msg` still waits for it (its waiter is in `acks`), and passes the refusal
+        // on to the sender, which so knows.
+        let (waiter, verdict) = oneshot::channel();
+        net.acks.lock().unwrap().insert("01SEEN".into(), waiter);
+        refused("01SEEN");
+        assert_eq!(verdict.await.unwrap().0, "refused");
+        // Answered after it: `send_msg` has given up and taken its waiter out, so nobody told the sender.
+        refused("01LATE");
+        // Answered as it gave up: its waiter was still in `acks`, but nothing was left to hand the refusal to.
+        let (waiter, gave_up) = oneshot::channel();
+        net.acks.lock().unwrap().insert("01GAVEUP".into(), waiter);
+        drop(gave_up);
+        refused("01GAVEUP");
+        let told = daemon.with_store(|store, _| {
+            assert!(store.outbox_for("sven-box", 0).unwrap().0.is_empty());
+            store.take_notices().into_iter().map(|m| (m.reply_to, m.body)).collect::<Vec<_>>()
+        });
+        assert_eq!(told.iter().map(|(id, _)| id.as_deref()).collect::<Vec<_>>(), [Some("01LATE"), Some("01GAVEUP")]);
+        // Each with what the other machine said.
+        assert!(
+            told.iter()
+                .all(|(_, body)| body.ends_with(". The machine it was for refused it: no session called sven/web"))
+        );
+        net.shutdown().await;
     }
 
     #[test]
