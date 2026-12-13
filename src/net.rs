@@ -1161,8 +1161,8 @@ impl Net {
         let waiter = self.acks.lock().unwrap().remove(&id);
         // Handed over before anything waits on the daemon: `send_msg` may give up in the meantime, and then didn't see
         // it, waiter or not.
-        let seen = waiter.is_some_and(|w| w.send((state.clone(), note)).is_ok());
-        daemon.acked(peer, &id, &state, to, seen);
+        let seen = waiter.is_some_and(|w| w.send((state.clone(), note.clone())).is_ok());
+        daemon.acked(peer, &id, &state, &note, to, seen);
     }
 }
 
@@ -1555,7 +1555,9 @@ mod tests {
             }
         });
         let peer = SecretKey::generate().public();
-        let refused = |id: &str| net.acked(&daemon, &peer, id.into(), "refused".into(), "no".into(), None);
+        let refused = |id: &str| {
+            net.acked(&daemon, &peer, id.into(), "refused".into(), "no session called sven/web".into(), None)
+        };
         // Answered within ACK_TIMEOUT: `send_msg` still waits for it (its waiter is in `acks`), and passes the refusal
         // on to the sender, which so knows.
         let (waiter, verdict) = oneshot::channel();
@@ -1571,9 +1573,14 @@ mod tests {
         refused("01GAVEUP");
         let told = daemon.with_store(|store, _| {
             assert!(store.outbox_for("sven-box", 0).unwrap().0.is_empty());
-            store.take_notices().into_iter().map(|m| m.reply_to).collect::<Vec<_>>()
+            store.take_notices().into_iter().map(|m| (m.reply_to, m.body)).collect::<Vec<_>>()
         });
-        assert_eq!(told, [Some("01LATE".to_string()), Some("01GAVEUP".to_string())]);
+        assert_eq!(told.iter().map(|(id, _)| id.as_deref()).collect::<Vec<_>>(), [Some("01LATE"), Some("01GAVEUP")]);
+        // Each with what the other machine said.
+        assert!(
+            told.iter()
+                .all(|(_, body)| body.ends_with(". The machine it was for refused it: no session called sven/web"))
+        );
         net.shutdown().await;
     }
 

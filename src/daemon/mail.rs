@@ -1082,16 +1082,17 @@ impl Daemon {
         Ok(res)
     }
 
-    /// `peer` answered message `id` from our outbox with `state`, and where it went when not to the address it was sent
-    /// to.
-    pub fn acked(&self, peer: &EndpointId, id: &str, state: &str, to: Option<String>, seen: bool) {
+    /// `peer` answered message `id` from our outbox with `state` and `note`, and where it went when not to the address it
+    /// was sent to. Whether its sender `seen` that answer decides whether a refusal gets a notice (see
+    /// `Store::outbox_done`), which passes `note` on.
+    pub fn acked(&self, peer: &EndpointId, id: &str, state: &str, note: &str, to: Option<String>, seen: bool) {
         // Only once it was taken: a "retry" may go elsewhere next time, or nowhere.
         if let Some(to) = to.filter(|_| state != "refused" && state != "retry") {
             self.readdressed(peer, id, &to);
         }
         // "retry": the other side is busy; keep it in the outbox for the next flush.
         if state != "retry" {
-            self.outbox_done(id, state != "refused", seen);
+            self.outbox_done(id, state != "refused", seen, note);
         }
     }
 
@@ -2225,8 +2226,14 @@ mod tests {
         assert_eq!(inbox.messages[0].reply_to.as_ref(), Some(&id));
         let text = &inbox.text;
         assert!(text.contains(&format!("Not delivered: your message to {to}")), "{text}");
-        assert!(text.contains("dropped unread: \"the plan\"") && !text.contains("details"), "{text}");
-        assert!(text.contains(&format!("From Reason Network on {}'s machine.", d.person)), "{text}");
+        assert!(text.contains(": \"the plan\". ") && !text.contains("details"), "{text}");
+        // Why: the session is gone, so it is for another one.
+        assert!(text.contains(&format!("{to} was offline for more than a day and is forgotten")), "{text}");
+        // From Reason Network, with nothing to reply to.
+        assert!(
+            text.ends_with(&format!("</reason-message>\nFrom Reason Network on {}'s machine.", d.person)),
+            "{text}"
+        );
     }
 
     #[tokio::test]

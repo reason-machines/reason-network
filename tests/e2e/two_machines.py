@@ -636,13 +636,14 @@ time.sleep(5)
 
 # --- a session forgotten with mail it never read: the sender hears, even when its machine was off then ---
 os.makedirs(os.path.join(D, "drop"))
-dropper = Mcp("alex", "codex-mcp-client", strip_claude=True, cwd=os.path.join(D, "drop"))
-dropper.tool("list_team", {}, {"sessionId": "44444444-dddd", "threadId": "44444444-dddd"})
+# (Not a Codex thread: mail for an offline one is handed to `codex queue`, not left to be dropped.)
+dropper = Mcp("alex", "opencode", strip_claude=True, cwd=os.path.join(D, "drop"))
+dropper.tool("list_team", {}, {"sessionId": "44444444-dddd"})
 dropper.close()
 time.sleep(4)
 bodies = ["dropped unread (e2e test)\nthis second line isn't quoted", "queued before the upgrade (e2e test)"]
 for body in bodies:
-    out = codex.tool("send_message", {"to": "alex/drop-codex", "message": body}, meta)
+    out = codex.tool("send_message", {"to": "alex/drop-opencode", "message": body}, meta)
     check(f"mail for a session that is offline is queued on its machine: {body.splitlines()[0]}", "queued: last seen" in out, out)
 codex.close()  # (its MCP server would start alice's machine again)
 cli("alice", "stop")
@@ -651,7 +652,7 @@ db = sqlite3.connect(os.path.join(H["alex"], "network.db"), timeout=30)
 rows = [db.execute("SELECT id, sent_at FROM messages WHERE body = ?", (body,)).fetchone() for body in bodies]
 # The second as an engine from before notices kept it: without the machine it came from.
 db.execute("UPDATE messages SET source = NULL WHERE body = ?", (bodies[1],))
-db.execute("UPDATE sessions SET last_seen = ? WHERE name = 'drop-codex'", (int(time.time() * 1000) - 2 * 86_400_000,))
+db.execute("UPDATE sessions SET last_seen = ? WHERE name = 'drop-opencode'", (int(time.time() * 1000) - 2 * 86_400_000,))
 db.commit()
 # alex's machine back, the session a day gone: forgotten, with its mail. Its daemon forgets from the start, not six hours
 # after it (debug builds only), until it is started again below.
@@ -676,9 +677,11 @@ out = codex.tool("check_inbox", {}, meta)
 for body, row in zip(bodies, rows):
     first = body.splitlines()[0]
     when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(row[1] / 1000)) if row else "?"
-    check(f"the sender gets it once back: who the mail was for, when it was sent, its first line ({first})",
-          f'Not delivered: your message to alex/drop-codex (sent {when}) was dropped unread: "{first}"' in message_with(out, f'"{first}"'), out)
-check("…only the first line, from Reason Network", "second line" not in out and "From Reason Network on alex's machine." in out, out)
+    check(f"the sender gets it once back: who the mail was for, when it was sent, its first line, why ({first})",
+          f'Not delivered: your message to alex/drop-opencode (sent {when}): "{first}". alex/drop-opencode was offline for more than a day and is forgotten'
+          in message_with(out, f'"{first}"'), out)
+check("…only the first line, from Reason Network, with no line on how to reply",
+      "second line" not in out and out.rstrip().endswith("</reason-message>\nFrom Reason Network on alex's machine.") and "Reply if useful" not in out, out)
 out = codex.tool("check_inbox", {}, meta)
 check("…once", "Not delivered" not in out, out)
 cli("alex", "stop")  # the next command starts it again as usual

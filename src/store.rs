@@ -547,7 +547,7 @@ impl Store {
             let fresh = came.is_some_and(|t| t > now - files::KEEP_UNREAD_MS);
             if held {
                 if !fresh {
-                    self.drop_unread(&[id], "expired")?;
+                    self.drop_unread(&[id], Dropped::Unapproved)?;
                 }
             } else if (read_at.is_none() && fresh) || read_at.is_some_and(|t| t > now - files::KEEP_MS) {
                 if let Some(k) = &kept {
@@ -575,7 +575,7 @@ impl Store {
         let (mut done, mut unsaved) = (Vec::new(), Vec::new());
         for mut m in picked {
             if !release {
-                self.drop_unread(std::slice::from_ref(&m.id), "rejected")?;
+                self.drop_unread(std::slice::from_ref(&m.id), Dropped::TurnedDown)?;
                 done.push(m);
                 continue;
             }
@@ -627,7 +627,7 @@ impl Store {
         let old: Vec<String> = st.query_map([now - 7 * 86_400_000], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         let mut expired = 0;
         for id in old {
-            expired += usize::from(self.drop_outbox(&id, None)?);
+            expired += usize::from(self.drop_outbox(&id, Dropped::Unreachable)?);
         }
         let mut st = self.db.prepare_cached("SELECT msg FROM outbox WHERE target = ?1 ORDER BY created_at, rowid")?;
         let rows = st.query_map([target], |r| r.get::<_, String>(0))?;
@@ -636,10 +636,10 @@ impl Store {
 
     /// The receiving machine answered for a message: it leaves the outbox, and counts as sent if that machine took it
     /// (once, however many answers come). One it refused that its sender didn't see refused (`seen`, in the reply to
-    /// sending it) gets a notice. True if it was still in the outbox.
-    pub fn outbox_done(&self, id: &str, taken: bool, seen: bool) -> Result<bool> {
+    /// sending it) gets a notice, with what that machine said (`note`). True if it was still in the outbox.
+    pub fn outbox_done(&self, id: &str, taken: bool, seen: bool, note: &str) -> Result<bool> {
         if !taken && !seen {
-            return self.drop_outbox(id, Some("rejected"));
+            return self.drop_outbox(id, Dropped::Refused(note));
         }
         let transaction = self.db.unchecked_transaction()?;
         let removed = self.db.execute("DELETE FROM outbox WHERE id = ?1", [id])? == 1;
@@ -656,13 +656,13 @@ impl Store {
         Ok(removed)
     }
 
-    /// Deletes messages that were never read, and tells their senders: all or none. A receipt for one, kept here if it
-    /// was sent here, says `stage`.
-    fn drop_unread(&self, ids: &[String], stage: &str) -> Result<()> {
+    /// Deletes messages that were never read, and tells their senders why: all or none. A receipt for one, kept here if
+    /// it was sent here, says so too (see [`Dropped::stage`]).
+    fn drop_unread(&self, ids: &[String], why: Dropped) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         let mut told = Vec::new();
         for id in ids {
-            told.extend(self.drop_unread_in(id, stage)?);
+            told.extend(self.drop_unread_in(id, why)?);
         }
         tx.commit()?;
         self.notices.borrow_mut().extend(told);
@@ -670,7 +670,7 @@ impl Store {
     }
 
     /// The same for one, in the caller's transaction: returns the notice stored here, to take once that commits.
-    fn drop_unread_in(&self, id: &str, stage: &str) -> Result<Option<Message>> {
+    fn drop_unread_in(&self, id: &str, why: Dropped) -> Result<Option<Message>> {
         let row: Option<(Option<String>, Option<String>)> = self
             .db
             .query_row("SELECT source, sender_key FROM messages WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -681,16 +681,18 @@ impl Store {
             // Mail here is for this machine's person.
             let person = m.to.split_once('/').map_or(m.to.as_str(), |(p, _)| p);
             let source = Some(source.as_str()).filter(|s| !s.is_empty());
-            told = self.tell(&m, source, key.as_deref(), person)?;
+            told = self.tell(&m, source, key.as_deref(), person, why)?;
         }
-        self.discard_receipt(id, stage, util::now_ms())?;
+        if let Some(stage) = why.stage() {
+            self.discard_receipt(id, stage, util::now_ms())?;
+        }
         self.db.execute("DELETE FROM messages WHERE id = ?1", [id])?;
         Ok(told)
     }
 
-    /// Gives up on a message in the outbox, and tells its sender here: both or neither. Its receipt says `stage`, if
-    /// given. True if it was still there.
-    fn drop_outbox(&self, id: &str, stage: Option<&str>) -> Result<bool> {
+    /// Gives up on a message in the outbox, and tells its sender here why: both or neither. Its receipt says so too, if
+    /// it does (see [`Dropped::stage`]). True if it was still there.
+    fn drop_outbox(&self, id: &str, why: Dropped) -> Result<bool> {
         let tx = self.db.unchecked_transaction()?;
         let row: Option<(String, Option<String>)> = self
             .db
@@ -701,10 +703,10 @@ impl Store {
             && let Ok(m) = serde_json::from_str::<Message>(&m)
         {
             let person = m.from.split_once('/').map_or(m.from.as_str(), |(p, _)| p);
-            told = self.tell(&m, None, key.as_deref(), person)?;
+            told = self.tell(&m, None, key.as_deref(), person, why)?;
         }
         let removed = self.db.execute("DELETE FROM outbox WHERE id = ?1", [id])? == 1;
-        if removed && let Some(stage) = stage {
+        if removed && let Some(stage) = why.stage() {
             self.discard_receipt(id, stage, util::now_ms())?;
         }
         tx.commit()?;
@@ -715,8 +717,15 @@ impl Store {
     /// Keeps the notice that `m` was dropped on `person`'s machine: in the outbox for the teammate's machine it came
     /// from (`source`), or, sent here, in its sender's inbox, if the session under its name is still the one that sent
     /// it (`key`) and could come back. Returns that one.
-    fn tell(&self, m: &Message, source: Option<&str>, key: Option<&str>, person: &str) -> Result<Option<Message>> {
-        let Some(mut n) = notice(m, &format!("{person}/terminal"), util::now_ms()) else { return Ok(None) };
+    fn tell(
+        &self,
+        m: &Message,
+        source: Option<&str>,
+        key: Option<&str>,
+        person: &str,
+        why: Dropped,
+    ) -> Result<Option<Message>> {
+        let Some(mut n) = notice(m, &format!("{person}/terminal"), util::now_ms(), why) else { return Ok(None) };
         if let Some(machine) = source {
             // That machine knows its terminal without its own name on it. It goes to whichever session has the name
             // there when it arrives: which conversation sent the mail isn't said between machines, and saying it
@@ -933,7 +942,7 @@ impl Store {
             st.query_map([&to], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut told = Vec::new();
         for (id, _) in &rows {
-            told.extend(self.drop_unread_in(id, "expired")?);
+            told.extend(self.drop_unread_in(id, Dropped::Forgotten)?);
         }
         self.db.execute("DELETE FROM sessions WHERE name = ?1", [name])?;
         transaction.commit()?;
@@ -1067,10 +1076,58 @@ impl Store {
     }
 }
 
-/// The notice to `m`'s sender, from `from`, that it was dropped unread: who it was for, when it was sent, and its first
-/// line, to tell which it was. An ordinary message, which an engine from before notices shows like any other. None for
-/// a notice: a dropped one never makes another.
-pub fn notice(m: &Message, from: &str, now: i64) -> Option<Message> {
+/// Why mail was dropped unread. Its notice says it, so the sender's agent can tell whether to send it again later or to
+/// someone else.
+#[derive(Clone, Copy, Debug)]
+pub enum Dropped<'a> {
+    /// The session it was for was gone more than a day, and is forgotten with the mail it hadn't read.
+    Forgotten,
+    /// Held a week for the person's approval, and never approved.
+    Unapproved,
+    /// Held for the person's approval, and turned down.
+    TurnedDown,
+    /// A week in the outbox: the machine it was for couldn't be reached.
+    Unreachable,
+    /// The machine it was for refused it after it was queued, saying this.
+    Refused(&'a str),
+}
+
+impl Dropped<'_> {
+    /// What the message's receipt says now, if this changes it.
+    fn stage(self) -> Option<&'static str> {
+        match self {
+            Dropped::Forgotten | Dropped::Unapproved => Some("expired"),
+            Dropped::TurnedDown | Dropped::Refused(_) => Some("rejected"),
+            Dropped::Unreachable => None,
+        }
+    }
+
+    /// The reason, as its notice gives it; `to`, whom the message was for.
+    fn says(self, to: &str) -> String {
+        let person = to.split_once('/').map_or(to, |(p, _)| p);
+        match self {
+            Dropped::Forgotten => format!(
+                "{to} was offline for more than a day and is forgotten, with the mail it hadn't read. Send it to a session \
+                 that is around now."
+            ),
+            Dropped::Unapproved => format!("It waited a week for {person}'s approval and wasn't approved."),
+            Dropped::TurnedDown => format!("{person} turned it down when it was held for approval."),
+            Dropped::Unreachable => {
+                "The machine it was for couldn't be reached for a week. Send it again once it is online.".into()
+            }
+            // The other machine's words: on one line, and not too long.
+            Dropped::Refused(note) => match util::one_line(note, 200) {
+                note if note.is_empty() => "The machine it was for refused it.".into(),
+                note => format!("The machine it was for refused it: {note}"),
+            },
+        }
+    }
+}
+
+/// The notice to `m`'s sender, from `from`, that it was dropped unread and why: who it was for, when it was sent, and its
+/// first line, to tell which it was. An ordinary message, which an engine from before notices shows like any other. None
+/// for a notice: a dropped one never makes another.
+pub fn notice(m: &Message, from: &str, now: i64, why: Dropped) -> Option<Message> {
     // Only to stop a loop of notices. Anyone can put this in a message (a teammate's machine passes its agent on as
     // it says), so nothing may be granted or trusted on it.
     if m.from_agent.as_deref() == Some(NOTICE_AGENT) {
@@ -1079,6 +1136,7 @@ pub fn notice(m: &Message, from: &str, now: i64) -> Option<Message> {
     // Its first line with something on it; none, for a message of blank lines.
     let first = m.body.lines().map(|l| util::one_line(l, 100)).find(|l| !l.is_empty());
     let quoted = first.map_or_else(String::new, |f| format!(": \"{f}\""));
+    let to = render::without_machine(&m.to);
     Some(Message {
         id: ulid::Ulid::generate().to_string(),
         from: from.to_string(),
@@ -1088,11 +1146,7 @@ pub fn notice(m: &Message, from: &str, now: i64) -> Option<Message> {
         to: m.from.clone(),
         via: None,
         reply_to: Some(m.id.clone()),
-        body: format!(
-            "Not delivered: your message to {} (sent {}) was dropped unread{quoted}",
-            render::without_machine(&m.to),
-            util::utc(m.sent_at)
-        ),
+        body: format!("Not delivered: your message to {to} (sent {}){quoted}. {}", util::utc(m.sent_at), why.says(to)),
         wake: m.wake,
         notify: false,
         sent_at: now,
@@ -1381,9 +1435,9 @@ mod tests {
         for id in ["01TAKEN", "01REFUSED", "01EXPIRED"] {
             store.outbox_add("peer", &with_files(id, "sven/api"), None).unwrap();
         }
-        store.outbox_done("01TAKEN", true, true).unwrap();
-        store.outbox_done("01TAKEN", true, false).unwrap();
-        store.outbox_done("01REFUSED", false, true).unwrap();
+        store.outbox_done("01TAKEN", true, true, "").unwrap();
+        store.outbox_done("01TAKEN", true, false, "").unwrap();
+        store.outbox_done("01REFUSED", false, true, "no").unwrap();
         assert!(store.outbox_for("peer", util::now_ms() + 8 * 86_400_000).unwrap().0.is_empty());
         assert_eq!(totals(&store), (1, 0));
         // Received: held, it counts once approved. Dropped, then sent again after a lost answer, it counts once.
@@ -1551,12 +1605,12 @@ mod tests {
         outgoing.sent_at = crate::util::now_ms();
         store.record_sent("sender", &outgoing, "bob/terminal@laptop", "queued").unwrap();
         store.outbox_add("peer", &outgoing, None).unwrap();
-        store.outbox_done("refused", false, true).unwrap();
+        store.outbox_done("refused", false, true, "no").unwrap();
         assert_eq!(store.delivery_status("sender", &["refused".into()]).unwrap()[0]["stage"], "rejected");
         outgoing.id = "accepted".into();
         store.record_sent("sender", &outgoing, "bob/terminal@laptop", "queued").unwrap();
         store.outbox_add("peer", &outgoing, None).unwrap();
-        store.outbox_done("accepted", true, true).unwrap();
+        store.outbox_done("accepted", true, true, "").unwrap();
         let stage = || store.delivery_status("sender", &["accepted".into()]).unwrap()[0]["stage"].clone();
         let mut reply = message("wrong-machine", &outgoing.from);
         reply.from = "bob/terminal@desktop".into();
@@ -1579,7 +1633,7 @@ mod tests {
         outgoing.sent_at = crate::util::now_ms();
         store.record_sent("sender", &outgoing, "bob/terminal@laptop", "queued").unwrap();
         // Held on bob's machine and turned down there: the notice comes back from that machine's terminal.
-        let mut n = notice(&outgoing, "bob/terminal", crate::util::now_ms()).unwrap();
+        let mut n = notice(&outgoing, "bob/terminal", crate::util::now_ms(), Dropped::TurnedDown).unwrap();
         n.from = "bob/terminal@laptop".into();
         store.insert(&mut n, false).unwrap();
         assert_eq!(store.delivery_status("sender", &["01SENT".into()]).unwrap()[0]["stage"], "queued");
@@ -1647,7 +1701,7 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_says_who_a_dropped_message_was_for_when_it_was_sent_and_its_first_line() {
+    fn a_notice_says_who_a_dropped_message_was_for_when_it_was_sent_its_first_line_and_why() {
         let m = Message {
             from: "sven/terminal@desktop".into(),
             body: "  please   rebase\non main".into(),
@@ -1655,23 +1709,50 @@ mod tests {
             wake: true,
             ..message("01DROPPED", "lars/api")
         };
-        let n = notice(&m, "lars/terminal", 5).unwrap();
+        let n = notice(&m, "lars/terminal", 5, Dropped::Forgotten).unwrap();
         assert_eq!(
             n.body,
-            "Not delivered: your message to lars/api (sent 2026-10-29 03:04 UTC) was dropped unread: \"please rebase\""
+            "Not delivered: your message to lars/api (sent 2026-10-29 03:04 UTC): \"please rebase\". lars/api was offline \
+             for more than a day and is forgotten, with the mail it hadn't read. Send it to a session that is around now."
         );
         // To the sender as it shows here, from Reason Network, as an answer to the message it names.
         assert_eq!((n.from.as_str(), n.to.as_str()), ("lars/terminal", "sven/terminal@desktop"));
         assert_eq!((n.from_agent.as_deref(), n.reply_to.as_deref()), (Some(NOTICE_AGENT), Some("01DROPPED")));
         assert!(n.wake && !n.notify && n.files.is_empty() && n.approval.is_none() && n.sent_at == 5);
         assert!(ulid::Ulid::from_string(&n.id).is_ok());
+        // Each reason says whether to send it again later or to someone else; a refusal, in the other machine's words,
+        // on one line.
+        let why = |why: Dropped| notice(&m, "lars/terminal", 5, why).unwrap().body;
+        let start = "Not delivered: your message to lars/api (sent 2026-10-29 03:04 UTC): \"please rebase\". ";
+        for (reason, says) in [
+            (Dropped::Unapproved, "It waited a week for lars's approval and wasn't approved."),
+            (Dropped::TurnedDown, "lars turned it down when it was held for approval."),
+            (
+                Dropped::Unreachable,
+                "The machine it was for couldn't be reached for a week. Send it again once it is online.",
+            ),
+            (
+                Dropped::Refused("no session called\nlars/api on box"),
+                "The machine it was for refused it: no session called lars/api on box",
+            ),
+            (Dropped::Refused(" "), "The machine it was for refused it."),
+        ] {
+            assert_eq!(why(reason), format!("{start}{says}"), "{reason:?}");
+        }
+        let long = "x".repeat(500);
+        assert_eq!(
+            why(Dropped::Refused(&long)),
+            format!("{start}The machine it was for refused it: {}", "x".repeat(200))
+        );
         // A first line with nothing on it isn't quoted, but the first that has something; a blank message has none.
-        let body = |body: &str| notice(&Message { body: body.into(), ..m.clone() }, "lars/terminal", 5).unwrap().body;
-        assert!(body("\n \t\n  the plan\nmore").ends_with("dropped unread: \"the plan\""), "{}", body("\nthe plan"));
-        assert!(body(" \n").ends_with("(sent 2026-10-29 03:04 UTC) was dropped unread"), "{}", body(" \n"));
+        let body = |body: &str| {
+            notice(&Message { body: body.into(), ..m.clone() }, "lars/terminal", 5, Dropped::TurnedDown).unwrap().body
+        };
+        assert!(body("\n \t\n  the plan\nmore").contains(" UTC): \"the plan\". lars turned"), "{}", body("\nthe plan"));
+        assert!(body(" \n").contains("(sent 2026-10-29 03:04 UTC). lars turned"), "{}", body(" \n"));
         // An FYI makes an FYI notice; a notice makes none.
-        assert!(!notice(&Message { wake: false, ..m }, "lars/terminal", 5).unwrap().wake);
-        assert!(notice(&n, "sven/terminal", 6).is_none());
+        assert!(!notice(&Message { wake: false, ..m }, "lars/terminal", 5, Dropped::Forgotten).unwrap().wake);
+        assert!(notice(&n, "sven/terminal", 6, Dropped::Forgotten).is_none());
     }
 
     #[test]
@@ -1726,17 +1807,35 @@ mod tests {
         store.insert_from(&mut message("01HELD", "lars/api"), true, Some("peer")).unwrap();
         store.settle_held(&["01HELD".into()], false).unwrap();
         assert_eq!(notices(&store, "peer"), ["01REMOTE", "01OLD", "01HELD"]);
+        // Each says why: forgotten (send it to another session), or turned down.
+        let why: Vec<String> = store.outbox_for("peer", 0).unwrap().0.into_iter().map(|m| m.body).collect();
+        assert!(why[..2].iter().all(|b| b.contains(". lars/gone was offline for more than a day")), "{why:?}");
+        assert!(why[2].ends_with(". lars turned it down when it was held for approval."), "{why:?}");
         // Sent from here: refused once it was queued, or expired, the sender gets a notice; refused in the reply to
         // sending it, it already knows.
         for id in ["01REFUSED", "01SEEN", "01EXPIRED"] {
             let m = Message { from: "lars/api".into(), ..message(id, "sven/web") };
             store.outbox_add("sven-box", &m, Some("codex:api")).unwrap();
         }
-        store.outbox_done("01REFUSED", false, false).unwrap();
-        store.outbox_done("01SEEN", false, true).unwrap();
+        store.outbox_done("01REFUSED", false, false, "no session called sven/web on box").unwrap();
+        store.outbox_done("01SEEN", false, true, "no session called sven/web on box").unwrap();
         assert!(store.outbox_for("sven-box", 8 * 86_400_000).unwrap().0.is_empty());
-        let told: Vec<Option<String>> = store.take_notices().into_iter().map(|m| m.reply_to).collect();
-        assert_eq!(told, [Some("01REFUSED".into()), Some("01EXPIRED".into())]);
+        let told: Vec<(Option<String>, String)> =
+            store.take_notices().into_iter().map(|m| (m.reply_to, m.body)).collect();
+        assert_eq!(
+            told.iter().map(|(id, _)| id.as_deref()).collect::<Vec<_>>(),
+            [Some("01REFUSED"), Some("01EXPIRED")]
+        );
+        // With what the other machine said when it refused it, or that it couldn't be reached.
+        assert!(
+            told[0].1.ends_with(". The machine it was for refused it: no session called sven/web on box"),
+            "{told:?}"
+        );
+        assert!(
+            told[1]
+                .1
+                .ends_with(". The machine it was for couldn't be reached for a week. Send it again once it is online.")
+        );
         // A notice dropped in turn makes no other: neither expired in the outbox nor forgotten unread.
         assert!(store.outbox_for("peer", util::now_ms() + 8 * 86_400_000).unwrap().0.is_empty());
         store.forget_session(&session("api"), "lars").unwrap();
@@ -1801,9 +1900,9 @@ mod tests {
             .unwrap();
         type Drop = fn(&Store, &str) -> Result<()>;
         let cases: [(&str, Drop, &str); 3] = [
-            ("01REMOTE", |s, id| s.drop_unread(&[id.into()], "expired"), "outbox"),
-            ("01LOCAL", |s, id| s.drop_unread(&[id.into()], "expired"), "messages"),
-            ("01SENT", |s, id| s.drop_outbox(id, None).map(|_| ()), "messages"),
+            ("01REMOTE", |s, id| s.drop_unread(&[id.into()], Dropped::Forgotten), "outbox"),
+            ("01LOCAL", |s, id| s.drop_unread(&[id.into()], Dropped::Forgotten), "messages"),
+            ("01SENT", |s, id| s.drop_outbox(id, Dropped::Unreachable).map(|_| ()), "messages"),
         ];
         for (id, drop, noticed_in) in cases {
             // The notice is written, then fails: only the drop writes to that table, and only its notice. Only the
@@ -2182,7 +2281,9 @@ mod tests {
         );
         assert!(
             told[0].body.starts_with("Not delivered: your message to lars/api ")
-                && told[0].body.ends_with(": \"see the files\"")
+                && told[0]
+                    .body
+                    .ends_with(": \"see the files\". It waited a week for lars's approval and wasn't approved.")
         );
         let _ = std::fs::remove_dir_all(&inbox);
     }

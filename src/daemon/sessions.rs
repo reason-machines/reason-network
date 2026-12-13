@@ -2156,11 +2156,11 @@ mod tests {
             d.inner.lock().unwrap().store.record_sent("claude-code:z", &sent(id), "bob/web-claude", "queued").unwrap();
         }
         // Turned away for now, or for good: the receipt keeps the address it was sent to.
-        d.acked(&bob.public(), busy, "retry", Some("bob/web-fix".into()), true);
-        d.acked(&bob.public(), refused, "refused", Some("bob/web-fix".into()), true);
+        d.acked(&bob.public(), busy, "retry", "", Some("bob/web-fix".into()), true);
+        d.acked(&bob.public(), refused, "refused", "", Some("bob/web-fix".into()), true);
         assert_eq!((recipient(busy), recipient(refused)), ("bob/web-claude".into(), "bob/web-claude".into()));
         // Taken, at the name its chat goes by now: the receipt waits for a reply from there.
-        d.acked(&bob.public(), busy, "queued", Some("bob/web-fix".into()), true);
+        d.acked(&bob.public(), busy, "queued", "", Some("bob/web-fix".into()), true);
         assert_eq!(recipient(busy), "bob/web-fix");
     }
 
