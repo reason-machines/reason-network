@@ -9,15 +9,17 @@ use crate::{
     agent, claude, codex,
     config::Policy,
     files,
+    net::Remote,
     proto::*,
     render,
     store::{Counted, Remembered},
-    team::Signed,
+    team::{Member, Signed},
     util,
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -106,6 +108,38 @@ fn handoff_command(
     command
 }
 
+/// What goes to an agent's CLI in one command: the ids of the messages it carries, and their text.
+type Handoff = (Vec<String>, String);
+
+/// The most text one command to an agent's CLI carries, in bytes. It is one command-line argument, and Windows takes
+/// about 32,000 characters for a whole command line, half as many where the text is full of quotes (each needs a
+/// backslash).
+const HANDOFF_MAX: usize = if cfg!(windows) { 15_000 } else { 100_000 };
+
+const TOO_LONG_NOTE: &str = "queued: too long to hand to the session in one go; it is there when the session checks \
+                             its inbox";
+
+/// `msgs` as the texts that go to an agent's CLI (`agent` is its name), in order, as many messages in each as fit in
+/// `max` bytes. A message too long to go alone is left out: its hooks or its inbox show it.
+fn handoffs(msgs: &[Message], agent: &str, max: usize) -> Vec<Handoff> {
+    let text = |msgs: &[Message]| render::for_agent(msgs, Some(agent), false);
+    let carried = |msgs: &[Message]| -> Handoff { (msgs.iter().map(|m| m.id.clone()).collect(), text(msgs)) };
+    let mut out = Vec::new();
+    let mut next: Vec<Message> = Vec::new();
+    for m in msgs.iter().filter(|m| text(std::slice::from_ref(m)).len() <= max) {
+        next.push(m.clone());
+        if next.len() > 1 && text(&next).len() > max {
+            let last = next.pop();
+            out.push(carried(&next));
+            next = last.into_iter().collect();
+        }
+    }
+    if !next.is_empty() {
+        out.push(carried(&next));
+    }
+    out
+}
+
 /// A message to send to a teammate's machine now: where its result goes, the machine, its name, whether it is
 /// connected, and the message.
 type RemoteJob = (usize, EndpointId, String, bool, Message);
@@ -113,8 +147,23 @@ type RemoteJob = (usize, EndpointId, String, bool, Message);
 const UPGRADE: &str =
     "update Reason Network (with the Reason CLI, `reason update`): messages go between agent sessions now";
 
+/// The note for mail to a hosted assistant reached through Reason, as Reason's own `send_message` words it.
+const THROUGH_REASON: &str = "queued: this agent is connected through Reason and only sees it the next time it calls \
+                              check_inbox (or its wake webhook starts it); it hasn't read it yet";
+
 const LOOP_NOTE: &str = "refused: these two agents have exchanged a lot of messages in the last few minutes, which \
                          looks like a loop. Check with your user before continuing.";
+
+/// What a failure of this machine's own store or disk is marked with while it takes a teammate's message: not the
+/// message's fault, so the sender is asked to try again (see [`Daemon::receive_readdressed`]), not told it was refused.
+#[derive(Debug)]
+struct Unavailable;
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("couldn't store the message")
+    }
+}
 
 /// `codex queue`'s arguments for `thread`, up to its message flag.
 fn codex_queue(thread: &str) -> Vec<String> {
@@ -410,7 +459,7 @@ impl Daemon {
                         ("refused".into(), LOOP_NOTE.into())
                     }
                     Target::Session { key: Some(key), .. } => {
-                        g.store.insert(&mut msg, false)?;
+                        g.store.insert_sent(&mut msg, &exclude)?;
                         self.deliver(&mut g, &key, vec![msg.clone()], wake)
                     }
                     Target::Session { key: None, address } => {
@@ -420,7 +469,7 @@ impl Daemon {
                         if let Some(r) = r.as_ref().filter(|r| r.name != name) {
                             msg.to = self.addr(&r.name);
                         }
-                        g.store.insert(&mut msg, false)?;
+                        g.store.insert_sent(&mut msg, &exclude)?;
                         self.deliver_offline(&mut g, r.as_ref(), vec![msg.clone()], wake)
                     }
                     Target::Remote { machine, .. } => {
@@ -428,7 +477,8 @@ impl Daemon {
                         match for_machine(msg.clone(), takes_files) {
                             Ok(m) => {
                                 msg = m;
-                                self.queue_remote(&mut g, t, &msg, &mut remote_jobs, res.recipients.len())?
+                                let at = res.recipients.len();
+                                self.queue_remote(&mut g, t, &msg, &exclude, &mut remote_jobs, at)?
                             }
                             Err(note) => ("refused".into(), note),
                         }
@@ -491,17 +541,19 @@ impl Daemon {
         Ok(res)
     }
 
-    /// Puts a message for a teammate's machine in the outbox, and on the list to send now if it is connected.
+    /// Puts a message for a teammate's machine, sent by the session `key`, in the outbox, and on the list to send now if
+    /// it is connected.
     fn queue_remote(
         &self,
         g: &mut Inner,
         t: Target,
         msg: &Message,
+        key: &str,
         jobs: &mut Vec<RemoteJob>,
         at: usize,
     ) -> Result<(String, String)> {
         let Target::Remote { machine, machine_name, online, .. } = t else { unreachable!("only remote targets") };
-        g.store.outbox_add(&machine.to_string(), msg)?;
+        g.store.outbox_add(&machine.to_string(), msg, Some(key))?;
         let note = format!("queued: not connected to {machine_name} right now; it goes out as soon as it is");
         jobs.push((at, machine, machine_name, online, msg.clone()));
         Ok(("queued".into(), note))
@@ -524,6 +576,11 @@ impl Daemon {
         let l = &g.live[key];
         if !wake {
             return ("queued".into(), "queued as FYI: it reads it at its next natural pause".into());
+        }
+        // The waits on it are the relay's, which only hand the mail to Reason's inbox for the assistant. Only the
+        // relay's sessions (see `Live::relayed`): a Reason session's mail still goes out below.
+        if l.relayed() {
+            return ("queued".into(), THROUGH_REASON.into());
         }
         if g.polling.get(key).is_some_and(|n| *n > 0) {
             return ("delivered".into(), "delivered: the session was waiting for messages".into());
@@ -586,10 +643,15 @@ impl Daemon {
                 ("pushed".into(), "accepted by the delivery adapter; waiting for its handoff acknowledgment".into())
             }
             Channel::Command(bin, args, codex_home) => {
-                for id in &ids {
+                // One command line carries only so much: a long batch goes in several commands, in order.
+                let batches = handoffs(&msgs, bin, HANDOFF_MAX);
+                if batches.is_empty() {
+                    return ("queued".into(), TOO_LONG_NOTE.into());
+                }
+                for id in batches.iter().flat_map(|(ids, _)| ids) {
                     g.in_flight.insert(id.clone(), Instant::now());
                 }
-                self.send_with(bin, args, codex_home, key.to_string(), ids, text);
+                self.send_with(bin, args, codex_home, key.to_string(), batches);
                 (
                     "pushed".into(),
                     format!(
@@ -637,12 +699,14 @@ impl Daemon {
         let Some((r, (thread, codex_home))) = resumable.filter(|_| self.agent_bin("codex").is_some()) else {
             return ("queued".into(), offline_note(r, now));
         };
-        let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
-        for id in &ids {
+        let batches = handoffs(&msgs, &r.agent, HANDOFF_MAX);
+        if batches.is_empty() {
+            return ("queued".into(), offline_note(Some(r), now));
+        }
+        for id in batches.iter().flat_map(|(ids, _)| ids) {
             g.in_flight.insert(id.clone(), Instant::now());
         }
-        let text = render::for_agent(&msgs, Some(&r.agent), false);
-        self.send_with("codex", codex_queue(&thread), codex_home, r.key.clone(), ids, text);
+        self.send_with("codex", codex_queue(&thread), codex_home, r.key.clone(), batches);
         let seen = util::ago(r.last_seen, now);
         (
             "pushed".into(),
@@ -765,31 +829,40 @@ impl Daemon {
         }
     }
 
-    /// Hands `text` to the agent's own CLI (`args` end with its message flag), against `codex_home` if set.
+    /// Hands `batches` one after another to the agent's own CLI (`args` end with its message flag), against `codex_home`
+    /// if set. When one fails, the rest are given up with it: see `handed`.
     fn send_with(
         self: &Arc<Self>,
         bin: &'static str,
         args: Vec<String>,
         codex_home: Option<String>,
         key: String,
-        ids: Vec<String>,
-        text: String,
+        batches: Vec<Handoff>,
     ) {
         let this = self.clone();
         tokio::spawn(async move {
-            let run = async {
-                let program =
-                    this.agent_bin(bin).map(|b| agent::command_at(&b)).ok_or_else(|| format!("{bin} not found"))?;
-                let out = handoff_command(program, &args, &text, codex_home.as_deref()).output();
-                match tokio::time::timeout(Duration::from_secs(30), out).await {
-                    Ok(Ok(o)) if o.status.success() => Ok(()),
-                    Ok(Ok(o)) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(_) => Err("timed out".into()),
+            let mut rest = batches.into_iter();
+            while let Some((ids, text)) = rest.next() {
+                let run = async {
+                    let program =
+                        this.agent_bin(bin).map(|b| agent::command_at(&b)).ok_or_else(|| format!("{bin} not found"))?;
+                    let out = handoff_command(program, &args, &text, codex_home.as_deref()).output();
+                    match tokio::time::timeout(Duration::from_secs(30), out).await {
+                        Ok(Ok(o)) if o.status.success() => Ok(()),
+                        Ok(Ok(o)) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("timed out".into()),
+                    }
+                };
+                let res: std::result::Result<(), String> = run.await;
+                if res.is_err() {
+                    // Once, with all that is left: `handed` backs off a Reason session each time it is told of a failure.
+                    let left: Vec<String> = ids.into_iter().chain(rest.flat_map(|(ids, _)| ids)).collect();
+                    this.handed(bin, &key, &left, res);
+                    return;
                 }
-            };
-            let res = run.await;
-            this.handed(bin, &key, &ids, res);
+                this.handed(bin, &key, &ids, res);
+            }
         });
     }
 
@@ -858,7 +931,14 @@ impl Daemon {
         msg: Message,
     ) -> Result<(String, String, Option<String>)> {
         let mut to = None;
-        let (state, note) = self.receive_to(peer, msg, &mut to)?;
+        let (state, note) = match self.receive_to(peer, msg, &mut to) {
+            // Its own store or disk failed (full, locked, gone): the sender keeps the message for another try.
+            Err(e) if e.is::<Unavailable>() => {
+                log(&format!("couldn't take a message from {}: {e:#}", peer.fmt_short()));
+                ("retry".into(), format!("queued: {} can't store it right now; retrying later", self.machine))
+            }
+            taken => taken?,
+        };
         Ok((state, note, to))
     }
 
@@ -916,7 +996,7 @@ impl Daemon {
             let mut g = self.inner.lock().unwrap();
             self.prune(&mut g);
             // Sent again (word that it was taken got lost on the way): where it went then, not where its name leads now.
-            if let Some(had) = g.store.message(&msg.id)? {
+            if let Some(had) = g.store.message(&msg.id).context(Unavailable)? {
                 if render::without_machine(&had.from) == msg.from && had.to != asked {
                     *to = Some(had.to);
                 }
@@ -931,7 +1011,7 @@ impl Daemon {
                 }
                 _ => name,
             };
-            let remembered = if key.is_none() { g.store.session_by_name(&name)? } else { None };
+            let remembered = if key.is_none() { g.store.session_by_name(&name).context(Unavailable)? } else { None };
             // To the default name an offline session went by before its title named it: at its name now.
             let name = match remembered.as_ref() {
                 Some(r) if r.name != name => {
@@ -953,7 +1033,8 @@ impl Daemon {
             // Files take room here: past the quota, the sender's machine keeps the message and tries again later.
             let bytes = files::size(&msg.files);
             if bytes > 0 {
-                let (kept, from_sender) = (g.store.files_kept()?, g.store.files_kept_from(&sender)?);
+                let kept = g.store.files_kept().context(Unavailable)?;
+                let from_sender = g.store.files_kept_from(&sender).context(Unavailable)?;
                 if let Err(why) = g.quota.admit(&sender, bytes, kept, from_sender, Instant::now()) {
                     return Ok((
                         "retry".into(),
@@ -976,9 +1057,9 @@ impl Daemon {
             // A held message's files are saved only once the person approves it.
             let held = policy == Policy::Hold;
             // Held for a session whose name is kept, it is that session's: it goes when the session does.
-            let kept = held && g.store.session_by_name(name)?.is_some_and(|r| r.kept());
+            let kept = held && g.store.session_by_name(name).context(Unavailable)?.is_some_and(|r| r.kept());
             // Counted once, when it is new here; a held one once approved.
-            if g.store.insert(&mut msg, held)? && !held {
+            if g.store.insert_from(&mut msg, held, Some(&peer.to_string())).context(Unavailable)? && !held {
                 self.record_remote_received(&msg);
                 let _ = g.store.count(util::now_ms(), Counted::Received);
             }
@@ -1001,16 +1082,17 @@ impl Daemon {
         Ok(res)
     }
 
-    /// `peer` answered message `id` from our outbox with `state`, and where it went when not to the address it was sent
-    /// to.
-    pub fn acked(&self, peer: &EndpointId, id: &str, state: &str, to: Option<String>) {
+    /// `peer` answered message `id` from our outbox with `state` and `note`, and where it went when not to the address it
+    /// was sent to. Whether its sender `seen` that answer decides whether a refusal gets a notice (see
+    /// `Store::outbox_done`), which passes `note` on.
+    pub fn acked(&self, peer: &EndpointId, id: &str, state: &str, note: &str, to: Option<String>, seen: bool) {
         // Only once it was taken: a "retry" may go elsewhere next time, or nowhere.
         if let Some(to) = to.filter(|_| state != "refused" && state != "retry") {
             self.readdressed(peer, id, &to);
         }
         // "retry": the other side is busy; keep it in the outbox for the next flush.
         if state != "retry" {
-            self.outbox_done(id, state != "refused");
+            self.outbox_done(id, state != "refused", seen, note);
         }
     }
 
@@ -1104,6 +1186,87 @@ impl Daemon {
         };
         self.usage.start(&msg.id, dims.clone(), msg.reply_to.as_deref(), true);
         self.usage.count("received", dims, 1);
+    }
+
+    /// Names the machine each message kept from before notices came from (see [`crate::store::Store::sourceless`]), so
+    /// its notice can go back there if it is dropped. A session of this person's remembered here under that name sent
+    /// it from here, unless the last presence of another machine of theirs in the team names it (agent sessions there
+    /// have addresses without a machine too); else it came from the sender's machine its address names (a terminal's),
+    /// the sender's only machine (unless it is this person's, whose session here may be forgotten), or the only one of
+    /// theirs whose last presence names the session (unless a session here has the name too). Otherwise it stays
+    /// unknown, and goes without a notice if dropped: an engine from before notices kept nothing more to tell by, and a
+    /// guess could hand its first line to another conversation under the name. While some is unknown, each presence
+    /// looks again (`sourceless`): the team may have changed since, or that presence may be the evidence.
+    pub(super) fn find_sources(&self, g: &mut Inner) -> Result<()> {
+        let rows = g.store.sourceless()?;
+        let me = self.key.public();
+        let members: Vec<&Member> = g.team.iter().flat_map(|t| t.active()).filter(|m| m.endpoint != me).collect();
+        // Each machine's last presence, read once: whether it names a session, if it has said.
+        let presences: HashMap<EndpointId, Remote> = members
+            .iter()
+            .filter_map(|m| {
+                let saved = g.store.get(&format!("presence:{}", m.endpoint)).ok().flatten()?;
+                Some((m.endpoint, serde_json::from_str(&saved).ok()?))
+            })
+            .collect();
+        let names = |m: &Member, name: &str| {
+            let p = &presences.get(&m.endpoint)?.presence;
+            Some(p.sessions.iter().any(|s| s.name == name) || p.kept.iter().chain(&p.known).any(|k| k == name))
+        };
+        let (mut found, mut unknown) = (Vec::new(), false);
+        for (id, from) in rows {
+            let (address, machine) = from.split_once('@').map_or((from.as_str(), None), |(a, m)| (a, Some(m)));
+            let Some((person, name)) = address.split_once('/') else { continue };
+            let theirs: Vec<&Member> = members
+                .iter()
+                .copied()
+                .filter(|m| m.person == person && machine.is_none_or(|n| m.machine == n))
+                .collect();
+            let named: Vec<&Member> = theirs.iter().copied().filter(|m| names(m, name) == Some(true)).collect();
+            let mine = person == self.person && machine.is_none();
+            let here = if mine { g.store.session_by_name(name)? } else { None };
+            match (&theirs[..], &named[..], here) {
+                // Put down as sent by the conversation that holds the name now: which one did isn't kept from before
+                // notices, so a later one under the name may be told in its place (the text is the person's own either
+                // way). Mail from then still in the outbox tells nobody instead: it has no key (see `Store::tell`).
+                (_, [], Some(s)) => found.push((id, String::new(), Some(s.key))),
+                (_, _, Some(_)) => unknown = true,
+                (_, [only], None) => found.push((id, only.endpoint.to_string(), None)),
+                ([only], _, None) if !mine => found.push((id, only.endpoint.to_string(), None)),
+                _ => unknown = true,
+            }
+        }
+        g.store.set_sources(&found)?;
+        g.sourceless = unknown;
+        Ok(())
+    }
+
+    /// Checks for notices of mail dropped here (see [`crate::store::notice`]) every few seconds.
+    pub(super) async fn notices_loop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            self.deliver_notices();
+        }
+    }
+
+    /// Hands notices for senders here to those that are live; the others' wait in their inbox like any mail. A
+    /// teammate's goes out with the rest of the outbox. Only those still waiting: in the seconds since it was stored, a
+    /// hook or the inbox may have shown one already (see [`Inner::pending`]).
+    fn deliver_notices(self: &Arc<Self>) {
+        let mut g = self.inner.lock().unwrap();
+        let notices = g.store.take_notices();
+        if notices.is_empty() {
+            return;
+        }
+        for m in notices {
+            let name = m.to.split_once('/').map_or("", |(_, n)| n);
+            let Some(key) = g.live.iter().find(|(_, l)| l.name == name).map(|(k, _)| k.clone()) else { continue };
+            if g.pending(&m.to).is_ok_and(|p| p.iter().any(|w| w.id == m.id)) {
+                self.deliver(&mut g, &key, vec![m.clone()], m.wake);
+            }
+        }
+        drop(g);
+        self.arrived.notify_waiters();
     }
 
     /// Approves or drops held messages. Approved ones go to their session now.
@@ -1497,6 +1660,27 @@ mod tests {
         assert_eq!(default.as_std().get_envs().count(), 0);
     }
 
+    #[test]
+    fn a_handoff_is_cut_into_texts_that_each_fit_and_leaves_out_a_message_that_cant() {
+        let msg = |body: usize| from_bob("alex/api", "x".repeat(body), Vec::new());
+        let (a, b, huge, c, d) = (msg(400), msg(400), msg(5000), msg(400), msg(400));
+        let text = |msgs: &[&Message]| {
+            render::for_agent(&msgs.iter().map(|m| (*m).clone()).collect::<Vec<_>>(), Some("codex"), false)
+        };
+        // Room for two of them, not three.
+        let max = text(&[&a, &b]).len();
+        let all = [a.clone(), b.clone(), huge.clone(), c.clone(), d.clone()];
+        let got = handoffs(&all, "codex", max);
+        let ids = |msgs: &[&Message]| msgs.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(got.iter().map(|(ids, _)| ids.clone()).collect::<Vec<_>>(), [ids(&[&a, &b]), ids(&[&c, &d])]);
+        assert!(got.iter().all(|(_, t)| t.len() <= max));
+        assert_eq!(got[0].1, text(&[&a, &b]));
+        assert_eq!(got[1].1, text(&[&c, &d]));
+        // All in one when it fits, and nothing to hand over when no message does.
+        assert_eq!(handoffs(&all[..2], "codex", 1 << 20).len(), 1);
+        assert!(handoffs(&[huge], "codex", max).is_empty());
+    }
+
     #[tokio::test]
     async fn an_offline_codex_thread_seen_within_a_day_takes_wake_mail_through_codex_queue_in_its_home() {
         let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
@@ -1639,6 +1823,139 @@ mod tests {
         assert!(!failed());
     }
 
+    /// A hook the Reason CLI's relay sends for a hosted assistant it carries (an app connected through Reason), or,
+    /// with `through_reason` false, one of the same agent running here.
+    fn app_hook(id: &str, event: &str, through_reason: bool) -> HookCall {
+        HookCall { through_reason: Some(through_reason), agent: "grok".into(), ..codex_hook(id, event, None) }
+    }
+
+    #[tokio::test]
+    async fn wake_mail_to_an_app_connected_through_reason_is_queued_while_the_relay_waits_and_reaches_that_wait() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:s"), crate::git::GitInfo::default()).unwrap();
+        // The relay's session for the app, and the same agent in a session of its own: each waits in `check_inbox`.
+        for (id, through_reason) in [("app", true), ("own", false)] {
+            let to = d.hook(app_hook(id, "start", through_reason)).await.unwrap().address.unwrap();
+            let key = format!("grok:{id}");
+            let waiting = tokio::spawn({
+                let (d, key) = (d.clone(), key.clone());
+                async move { d.inbox(key, 5, false).await.unwrap() }
+            });
+            for _ in 0..500 {
+                if d.inner.lock().unwrap().polling.get(&key).is_some_and(|n| *n > 0) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let res = d.send("codex:s".into(), &to, "are you there?", None, true, false, None, Vec::new());
+            let sent = res.await.unwrap().recipients.remove(0);
+            if through_reason {
+                // The wait is the relay's: the app hasn't seen it, and its sender is told so.
+                assert_eq!((sent.state.as_str(), sent.note.as_str()), ("queued", THROUGH_REASON), "{id}");
+            } else {
+                assert_eq!(sent.state, "delivered", "{id}: {}", sent.note);
+            }
+            // Either way the wait gets it, at once: the relay hands it on to Reason's inbox for the app.
+            let t0 = std::time::Instant::now();
+            let got: Vec<String> = waiting.await.unwrap().messages.into_iter().map(|m| m.body).collect();
+            assert_eq!(got, ["are you there?"], "{id}");
+            assert!(t0.elapsed() < Duration::from_secs(2), "{id}");
+            assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty(), "{id}");
+            // Between the relay's waits too, and after its later hooks: queued for its next `check_inbox`.
+            d.hook(app_hook(id, "stop", through_reason)).await.unwrap();
+            let res = d.send("codex:s".into(), &to, "and now?", None, true, false, None, Vec::new());
+            let later = res.await.unwrap().recipients.remove(0);
+            assert_eq!(later.state, "queued", "{id}: {}", later.note);
+            assert_eq!(later.note == THROUGH_REASON, through_reason, "{id}: {}", later.note);
+            assert_eq!(d.inbox(key, 0, false).await.unwrap().messages.len(), 1, "{id}");
+            // FYI mail reads as it does for any session.
+            let res = d.send("codex:s".into(), &to, "fyi", None, false, false, None, Vec::new());
+            let fyi = res.await.unwrap().recipients.remove(0);
+            assert!(fyi.state == "queued" && fyi.note.starts_with("queued as FYI"), "{id}: {}", fyi.note);
+        }
+    }
+
+    /// A fake `reason` for `d` to run: it records each command's arguments in a file of its own in the folder returned.
+    #[cfg(unix)]
+    fn fake_reason(d: &Daemon) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("reason-network-fake-reason-{}", Ulid::generate()));
+        let log = dir.join("commands");
+        std::fs::create_dir_all(&log).unwrap();
+        let bin = dir.join("reason");
+        std::fs::write(&bin, format!("#!/bin/sh\nprintf '%s' \"$*\" > '{}/'$$\n", log.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        d.fake_bins.lock().unwrap().insert("reason", bin);
+        log
+    }
+
+    /// The `reason session send` commands the fake recorded in `log`, once every one started has finished.
+    #[cfg(unix)]
+    async fn reason_sent(d: &Daemon, log: &std::path::Path) -> Vec<String> {
+        for _ in 0..1000 {
+            if d.inner.lock().unwrap().in_flight.is_empty() {
+                return std::fs::read_dir(log)
+                    .unwrap()
+                    .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+                    .collect();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("reason session send never finished");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wake_mail_to_a_reason_session_is_still_sent_into_it() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let log = fake_reason(&d);
+        d.register(Some(1), codex("codex:s"), crate::git::GitInfo::default()).unwrap();
+        // As the sync with `reason session list` registers one: without a connection, to push into.
+        let reg = SessionReg {
+            agent: "reason".into(),
+            agent_session_id: Some("r1".into()),
+            tier: Tier::Push,
+            cwd: "~".into(),
+            ..codex("reason:r1")
+        };
+        let to = d.register(None, reg, crate::git::GitInfo::default()).unwrap().address;
+        // It carries the flag an app connected through Reason has, and is not one.
+        {
+            let mut g = d.inner.lock().unwrap();
+            let l = g.live.get_mut("reason:r1").unwrap();
+            assert_eq!(l.through_reason, Some(true));
+            // Seen in that list just now, which keeps it.
+            l.last_hook = Some(util::now_ms());
+        }
+        let res = d.send("codex:s".into(), &to, "review this", None, true, false, None, Vec::new());
+        let sent = res.await.unwrap().recipients.remove(0);
+        assert!(sent.state == "pushed" && sent.note.starts_with("queued into the Reason session"), "{}", sent.note);
+        let commands = reason_sent(&d, &log).await;
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert!(commands[0].starts_with("session send r1 --message "), "{commands:?}");
+        assert!(commands[0].contains("review this"), "{commands:?}");
+        assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty());
+        // Mail a failed push left behind goes out the same way, when its sync sends it again.
+        let wait = Duration::from_secs(60);
+        d.inner.lock().unwrap().live.get_mut("reason:r1").unwrap().retry = Some((Instant::now() + wait, wait));
+        let res = d.send("codex:s".into(), &to, "left behind", None, true, false, None, Vec::new());
+        let held = res.await.unwrap().recipients.remove(0);
+        assert!(held.state == "queued" && held.note.starts_with("queued: Reason didn't take"), "{}", held.note);
+        let state = {
+            let mut g = d.inner.lock().unwrap();
+            g.live.get_mut("reason:r1").unwrap().retry = None;
+            let waiting = g.pending(&to).unwrap();
+            assert_eq!(waiting.len(), 1);
+            d.deliver(&mut g, "reason:r1", waiting, true).0
+        };
+        assert_eq!(state, "pushed");
+        let commands = reason_sent(&d, &log).await;
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert!(commands.iter().any(|c| c.contains("left behind")), "{commands:?}");
+        assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(log.parent().unwrap());
+    }
+
     /// A fake `codex` for `d` to run: it records each command, as `CODEX_HOME|arguments`, in a file of its own in the
     /// folder returned, and fails if `fails`, as `codex queue` does when it can't reach an app-server.
     #[cfg(unix)]
@@ -1699,6 +2016,48 @@ mod tests {
         // Taken: read, and the turn it starts doesn't show it again.
         assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty());
         assert_eq!(d.hook(codex_hook("t1", "start", Some("/work/.codex-b"))).await.unwrap().text, None);
+        let _ = std::fs::remove_dir_all(log.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mail_too_long_for_one_codex_queue_command_goes_in_several_or_waits_for_the_hooks() {
+        let (d, _, _) = with_teammate();
+        let log = fake_codex(&d, false);
+        d.hook(codex_hook("t1", "start", None)).await.unwrap();
+        let name = gone(&d, "codex:t1", HOUR);
+        let to = d.addr(&name);
+        let wake = |body: String| {
+            let mut m = from_bob(&to, body, Vec::new());
+            m.wake = true;
+            m
+        };
+        let hand = |msgs: Vec<Message>| {
+            let mut g = d.inner.lock().unwrap();
+            let r = g.store.session_by_name(&name).unwrap().unwrap();
+            for m in &msgs {
+                g.store.insert(&mut m.clone(), false).unwrap();
+            }
+            d.deliver_offline(&mut g, Some(&r), msgs, true)
+        };
+        // Four messages that fit a command each, not two together, and that no command line takes all at once: four
+        // commands, a message in each, and all taken.
+        let each = HANDOFF_MAX * 6 / 10;
+        let digits = ["1", "2", "3", "4"];
+        let (state, _) = hand(digits.iter().map(|digit| wake(digit.repeat(each))).collect());
+        assert_eq!(state, "pushed");
+        let queued = codex_queued(&d, &log, "t1").await;
+        assert_eq!(queued.len(), 4, "{:?}", queued.iter().map(String::len).collect::<Vec<_>>());
+        assert!(queued.iter().all(|q| q.len() <= "default|".len() + HANDOFF_MAX));
+        for digit in digits {
+            assert_eq!(queued.iter().filter(|q| q.contains(&digit.repeat(each))).count(), 1);
+        }
+        assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty());
+        // One too long for any command: nothing runs for it, and it waits, unread, for the hooks of the turn.
+        let (state, note) = hand(vec![wake("5".repeat(HANDOFF_MAX + 1))]);
+        assert!(state == "queued" && note.starts_with("queued: last seen 1h ago"), "{state}: {note}");
+        assert_eq!(codex_queued(&d, &log, "t1").await.len(), 4);
+        assert_eq!(d.inner.lock().unwrap().store.unread(&to).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(log.parent().unwrap());
     }
 
@@ -1845,6 +2204,371 @@ mod tests {
             format!("queued: last seen 3h ago; unread mail is dropped after about 21h if it stays offline; {name}")
         );
         assert_eq!(offline_note(None, 0), format!("queued: the session is offline; {name}"));
+    }
+
+    #[tokio::test]
+    async fn a_sender_renamed_since_hears_at_its_new_name_and_one_that_took_its_old_name_does_not() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let at = |key: &str, cwd: &str| SessionReg { cwd: cwd.into(), ..codex(key) };
+        let old = d.register(Some(1), at("codex:renamed", "/work/api"), Default::default()).unwrap().address;
+        let plain = d.register(Some(2), at("codex:plain", "/work/web"), Default::default()).unwrap().address;
+        d.register(Some(3), at("codex:receiver", "/work/docs"), Default::default()).unwrap();
+        let receiver = gone(&d, "codex:receiver", 3 * HOUR);
+        let to = d.addr(&receiver);
+        let mut sent = Vec::new();
+        for from in ["codex:renamed", "codex:plain"] {
+            let s = d.send(from.into(), &to, "the plan", None, true, false, None, Vec::new()).await.unwrap();
+            sent.push(s.ids[0].clone());
+        }
+        // One sender renames itself, still live under the same key; a new conversation in its folder takes the old name.
+        let renamed = d.set_status("codex:renamed", None, Some("renamed".into()), Rename::Explicit).unwrap().address;
+        assert_ne!(renamed, old);
+        let taker = d.register(Some(4), at("codex:taker", "/work/api"), Default::default()).unwrap().address;
+        assert_eq!(taker, old);
+        {
+            let g = d.inner.lock().unwrap();
+            let r = g.store.session_by_name(&receiver).unwrap().unwrap();
+            g.store.forget_session(&r, &d.person).unwrap();
+        }
+        d.deliver_notices();
+        let told = |key: &str| {
+            let d = d.clone();
+            let key = key.to_string();
+            async move {
+                let inbox = d.inbox(key, 0, false).await.unwrap();
+                inbox.messages.into_iter().map(|m| (m.to, m.reply_to.unwrap_or_default())).collect::<Vec<_>>()
+            }
+        };
+        // Each sender hears of its own mail, at the name it goes by now; the one under the old name hears nothing.
+        assert_eq!(told("codex:renamed").await, [(renamed, sent[0].clone())]);
+        assert_eq!(told("codex:plain").await, [(plain, sent[1].clone())]);
+        assert!(told("codex:taker").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_here_hears_when_its_mail_to_a_forgotten_session_is_dropped() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        d.register(Some(1), codex("codex:sender"), Default::default()).unwrap();
+        d.register(Some(2), codex("codex:receiver"), Default::default()).unwrap();
+        let receiver = gone(&d, "codex:receiver", 3 * HOUR);
+        let to = d.addr(&receiver);
+        let sent = d.send("codex:sender".into(), &to, "the plan\ndetails", None, true, false, None, Vec::new()).await;
+        let id = sent.unwrap().ids.remove(0);
+        {
+            let g = d.inner.lock().unwrap();
+            let r = g.store.session_by_name(&receiver).unwrap().unwrap();
+            g.store.forget_session(&r, &d.person).unwrap();
+        }
+        d.deliver_notices();
+        let inbox = d.inbox("codex:sender".into(), 0, false).await.unwrap();
+        assert_eq!(inbox.messages.len(), 1);
+        assert_eq!(inbox.messages[0].reply_to.as_ref(), Some(&id));
+        let text = &inbox.text;
+        assert!(text.contains(&format!("Not delivered: your message to {to}")), "{text}");
+        assert!(text.contains(": \"the plan\". ") && !text.contains("details"), "{text}");
+        // Why: the session is gone, so it is for another one.
+        assert!(text.contains(&format!("{to} was offline for more than a day and is forgotten")), "{text}");
+        // From Reason Network, with nothing to reply to.
+        assert!(
+            text.ends_with(&format!("</reason-message>\nFrom Reason Network on {}'s machine.", d.person)),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_session_taking_a_lapsed_name_gets_neither_the_old_ones_mail_nor_its_notices() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let at = |key: &str, cwd: &str| SessionReg { cwd: cwd.into(), ..codex(key) };
+        let old = d.register(Some(1), at("codex:old", "/work/api"), Default::default()).unwrap().address;
+        let to = d.register(Some(2), at("codex:receiver", "/work/web"), Default::default()).unwrap().address;
+        d.register(Some(3), at("codex:other", "/work/docs"), Default::default()).unwrap();
+        gone(&d, "codex:receiver", 3 * HOUR);
+        let send = |from: &'static str, to: String, body: &'static str| {
+            let d = d.clone();
+            async move { d.send(from.into(), &to, body, None, true, false, None, Vec::new()).await }
+        };
+        send("codex:old", to.clone(), "the old plan").await.unwrap();
+        // The old conversation is gone two days, with mail it never read; its name lapses and a new one takes it.
+        let name = gone(&d, "codex:old", 48 * HOUR);
+        let theirs = send("codex:other", old.clone(), "for the old one").await.unwrap().ids.remove(0);
+        {
+            let g = d.inner.lock().unwrap();
+            let r = g.store.session_by_name(&name).unwrap().unwrap();
+            g.store.forget_session(&r, &d.person).unwrap();
+        }
+        let new = d.register(Some(4), at("codex:new", "/work/api"), Default::default()).unwrap().address;
+        assert_eq!(new, old);
+        // The mail the old one sent is dropped too: its notice isn't for the new one.
+        {
+            let g = d.inner.lock().unwrap();
+            let r = g.store.session_by_name(to.split_once('/').unwrap().1).unwrap().unwrap();
+            g.store.forget_session(&r, &d.person).unwrap();
+        }
+        d.deliver_notices();
+        assert!(d.inbox("codex:new".into(), 0, false).await.unwrap().messages.is_empty());
+        let told = d.inbox("codex:other".into(), 0, false).await.unwrap().messages;
+        assert_eq!(told.iter().map(|m| m.reply_to.as_deref()).collect::<Vec<_>>(), [Some(theirs.as_str())]);
+    }
+
+    #[tokio::test]
+    async fn a_notice_already_shown_or_on_its_way_is_not_pushed_again() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        d.register(Some(1), codex("codex:receiver"), Default::default()).unwrap();
+        let receiver = gone(&d, "codex:receiver", 3 * HOUR);
+        // A Claude Code session whose MCP server takes pushes, sending mail the receiver never reads.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        d.inner.lock().unwrap().conns.insert(7, tx);
+        let claude = SessionReg {
+            key: "claude-code:a".into(),
+            agent: agent::CLAUDE_CODE.into(),
+            cwd: "/work/web".into(),
+            agent_session_id: None,
+            pid: None,
+            tier: Tier::Push,
+            name: None,
+            claude_dir: None,
+        };
+        let from = d.register(Some(7), claude, Default::default()).unwrap().address;
+        for body in ["one", "two", "three"] {
+            let to = d.addr(&receiver);
+            d.send("claude-code:a".into(), &to, body, None, true, false, None, Vec::new()).await.unwrap();
+        }
+        assert!(rx.try_recv().is_err());
+        let notices = {
+            let mut g = d.inner.lock().unwrap();
+            let r = g.store.session_by_name(&receiver).unwrap().unwrap();
+            g.store.forget_session(&r, &d.person).unwrap();
+            let notices = g.store.unread(&from).unwrap();
+            // Before the notices are handed over, a hook showed the first, and the second is on its way.
+            g.store.mark_read(std::slice::from_ref(&notices[0].id), util::now_ms()).unwrap();
+            g.in_flight.insert(notices[1].id.clone(), Instant::now());
+            notices
+        };
+        d.deliver_notices();
+        let mut pushed = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            let Event::Deliver { ids, .. } = serde_json::from_str(&line).unwrap();
+            pushed.extend(ids);
+        }
+        assert_eq!(pushed, [notices[2].id.clone()]);
+    }
+
+    fn remembered(name: &str) -> Remembered {
+        Remembered {
+            name: name.into(),
+            key: format!("codex:{name}"),
+            agent: "codex".into(),
+            cwd: "/work".into(),
+            repo: None,
+            branch: None,
+            doing: None,
+            tier: Tier::Pull,
+            last_seen: 0,
+            attached: true,
+            mailbox: false,
+        }
+    }
+
+    /// alex's daemon, in `team` if given, with mail from `senders` (id, from) waiting for the offline session
+    /// `alex/gone`, kept as an engine from before notices kept it: nothing says where it came from. Sessions `gone`, `api`
+    /// and `terminal` are remembered. Returns the folder to remove once the daemon is gone.
+    fn backlog(
+        key: &SecretKey,
+        team: Option<TeamState>,
+        senders: &[(&str, &str)],
+    ) -> (Arc<Daemon>, std::path::PathBuf) {
+        backlog_seen(key, team, senders, &[])
+    }
+
+    /// [`backlog`], with the last presence of each of `presences` (machine, the session names it gave) kept from before.
+    fn backlog_seen(
+        key: &SecretKey,
+        team: Option<TeamState>,
+        senders: &[(&str, &str)],
+        presences: &[(&SecretKey, &[&str])],
+    ) -> (Arc<Daemon>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("reason-network-backlog-{}", Ulid::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, inbox) = (dir.join("network.db"), dir.join("inbox"));
+        {
+            let store = crate::store::Store::open(&db, inbox.clone()).unwrap();
+            if let Some(team) = team {
+                store.set("team", &serde_json::to_string(&team).unwrap()).unwrap();
+            }
+            for name in ["gone", "api", "terminal"] {
+                store.upsert_session(&remembered(name), "alex").unwrap();
+            }
+            for (machine, names) in presences {
+                let presence =
+                    crate::net::Presence { known: names.iter().map(|n| n.to_string()).collect(), ..Default::default() };
+                let saved = Remote { presence, last_seen: 0, online: true };
+                store.set(&format!("presence:{}", machine.public()), &serde_json::to_string(&saved).unwrap()).unwrap();
+            }
+            for (id, from) in senders {
+                let mut m = Message {
+                    id: id.to_string(),
+                    from: from.to_string(),
+                    from_agent: None,
+                    from_repo: None,
+                    to: "alex/gone".into(),
+                    via: None,
+                    reply_to: None,
+                    body: "before the upgrade".into(),
+                    wake: true,
+                    notify: false,
+                    sent_at: 0,
+                    approval: None,
+                    files: Vec::new(),
+                };
+                store.insert(&mut m, false).unwrap();
+            }
+        }
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "DROP INDEX messages_sourceless; ALTER TABLE messages DROP COLUMN source;
+                 ALTER TABLE messages DROP COLUMN sender_key; ALTER TABLE outbox DROP COLUMN sender_key;",
+            )
+            .unwrap();
+        let cfg = crate::config::Config { person: Some("alex".into()), ..Default::default() };
+        let store = crate::store::Store::open(&db, inbox).unwrap();
+        (Arc::new(super::super::Daemon::with(cfg, store, key.clone()).unwrap()), dir)
+    }
+
+    #[test]
+    fn mail_queued_before_notices_tells_its_sender_on_the_machine_it_came_from() {
+        let key = SecretKey::generate();
+        let [bob, mini, carol, carol2, dave, dave2] = std::array::from_fn(|_| SecretKey::generate());
+        // alex on laptop and mini; bob on one machine; carol and dave on two each.
+        let mut team = TeamState::found("acme", "alex", "laptop", &key);
+        for (k, person, machine) in [
+            (&bob, "bob", "xps"),
+            (&mini, "alex", "mini"),
+            (&carol, "carol", "air"),
+            (&carol2, "carol", "pro"),
+            (&dave, "dave", "nuc"),
+            (&dave2, "dave", "pi"),
+        ] {
+            team.put_member(&key, k.public(), person, machine, true);
+        }
+        let senders =
+            [("01BOB", "bob/web"), ("01MINI", "alex/terminal@mini"), ("01HERE", "alex/api"), ("01CAROL", "carol/web")];
+        // A session here that is forgotten since may have sent `alex/forgotten`'s, as much as alex's mini.
+        let more = [("01DAVE", "dave/web"), ("01FORGOT", "alex/forgotten")];
+        let (d, dir) = backlog(&key, Some(team), &[&senders[..], &more[..]].concat());
+        // Either of carol's or dave's machines could have sent theirs: unknown until a presence says which. alex/api's
+        // is from the `api` session here, as no presence of alex's mini names one there.
+        let unknown = |d: &Daemon| -> Vec<String> {
+            d.inner.lock().unwrap().store.sourceless().unwrap().into_iter().map(|(id, _)| id).collect()
+        };
+        assert_eq!(unknown(&d), ["01CAROL", "01DAVE", "01FORGOT"]);
+        let presence = crate::net::Presence { known: vec!["web".into()], ..Default::default() };
+        d.save_presence(&carol2.public(), &Remote { presence, last_seen: 0, online: true });
+        assert_eq!(unknown(&d), ["01DAVE", "01FORGOT"]);
+        let g = d.inner.lock().unwrap();
+        g.store.forget_session(&remembered("gone"), "alex").unwrap();
+        let outbox = |machine: &SecretKey| -> Vec<(String, Option<String>)> {
+            let msgs = g.store.outbox_for(&machine.public().to_string(), 0).unwrap().0;
+            msgs.into_iter().map(|m| (m.to, m.reply_to)).collect()
+        };
+        let one = |to: &str, id: &str| vec![(to.to_string(), Some(id.to_string()))];
+        assert_eq!(outbox(&bob), one("bob/web", "01BOB"));
+        // A terminal's goes back to its own machine, never to the terminal here.
+        assert_eq!(outbox(&mini), one("alex/terminal", "01MINI"));
+        assert_eq!(outbox(&carol2), one("carol/web", "01CAROL"));
+        // Unknown when dropped, dave's and alex/forgotten's go without one, rather than to a machine that may not have
+        // sent them.
+        assert!([&carol, &dave, &dave2].iter().all(|k| outbox(k).is_empty()));
+        let here: Vec<(String, Option<String>)> =
+            g.store.take_notices().into_iter().map(|m| (m.to, m.reply_to)).collect();
+        assert_eq!(here, one("alex/api", "01HERE"));
+        assert!(g.store.unread("alex/terminal").unwrap().is_empty());
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mail_from_before_notices_is_put_down_as_sent_here_unless_another_machine_of_the_persons_names_the_session() {
+        // An `api` session is remembered here, but agent sessions on alex's other machines have addresses without a
+        // machine too. alex's pi left the team: no longer one of alex's machines, whatever it last said.
+        let cases: [(&str, bool, &[&str], bool); 5] = [
+            ("no other machine", false, &[], true),
+            ("one whose presence names it", true, &["api"], false),
+            ("one that hasn't said", true, &[], true),
+            ("one whose presence names others", true, &["web"], true),
+            ("one that left, naming it", false, &["api"], true),
+        ];
+        for (case, in_team, names, here) in cases {
+            let (key, mini, pi) = (SecretKey::generate(), SecretKey::generate(), SecretKey::generate());
+            let mut team = TeamState::found("acme", "alex", "laptop", &key);
+            team.put_member(&key, pi.public(), "alex", "pi", true);
+            team.put_member(&key, pi.public(), "alex", "pi", false);
+            if in_team {
+                team.put_member(&key, mini.public(), "alex", "mini", true);
+            }
+            let said =
+                if names.is_empty() && in_team { vec![] } else { vec![(if in_team { &mini } else { &pi }, names)] };
+            let (d, dir) = backlog_seen(&key, Some(team), &[("01API", "alex/api")], &said);
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.store.sourceless().unwrap().is_empty(), here, "{case}");
+            g.store.forget_session(&remembered("gone"), "alex").unwrap();
+            let notices: Vec<(String, Option<String>)> =
+                g.store.take_notices().into_iter().map(|m| (m.to, m.reply_to)).collect();
+            let told = if here { vec![("alex/api".to_string(), Some("01API".to_string()))] } else { vec![] };
+            assert_eq!(notices, told, "{case}");
+            // Never to a machine that may not have sent it.
+            for k in [&mini, &pi] {
+                assert!(g.store.outbox_for(&k.public().to_string(), 0).unwrap().0.is_empty(), "{case}");
+            }
+            drop(g);
+            drop(d);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn mail_from_before_notices_is_placed_by_a_presence_after_the_team_changes() {
+        let key = SecretKey::generate();
+        let (carol, carol2) = (SecretKey::generate(), SecretKey::generate());
+        let team = TeamState::found("acme", "alex", "laptop", &key);
+        // From carol, before any machine of hers is in the team here.
+        let (d, dir) = backlog(&key, Some(team), &[("01CAROL", "carol/web")]);
+        {
+            let mut g = d.inner.lock().unwrap();
+            let team = g.team.as_mut().unwrap();
+            team.put_member(&key, carol.public(), "carol", "air", true);
+            team.put_member(&key, carol2.public(), "carol", "pro", true);
+        }
+        // Two machines of hers now: the one whose presence names the session sent it.
+        let presence = crate::net::Presence { known: vec!["web".into()], ..Default::default() };
+        d.save_presence(&carol2.public(), &Remote { presence, last_seen: 0, online: true });
+        let g = d.inner.lock().unwrap();
+        assert!(g.store.sourceless().unwrap().is_empty());
+        g.store.forget_session(&remembered("gone"), "alex").unwrap();
+        let sent = |k: &SecretKey| g.store.outbox_for(&k.public().to_string(), 0).unwrap().0;
+        let notices: Vec<Option<String>> = sent(&carol2).into_iter().map(|m| m.reply_to).collect();
+        assert_eq!(notices, [Some("01CAROL".to_string())]);
+        assert!(sent(&carol).is_empty());
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mail_queued_here_before_notices_tells_its_sender_without_a_team() {
+        let key = SecretKey::generate();
+        let (d, dir) = backlog(&key, None, &[("01TERM", "alex/terminal"), ("01GONE", "alex/forgotten")]);
+        let g = d.inner.lock().unwrap();
+        g.store.forget_session(&remembered("gone"), "alex").unwrap();
+        // From the terminal here; a sender no longer remembered here can't be told.
+        let here: Vec<(String, Option<String>)> =
+            g.store.take_notices().into_iter().map(|m| (m.to, m.reply_to)).collect();
+        assert_eq!(here, [("alex/terminal".to_string(), Some("01TERM".to_string()))]);
+        assert_eq!(g.store.unread("alex/terminal").unwrap()[0].reply_to.as_deref(), Some("01TERM"));
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -2343,5 +3067,39 @@ mod tests {
         assert_eq!(state, "queued");
         let got = d.inner.lock().unwrap().store.unread(&to).unwrap();
         assert_eq!((got.len(), got[0].body.len(), got[0].files.len()), (1, MAX_BODY, MAX_FILES));
+    }
+
+    #[test]
+    fn a_message_this_machine_cant_store_is_asked_again_not_refused() {
+        let (d, db, home) = disk_daemon();
+        let bob = SecretKey::generate();
+        let mut team = TeamState::found("acme", &d.person, &d.machine, &d.key);
+        team.put_member(&d.key, bob.public(), "bob", "xps", true);
+        d.inner.lock().unwrap().team = Some(team);
+        let to = d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap().address;
+        let unread = || d.inner.lock().unwrap().store.unread(&to).unwrap().len();
+
+        // A file where the inbox folder should be, as a full or a locked disk would leave it: the files can't be saved.
+        std::fs::write(home.join("inbox"), "").unwrap();
+        let file = Attachment { name: "a.md".into(), content: "x".into(), path: None };
+        let msg = from_bob(&to, "the logs".into(), vec![file]);
+        let (state, note) = d.receive(bob.public(), msg.clone()).unwrap();
+        assert_eq!(state, "retry", "{note}");
+        assert!(note.contains("retrying later"), "{note}");
+        assert_eq!(unread(), 0);
+        // The sender's machine keeps it and sends it again, as it does at its next flush: taken once the disk works.
+        std::fs::remove_file(home.join("inbox")).unwrap();
+        assert_eq!(d.receive(bob.public(), msg).unwrap().0, "queued");
+        assert_eq!(unread(), 1);
+
+        // The same when the database fails, whatever the message carries.
+        db.execute_batch("ALTER TABLE messages RENAME TO messages_away").unwrap();
+        let text = from_bob(&to, "the logs, again".into(), Vec::new());
+        assert_eq!(d.receive(bob.public(), text.clone()).unwrap().0, "retry");
+        db.execute_batch("ALTER TABLE messages_away RENAME TO messages").unwrap();
+        assert_eq!(d.receive(bob.public(), text).unwrap().0, "queued");
+        assert_eq!(unread(), 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(home);
     }
 }
