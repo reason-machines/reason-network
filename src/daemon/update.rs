@@ -1,6 +1,6 @@
 //! Keeps a standalone install up to date: every few hours the daemon looks for a newer release and, if there is one,
-//! installs it over its own binary (with install.sh, or install.ps1 on Windows, checksum verified), refreshes what
-//! `setup` wrote into agents that are already wired, and restarts on it.
+//! installs it over its own binary (with install.sh, or install.ps1 on Windows, checksum verified), asks the new
+//! binary to refresh what `setup` wrote into agents that are already wired, and restarts on it.
 //! Off with `auto_update = false`; never for builds run from a source tree, nor for the build the Reason CLI pins
 //! (in `~/.reason/bin`), which updates with the CLI.
 
@@ -19,14 +19,8 @@ impl Daemon {
         tokio::time::sleep(Duration::from_secs(90)).await;
         loop {
             match update().await {
-                Ok(Some(v)) => {
-                    if let Ok(exe) = installed_exe() {
-                        for line in refresh_wiring(&exe).await {
-                            log(&line);
-                        }
-                    }
-                    log(&format!("updated to {v}; restarting on it"));
-                    self.restart_soon();
+                Ok(Some((exe, v))) => {
+                    finish_update(&exe, &v, log, || self.restart_soon()).await;
                     return;
                 }
                 Ok(None) => {}
@@ -47,26 +41,40 @@ fn installed_exe() -> Result<PathBuf> {
     Ok(dir.join(format!("{}{}", crate::AGENT_NAME, std::env::consts::EXE_SUFFIX)))
 }
 
-/// Re-apply `setup` for agents already wired to `exe`. Does not touch agents the person never chose, and does not
-/// change the login service.
-pub(super) async fn refresh_wiring(exe: &Path) -> Vec<String> {
-    let ids = crate::setup::wired_agents(exe);
-    if ids.is_empty() {
-        return vec!["agent wiring: nothing already wired".into()];
+async fn finish_update(exe: &Path, version: &str, log: impl Fn(&str), restart: impl FnOnce()) {
+    if let Err(e) = refresh_with(exe).await {
+        log(&format!("agent wiring: refresh failed: {e:#}"));
     }
-    let out = crate::setup::apply(exe, &ids, &[], None, false).await;
-    let mut lines: Vec<String> = out.lines.into_iter().map(|l| format!("agent wiring: {l}")).collect();
-    for note in out.notes {
-        lines.push(format!("agent wiring: {note}"));
-    }
-    if lines.is_empty() {
-        lines.push(format!("agent wiring: refreshed {}", ids.join(", ")));
-    }
-    lines
+    log(&format!("updated to {version}; restarting on it"));
+    restart();
 }
 
-/// Installs the latest release if it is newer than this one; returns its version.
-async fn update() -> Result<Option<String>> {
+/// Run the installed release's wiring code. Its stderr goes to the daemon log.
+async fn refresh_with(exe: &Path) -> Result<()> {
+    let mut cmd = crate::util::no_window(tokio::process::Command::new(exe));
+    cmd.arg("refresh-wiring").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    let status = match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
+        Ok(status) => status?,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pgid) = child.id() {
+                // SAFETY: signals the process group just created for the refresh and any agent CLIs it started.
+                unsafe { libc::killpg(pgid as libc::pid_t, libc::SIGKILL) };
+            }
+            bail!("refresh timed out");
+        }
+    };
+    if !status.success() {
+        bail!("refresh exited with {status}");
+    }
+    Ok(())
+}
+
+/// Installs the latest release if it is newer than this one; returns the installed path and version.
+async fn update() -> Result<Option<(PathBuf, String)>> {
     let latest = latest_version().await?;
     if !newer(&latest, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
@@ -112,7 +120,7 @@ async fn update() -> Result<Option<String>> {
     if !newer(&installed, env!("CARGO_PKG_VERSION")) {
         bail!("the latest release installed as {installed:?}, which is not newer than this one; not restarting");
     }
-    Ok(Some(installed))
+    Ok(Some((exe, installed)))
 }
 
 /// The newest release's version, from where GitHub's "latest release" link redirects.
@@ -149,8 +157,6 @@ fn newer(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     #[test]
     fn versions_compare_by_number() {
         assert!(super::newer("0.10.0", "0.9.3"));
@@ -159,21 +165,28 @@ mod tests {
         assert!(!super::newer("0.6.2", "0.6.10"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn refresh_wiring_skips_when_no_agent_points_at_this_binary() {
-        let dir = std::env::temp_dir().join(format!("reason-network-update-{}", ulid::Ulid::generate()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("reason-network");
-        std::fs::write(&exe, b"#!/bin/true\n").unwrap();
-        let lines = super::refresh_wiring(&exe).await;
-        assert!(lines.iter().any(|line| line.contains("nothing already wired")), "{lines:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    async fn a_refresh_process_failure_is_logged_before_restart() {
+        use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt};
 
-    #[test]
-    fn wired_agents_ignore_an_unrelated_binary_path() {
-        let exe = PathBuf::from("/tmp/reason-network-not-wired-anywhere-for-tests");
-        assert!(crate::setup::wired_agents(&exe).is_empty(), "a path no agent names must not be refreshed");
+        let dir = std::env::temp_dir().join(format!("rn-update-{}", ulid::Ulid::generate()));
+        fs::create_dir(&dir).unwrap();
+        let exe = dir.join("reason-network");
+        fs::write(&exe, "#!/bin/sh\n[ \"$1\" = refresh-wiring ] || exit 2\nexit 7\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let events = RefCell::new(Vec::new());
+        super::finish_update(
+            &exe,
+            "42.0.0",
+            |line| events.borrow_mut().push(line.to_string()),
+            || events.borrow_mut().push("restart".into()),
+        )
+        .await;
+        let _ = fs::remove_dir_all(dir);
+        let events = events.into_inner();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(events[0], "agent wiring: refresh failed: refresh exited with exit status: 7");
+        assert_eq!(&events[1..], ["updated to 42.0.0; restarting on it", "restart"]);
     }
 }
