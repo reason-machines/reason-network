@@ -120,8 +120,8 @@ checks that itself, and nobody else can take the name. State lives in `~/.reason
 
 `REASON_NETWORK_HOME` moves that state folder, e.g. to run a second "computer" side by side. It names the state folder
 itself, not your home folder: a command run with it (`mcp`, `who`, …) starts a daemon that keeps its key, database and
-log right in that folder. Only a folder that has been set up (by `init`, `join` or the setup wizard, which write its
-`config.toml`) installs new releases over the shared binary.
+log right in that folder. The daemon can install new releases over the shared binary only if its state folder has a
+`config.toml` or it belongs to a team.
 
 Direct connections use a random UDP port each time the daemon starts. To open or forward one port in a firewall or
 router instead, set it in `~/.reason/network/config.toml` (per computer; the daemon reads it when it starts):

@@ -1,6 +1,6 @@
 //! Keeps a standalone install up to date: every few hours the daemon looks for a newer release and, if there is one,
 //! installs it over its own binary (with install.sh, or install.ps1 on Windows, checksum verified) and restarts on it.
-//! Off with `auto_update = false`, and in a state folder that has never been set up (no `config.toml`); never for builds
+//! Off with `auto_update = false`, or when there is no `config.toml` and the daemon is not in a team. Never for builds
 //! run from a source tree, nor for the build the Reason CLI pins (in `~/.reason/bin`), which updates with the CLI.
 
 use super::{Daemon, log};
@@ -28,18 +28,20 @@ impl Daemon {
 }
 
 /// Whether this binary may replace itself.
-pub(super) fn allowed(enabled: bool) -> bool {
-    wanted(enabled, &crate::paths::config())
-        && !crate::util::from_source()
-        && !crate::managed()
-        && crate::paths::env_var_os("NO_UPDATE").is_none()
+pub(super) fn allowed(enabled: bool, in_team: bool) -> bool {
+    let enabled =
+        enabled && !crate::util::from_source() && !crate::managed() && crate::paths::env_var_os("NO_UPDATE").is_none();
+    let wanted = wanted(enabled, in_team, &crate::paths::config());
+    if enabled && !wanted {
+        log("skipping auto-update: no config.toml and not in a team");
+    }
+    wanted
 }
 
-/// `auto_update` counts only in a folder that has been set up. `init`, `join` and the setup wizard always write its
-/// `config.toml`, so a folder without one (a stray or mistyped `REASON_NETWORK_HOME`) runs on defaults nobody chose for
-/// it, and must not replace the binary that every folder shares.
-fn wanted(enabled: bool, config: &Path) -> bool {
-    enabled && config.exists()
+/// `init`, `join` and the setup wizard write `config.toml`. If it is lost, team membership still shows the folder was
+/// set up. A stray `REASON_NETWORK_HOME` has neither and must not replace the binary that every folder shares.
+fn wanted(enabled: bool, in_team: bool, config: &Path) -> bool {
+    enabled && (in_team || config.exists())
 }
 
 /// Installs the latest release if it is newer than this one; returns its version.
@@ -140,11 +142,14 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let config = home.join("config.toml");
         // No config.toml: defaults, so `auto_update` is on, but this folder was never set up (#171).
-        assert!(!super::wanted(true, &config));
+        assert!(!super::wanted(true, false, &config));
+        // A restored team folder can still update without its config.
+        assert!(super::wanted(true, true, &config));
+        assert!(!super::wanted(false, true, &config));
         // Set up, with `auto_update` at its default.
         std::fs::write(&config, "").unwrap();
-        assert!(super::wanted(true, &config));
-        assert!(!super::wanted(false, &config));
+        assert!(super::wanted(true, false, &config));
+        assert!(!super::wanted(false, false, &config));
         std::fs::remove_dir_all(&home).unwrap();
     }
 }
