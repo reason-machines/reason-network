@@ -17,17 +17,21 @@ impl Home {
         Self(root)
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_reason-network"))
-            .env_clear()
+    fn command(&self, state: Option<&str>) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_reason-network"));
+        cmd.env_clear()
             .env("HOME", &self.0)
             .env("USERPROFILE", &self.0)
-            .env("REASON_NETWORK_HOME", self.0.join("state"))
             .env("REASON_NETWORK_NO_SERVICE", "1")
-            .env("PATH", self.0.join("no-binaries"))
-            .args(args)
-            .output()
-            .unwrap()
+            .env("PATH", self.0.join("no-binaries"));
+        if let Some(state) = state {
+            cmd.env("REASON_NETWORK_HOME", self.0.join(state));
+        }
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(Some("state")).args(args).output().unwrap()
     }
 
     fn mcp_config(&self, path: &str, name: &str) -> PathBuf {
@@ -36,6 +40,22 @@ impl Home {
         let config = json!({ "mcpServers": { (name): { "command": exe(), "args": ["mcp"] } } });
         fs::write(&path, format!(" {config}  \n")).unwrap();
         path
+    }
+
+    fn stale_toml_wiring(&self, state: Option<&str>) -> [PathBuf; 2] {
+        let configs = [".codex/config.toml", ".grok/config.toml"].map(|path| self.0.join(path));
+        for path in &configs {
+            fs::create_dir(path.parent().unwrap()).unwrap();
+        }
+        let out = self.command(state).args(["setup", "--no-service"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        for path in &configs {
+            let config = fs::read_to_string(path).unwrap();
+            let stale = config.replace("tool_timeout_sec = 660", "tool_timeout_sec = 1");
+            assert_ne!(stale, config, "{}", path.display());
+            fs::write(path, stale).unwrap();
+        }
+        configs
     }
 }
 
@@ -106,4 +126,40 @@ fn refresh_logs_a_write_failure_and_continues_with_other_agents() {
     assert!(log.contains("agent wiring: Cursor: skipped ("), "{log}");
     assert_eq!(fs::read(blocked).unwrap(), before);
     assert_eq!(config(&stale)["mcpServers"]["reason-network"]["timeout"], 660000);
+}
+
+#[test]
+fn refresh_leaves_codex_and_grok_for_another_state_folder_byte_for_byte() {
+    for (entry_state, daemon_state) in [(Some("other"), Some("state")), (None, Some("state")), (Some("other"), None)] {
+        let home = Home::new();
+        let configs = home.stale_toml_wiring(entry_state);
+        let hooks = [".codex/hooks.json", ".grok/hooks/reason-network.json"].map(|path| home.0.join(path));
+        let files = configs.iter().chain(&hooks);
+        let before: Vec<_> = files.clone().map(|path| fs::read(path).unwrap()).collect();
+
+        let out = home.command(daemon_state).arg("refresh-wiring").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        for (path, before) in files.zip(before) {
+            assert!(
+                fs::read(path).unwrap() == before,
+                "{} changed with {entry_state:?} and {daemon_state:?}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn refresh_updates_codex_and_grok_for_the_same_state_folder_and_keeps_it() {
+    let home = Home::new();
+    let configs = home.stale_toml_wiring(Some("state"));
+
+    let out = home.run(&["refresh-wiring"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for path in configs {
+        let config: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let server = &config["mcp_servers"]["reason-network"];
+        assert_eq!(server["tool_timeout_sec"].as_integer(), Some(660));
+        assert_eq!(server["env"]["REASON_NETWORK_HOME"].as_str(), home.0.join("state").to_str());
+    }
 }

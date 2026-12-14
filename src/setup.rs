@@ -1552,7 +1552,15 @@ fn wired_for_refresh(a: &Agent, exe: &Path) -> bool {
         std::fs::read_to_string(path).is_ok_and(|text| {
             toml::from_str::<toml::Value>(&text).is_ok_and(|v| {
                 v.get("mcp_servers").and_then(|v| v.get(AGENT_NAME)).is_some_and(|server| {
-                    server.get("enabled").and_then(|v| v.as_bool()) != Some(false)
+                    let same_home = match server.get("env").and_then(|env| env.get("REASON_NETWORK_HOME")) {
+                        Some(home) => home.as_str().is_some_and(|home| {
+                            paths::env_var_os("HOME").as_deref() == Some(std::ffi::OsStr::new(home))
+                        }),
+                        // Setup writes the key whenever an override is set, under either name.
+                        None => paths::env_var_os("HOME").is_none(),
+                    };
+                    same_home
+                        && server.get("enabled").and_then(|v| v.as_bool()) != Some(false)
                         && server.get("command").and_then(|v| v.as_str()).is_some_and(|command| same_path(command, exe))
                 })
             })
