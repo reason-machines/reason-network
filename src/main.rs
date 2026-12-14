@@ -89,16 +89,21 @@ pub fn install_lines(args: &str) -> [String; 2] {
     ]
 }
 
-/// The install script, run without questions, installing into `dir`.
+/// The install script this build shipped with, run without questions, installing into `dir`. Never one from the
+/// download: an update runs no code from the release until the script has checked the archive's checksum (and, on a Mac
+/// with a signed install, its signature).
 pub fn installer(dir: &std::path::Path) -> std::process::Command {
-    let base = format!("https://github.com/{REPO}/releases/latest/download");
     let mut cmd;
     if cfg!(windows) {
+        // As -EncodedCommand (UTF-16LE, base64): no quoting to get wrong, and no execution policy for a script file. Text
+        // output, or PowerShell writes errors as CLIXML when its output is captured.
+        let script: Vec<u8> = include_str!("../install.ps1").encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let script = data_encoding::BASE64.encode(&script);
         cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &format!("irm {base}/install.ps1 | iex")]);
+        cmd.args(["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", &script]);
     } else {
         cmd = std::process::Command::new("sh");
-        cmd.arg("-c").arg(format!("s=\"$(curl -fsSL {base}/install.sh)\" && printf '%s\\n' \"$s\" | sh"));
+        cmd.arg("-c").arg(include_str!("../install.sh")).arg("install.sh");
     }
     cmd.env("REASON_NETWORK_BIN_DIR", dir).env("REASON_NETWORK_NO_PROMPT", "1");
     cmd

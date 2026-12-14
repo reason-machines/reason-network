@@ -72,10 +72,9 @@ fi
 # As whoever runs this owns it, not as the archive says (releases up to v0.12.3 say 1001): as root, tar otherwise gives it
 # to that owner, which a restricted root (in a user namespace) can't.
 tar --no-same-owner -xzf "$tmp/reason-network.tar.gz" -C "$tmp"
-"$tmp/reason-network" --version >/dev/null 2>&1 || die "the downloaded binary doesn't run here; not installing"
 # macOS knows a program by its code signature when it asks whether it may reach the local network. A build signed by
 # a developer team keeps that answer across updates; an unsigned one is a new program every time. So a signed
-# reason-network is only ever replaced by one its team signed.
+# reason-network is only ever replaced by one its team signed, checked before the new build runs at all.
 team() { codesign -dv "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p'; }
 if [ "$os" = apple-darwin ] && [ -e "$bin_dir/reason-network" ] && command -v codesign >/dev/null 2>&1; then
   have="$(team "$bin_dir/reason-network")"
@@ -85,6 +84,7 @@ if [ "$os" = apple-darwin ] && [ -e "$bin_dir/reason-network" ] && command -v co
          die "this build isn't signed by $have, as the installed one is; keeping that one (try again later)" ;;
   esac
 fi
+"$tmp/reason-network" --version >/dev/null 2>&1 || die "the downloaded binary doesn't run here; not installing"
 mkdir -p "$bin_dir"
 # A new file moved into place: whatever runs the old one (a hook, an agent's tools) never sees a half-written binary.
 install -m 755 "$tmp/reason-network" "$bin_dir/.reason-network.new"
