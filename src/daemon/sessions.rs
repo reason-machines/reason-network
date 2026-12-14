@@ -22,6 +22,16 @@ use std::{
 
 /// A hook-only session that hasn't fired a hook for this long is considered gone.
 pub(super) const HOOK_TTL: Duration = Duration::from_secs(6 * 3600);
+
+/// How long after a start sessions gone a day aren't forgotten yet (see `Daemon::forgetting`): `HOOK_TTL`. Debug builds
+/// take `REASON_NETWORK_FORGET_GRACE_MS` instead, for tests.
+pub(super) fn startup_grace() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = crate::paths::env_var("FORGET_GRACE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return Duration::from_millis(ms);
+    }
+    HOOK_TTL
+}
 const HOOK_TTL_MS: i64 = HOOK_TTL.as_millis() as i64;
 /// A session gone this long isn't coming back: it is forgotten, with the mail it never read.
 pub(super) const FORGET_MS: i64 = 24 * 3_600_000;
@@ -726,16 +736,7 @@ impl Daemon {
     /// Forgets hook-only sessions whose agent is gone or has been silent too long.
     pub(super) fn prune(&self, g: &mut Inner) {
         let now = util::now_ms();
-        let dead: Vec<String> = g
-            .live
-            .iter()
-            .filter(|(_, l)| {
-                l.conn.is_none()
-                    && (l.reg.pid.is_some_and(|p| !util::pid_alive(p))
-                        || l.last_hook.is_none_or(|t| now - t > HOOK_TTL_MS))
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
+        let dead: Vec<String> = g.live.iter().filter(|(_, l)| l.expired(now)).map(|(k, _)| k.clone()).collect();
         for key in dead {
             if let Some(l) = g.live.remove(&key) {
                 let _ = g.store.touch_session(&l.name, now);
@@ -762,6 +763,13 @@ impl Daemon {
 }
 
 impl Live {
+    /// Hook-only sessions expire when their agent is gone or their last hook is too old.
+    pub(super) fn expired(&self, now: i64) -> bool {
+        self.conn.is_none()
+            && (self.reg.pid.is_some_and(|p| !util::pid_alive(p))
+                || self.last_hook.is_none_or(|t| now - t > HOOK_TTL_MS))
+    }
+
     /// Whether `name` reaches this session: its name, or the default one it went by before its title named it.
     pub(super) fn goes_by(&self, name: &str) -> bool {
         self.name == name || self.former.as_deref() == Some(name)
@@ -814,7 +822,7 @@ fn remembered(l: &Live, now: i64) -> Remembered {
 }
 
 /// The key of a machine's own terminal mailbox (`<you>/terminal`).
-const TERMINAL: &str = "cli:terminal";
+pub(super) const TERMINAL: &str = "cli:terminal";
 
 /// What a machine's presence says when its engine shows a message from another machine's terminal as from
 /// `<person>/terminal@<machine>`, so its agents' replies reach the one it came from.
@@ -2148,11 +2156,11 @@ mod tests {
             d.inner.lock().unwrap().store.record_sent("claude-code:z", &sent(id), "bob/web-claude", "queued").unwrap();
         }
         // Turned away for now, or for good: the receipt keeps the address it was sent to.
-        d.acked(&bob.public(), busy, "retry", Some("bob/web-fix".into()));
-        d.acked(&bob.public(), refused, "refused", Some("bob/web-fix".into()));
+        d.acked(&bob.public(), busy, "retry", "", Some("bob/web-fix".into()), true);
+        d.acked(&bob.public(), refused, "refused", "", Some("bob/web-fix".into()), true);
         assert_eq!((recipient(busy), recipient(refused)), ("bob/web-claude".into(), "bob/web-claude".into()));
         // Taken, at the name its chat goes by now: the receipt waits for a reply from there.
-        d.acked(&bob.public(), busy, "queued", Some("bob/web-fix".into()));
+        d.acked(&bob.public(), busy, "queued", "", Some("bob/web-fix".into()), true);
         assert_eq!(recipient(busy), "bob/web-fix");
     }
 
