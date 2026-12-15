@@ -551,13 +551,27 @@ pub struct SendResult {
     pub recipients: Vec<Recipient>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Recipient {
     pub address: String,
     /// `pushed`, `queued` or `inbox`.
     pub state: String,
     pub note: String,
+    /// Why it was refused, where this machine has a code for it: `loop_guard` ([`LOOP_GUARD`]). A daemon before this
+    /// field, and a refusal by a teammate's machine, have only the note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// With `loop_guard`: in how many seconds one more message from this sender to this recipient is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+    /// On an accepted message near the loop guard's cap (2, 1 or 0): how many more from this sender to this recipient
+    /// are accepted before one is refused. The note's last sentence says the same to the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sends_left: Option<u32>,
 }
+
+/// [`Recipient::reason`] of a message the loop guard refused.
+pub const LOOP_GUARD: &str = "loop_guard";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Inbox {
@@ -618,6 +632,52 @@ mod tests {
         assert!(old.messages.is_empty());
         assert_eq!(v["udp"], serde_json::json!({"port": 41641, "fixed": 41641}));
         assert!(old.udp.is_none());
+    }
+
+    #[test]
+    fn a_send_result_reads_and_writes_as_before_without_the_loop_guards_fields() {
+        // As every released daemon writes it, and as the store keeps it: read by this build.
+        let old = serde_json::json!({"ids": ["01JA0000000000000000000001"], "recipients": [
+            {"address": "alex/api", "state": "refused", "note": "refused: these two agents have exchanged a lot"}]});
+        let r: SendResult = serde_json::from_value(old.clone()).unwrap();
+        let rc = &r.recipients[0];
+        assert_eq!(
+            (rc.state.as_str(), rc.note.as_str()),
+            ("refused", "refused: these two agents have exchanged a lot")
+        );
+        assert_eq!((rc.reason.as_deref(), rc.retry_after_secs, rc.sends_left), (None, None, None));
+        // With none of them set, written exactly as before: the same keys in the same order, nothing added.
+        assert_eq!(serde_json::to_value(&r).unwrap(), old);
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            concat!(
+                r#"{"ids":["01JA0000000000000000000001"],"recipients":[{"address":"alex/api","state":"refused","#,
+                r#""note":"refused: these two agents have exchanged a lot"}]}"#
+            )
+        );
+        // Set, they follow the fields an older client reads, which skips what it doesn't know.
+        #[derive(Deserialize)]
+        struct Before {
+            address: String,
+            state: String,
+            note: String,
+        }
+        let refused =
+            Recipient { reason: Some(LOOP_GUARD.into()), retry_after_secs: Some(431), ..r.recipients[0].clone() };
+        let v = serde_json::to_value(&refused).unwrap();
+        assert_eq!(
+            (v["reason"].as_str(), v["retry_after_secs"].as_u64(), v.get("sends_left")),
+            (Some("loop_guard"), Some(431), None)
+        );
+        let before: Before = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            (before.address, before.state, before.note),
+            (rc.address.clone(), rc.state.clone(), rc.note.clone())
+        );
+        let near = Recipient { state: "queued".into(), sends_left: Some(0), ..Recipient::default() };
+        let v = serde_json::to_value(&near).unwrap();
+        assert_eq!((v.get("reason"), v.get("retry_after_secs"), v["sends_left"].as_u64()), (None, None, Some(0)));
+        assert_eq!(serde_json::from_value::<Recipient>(v).unwrap().sends_left, Some(0));
     }
 
     #[test]

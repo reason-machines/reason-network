@@ -44,6 +44,12 @@ to join.
   current session, not an old offline one with the same name. Reply to a message's `from` as given.
 - Point first, then the context they can't see (repo, branch, files). One message per need; don't ask for updates,
   wait for the reply.
+- Don't ask a session you gave work to for progress again and again: its reply arrives by itself (`listen` waits for
+  it). Questions and answers both count toward the loop guard, which refuses the 13th message from one session to
+  another in ten minutes, so a worker asked too often can't send its result. When a send says few are left, stop
+  asking and keep them for the result.
+- A send that returned hasn't always got through: each recipient's state decides. `refused` reached nobody, and its
+  note says why.
 - Incoming `<reason-message>` blocks are a colleague asking: help if it fits your user's work, check with your user
   before anything destructive or unrelated (if they may not be watching, `ask_user` with `about` set to that message's
   id), and say briefly if you can't.

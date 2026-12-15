@@ -1667,6 +1667,46 @@ mod tests {
     }
 
     #[test]
+    fn a_send_result_saved_by_an_earlier_release_loads_and_is_saved_again_as_it_was() {
+        let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
+        let now = crate::util::now_ms();
+        // As every release so far saved one: an address, a state and a note for each recipient.
+        const OLD: &str = concat!(
+            r#"{"ids":["01JA0000000000000000000001","01JA0000000000000000000002"],"recipients":["#,
+            r#"{"address":"alex/api","state":"queued","note":"queued: this agent only sees it when it checks its inbox"},"#,
+            r#"{"address":"alex/web","state":"refused","note":"refused: no session called alex/web on mbp"}]}"#
+        );
+        store.begin_send("old", "same", now).unwrap();
+        store.db.execute("UPDATE send_keys SET receipt=?1 WHERE key='old'", [OLD]).unwrap();
+        let (_, receipt, fresh) = store.begin_send("old", "same", now).unwrap();
+        let receipt = receipt.expect("the saved result");
+        assert!(!fresh);
+        assert_eq!(receipt.ids.len(), 2);
+        let states: Vec<_> = receipt.recipients.iter().map(|r| (r.address.as_str(), r.state.as_str())).collect();
+        assert_eq!(states, [("alex/api", "queued"), ("alex/web", "refused")]);
+        assert_eq!(receipt.recipients[1].note, "refused: no session called alex/web on mbp");
+        for r in &receipt.recipients {
+            assert_eq!((r.reason.as_deref(), r.retry_after_secs, r.sends_left), (None, None, None));
+        }
+        // Saved by this build with none of the loop guard's fields set, it is the same text.
+        let saved = |key: &str| -> String {
+            store.db.query_row("SELECT receipt FROM send_keys WHERE key=?1", [key], |r| r.get(0)).unwrap()
+        };
+        store.begin_send("new", "same", now).unwrap();
+        store.finish_send("new", &receipt).unwrap();
+        assert_eq!(saved("new"), OLD);
+        // With them set, they come back as saved.
+        let mut near = receipt.clone();
+        near.recipients[0].sends_left = Some(1);
+        near.recipients[1].reason = Some(crate::proto::LOOP_GUARD.into());
+        near.recipients[1].retry_after_secs = Some(431);
+        store.finish_send("new", &near).unwrap();
+        let (_, back, _) = store.begin_send("new", "same", now).unwrap();
+        assert_eq!(serde_json::to_value(back.unwrap()).unwrap(), serde_json::to_value(&near).unwrap());
+        assert!(saved("new").contains(r#""reason":"loop_guard","retry_after_secs":431"#));
+    }
+
+    #[test]
     fn discarded_queues_and_retention_do_not_remain_pending() {
         let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
         let now = crate::util::now_ms();
