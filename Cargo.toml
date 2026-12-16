@@ -34,6 +34,11 @@ toml_edit = "0.25"
 tracing-core = { version = "0.1", default-features = false, features = ["std"] }
 ulid = "3"
 
+# Hybrid post-quantum key exchange for peers and relays (`net::key_exchange`). Windows on Arm keeps iroh's ring for now:
+# aws-lc needs clang-cl on the machine that builds it there.
+[target.'cfg(not(all(windows, target_arch = "aarch64")))'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -46,6 +51,9 @@ tray-icon = { version = "0.27", default-features = false }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSEvent", "NSImage", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSCell", "NSRunningApplication"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSString", "NSRunLoop", "NSObjCRuntime"] }
+
+[dev-dependencies]
+noq = { version = "1.4", default-features = false }
 
 [profile.release]
 lto = true

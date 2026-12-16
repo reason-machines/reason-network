@@ -291,9 +291,10 @@ async fn endpoint(
     // n0's: none of its relays, no publishing or looking up addresses in its DNS; teammates are dialed through it.
     let builder = || -> Result<Builder> {
         let relay_mode = RelayMode::custom(relays.to_vec());
-        let mut b = if own { Endpoint::builder(presets::Minimal) } else { Endpoint::builder(presets::N0) }
-            .secret_key(key.clone())
-            .relay_mode(relay_mode);
+        let mut b =
+            key_exchange(if own { Endpoint::builder(presets::Minimal) } else { Endpoint::builder(presets::N0) })
+                .secret_key(key.clone())
+                .relay_mode(relay_mode);
         if let Some(at) = &at {
             b = b.proxy_url(at.clone().into());
         }
@@ -328,6 +329,19 @@ async fn endpoint(
         None => builder()?.bind().await?,
     };
     Ok(Bound { udp: UdpPort { port: udp_port(&endpoint), fixed: port, fell_back }, endpoint, proxy, at })
+}
+
+/// Every connection's key exchange, to teammates and relays alike: hybrid post-quantum (X25519MLKEM768) first, so
+/// traffic recorded now can't be read by a quantum computer later, with plain X25519 offered in the same hello for an
+/// earlier build or a relay without it (no extra round trip). iroh's presets pick ring, which has no ML-KEM.
+#[cfg(not(all(windows, target_arch = "aarch64")))]
+fn key_exchange(b: Builder) -> Builder {
+    b.crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn key_exchange(b: Builder) -> Builder {
+    b
 }
 
 /// `b`, on UDP `port` on IPv4, and IPv6 if `v6`, in place of a random port.
@@ -1443,6 +1457,49 @@ mod tests {
         assert!(e.contains("can't let itself in") && e.contains("ask an online teammate for a fresh link"), "{e}");
         assert!(!e.contains("made the invite"), "{e}");
         assert!(joined.unreachable);
+    }
+
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn connections_are_post_quantum_and_an_earlier_build_still_connects() {
+        use iroh::endpoint::presets;
+        use rustls::NamedGroup;
+        const TEST_ALPN: &[u8] = b"test/key-exchange";
+        let relay = Some("https://relay.example.com");
+        let ours = || async {
+            let e = bind(SecretKey::generate(), relay, false, None).await.unwrap().endpoint;
+            e.set_alpns(vec![TEST_ALPN.to_vec()]);
+            e
+        };
+        // What an earlier build binds: iroh's preset, with ring.
+        let earlier = || async {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap()
+        };
+        let group = |dialer: Endpoint, listener: Endpoint| async move {
+            let port = listener.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+            let addr = EndpointAddr::new(listener.id()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
+            let accepted = tokio::spawn(async move {
+                let conn = listener.accept().await.unwrap().await.unwrap();
+                let group = conn.handshake_data().unwrap().downcast::<noq::crypto::rustls::HandshakeData>().unwrap();
+                listener.close().await;
+                group.negotiated_key_exchange_group
+            });
+            let conn = dialer.connect(addr, TEST_ALPN).await.unwrap();
+            let dialed = conn.handshake_data().unwrap().downcast::<noq::crypto::rustls::HandshakeData>().unwrap();
+            conn.close(0u32.into(), b"");
+            dialer.close().await;
+            let accepted = accepted.await.unwrap();
+            assert_eq!(dialed.negotiated_key_exchange_group, accepted);
+            accepted.unwrap()
+        };
+        assert_eq!(group(ours().await, ours().await).await, NamedGroup::X25519MLKEM768);
+        assert_eq!(group(ours().await, earlier().await).await, NamedGroup::X25519);
+        assert_eq!(group(earlier().await, ours().await).await, NamedGroup::X25519);
     }
 
     #[tokio::test]
