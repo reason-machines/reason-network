@@ -1646,7 +1646,7 @@ fn agent_lines(agents: &[Agent], exe: &Path) -> Vec<String> {
 pub async fn doctor() -> Result<()> {
     let exe = exe()?;
     println!("reason-network {} at {}", env!("CARGO_PKG_VERSION"), crate::util::tilde(&exe.display().to_string()));
-    let link = Link::new(None);
+    let link = Link::existing();
     match link.call::<TeamInfo>(Request::Team).await {
         Ok(t) => {
             let online = t.machines.iter().filter(|m| !m.is_me && m.online).count();
@@ -1678,6 +1678,7 @@ pub async fn doctor() -> Result<()> {
             println!("✓ daemon running");
             println!("- not in a team yet: run `{CLI}`");
         }
+        Err(e) if crate::client::daemon_not_running(&e) => println!("- daemon not running; runtime health unavailable"),
         Err(e) => println!("✗ daemon: {}", crate::shown(&format!("{e:#}"))),
     }
     let cfg = crate::config::Config::load();
