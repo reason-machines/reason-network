@@ -1030,17 +1030,20 @@ impl Daemon {
             {
                 return Ok(("refused".into(), format!("no session called {} on {}", msg.to, self.machine)));
             }
-            // Files take room here: past the quota, the sender's machine keeps the message and tries again later.
+            // Text and files take room here: past the quota, the sender's machine keeps the message and tries again
+            // later.
             let bytes = files::size(&msg.files);
+            let (mut kept, mut from_sender) = (0, 0);
             if bytes > 0 {
-                let kept = g.store.files_kept().context(Unavailable)?;
-                let from_sender = g.store.files_kept_from(&sender).context(Unavailable)?;
-                if let Err(why) = g.quota.admit(&sender, bytes, kept, from_sender, Instant::now()) {
-                    return Ok((
-                        "retry".into(),
-                        format!("queued: {} can't take these files now ({why}); retrying later", self.machine),
-                    ));
-                }
+                kept = g.store.files_kept().context(Unavailable)?;
+                from_sender = g.store.files_kept_from(&sender).context(Unavailable)?;
+            }
+            if let Err(why) = g.quota.admit(&sender, msg.body.len(), bytes, kept, from_sender, Instant::now()) {
+                let what = if bytes > 0 { "these files" } else { "this message" };
+                return Ok((
+                    "retry".into(),
+                    format!("queued: {} can't take {what} now ({why}); retrying later", self.machine),
+                ));
             }
             if !g.loop_ok(&msg.from, &msg.to) {
                 return Ok(("refused".into(), LOOP_NOTE.into()));
@@ -3043,6 +3046,34 @@ mod tests {
         assert_eq!(state, "queued");
         let got = d.inner.lock().unwrap().store.unread(&to).unwrap();
         assert_eq!(got.iter().map(|m| m.body.len()).collect::<Vec<_>>(), [MAX_BODY]);
+    }
+
+    #[test]
+    fn a_teammates_text_counts_toward_what_this_machine_takes_from_them_in_an_hour() {
+        let (d, bob, to) = with_teammate();
+        let unread = || d.inner.lock().unwrap().store.unread(&to).unwrap().len();
+        // Bob has sent all but one full message of what this machine takes from him in an hour.
+        let left = files::QUOTA_SENDER_HOUR - MAX_BODY;
+        d.inner.lock().unwrap().quota.admit("bob", left, 0, 0, 0, Instant::now()).unwrap();
+        let (state, _) = d.receive(bob.public(), from_bob(&to, "x".repeat(MAX_BODY), Vec::new())).unwrap();
+        assert_eq!((state.as_str(), unread()), ("queued", 1));
+        // The next, however short, is not kept: bob's machine keeps it and tries again later, as with files.
+        let (state, note) = d.receive(bob.public(), from_bob(&to, "x".into(), Vec::new())).unwrap();
+        assert_eq!((state.as_str(), unread()), ("retry", 1), "{note}");
+        let machine = &d.machine;
+        assert_eq!(
+            note,
+            format!(
+                "queued: {machine} can't take this message now (it takes 20 MB an hour from bob at most); retrying later"
+            )
+        );
+        let file = Attachment { name: "a.md".into(), content: "x".into(), path: None };
+        let (state, note) = d.receive(bob.public(), from_bob(&to, "x".into(), vec![file])).unwrap();
+        assert_eq!((state.as_str(), unread()), ("retry", 1), "{note}");
+        assert!(
+            note.contains("can't take these files now (it takes 20 MB of files an hour from bob at most)"),
+            "{note}"
+        );
     }
 
     #[test]
