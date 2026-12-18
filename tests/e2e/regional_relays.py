@@ -1,6 +1,7 @@
-"""Reason's relay list: two machines homed on different regional relays still join and talk, and a team's own relay
-still wins over the list. Each machine gets its own signed list from a local server (REASON_NETWORK_RELAYS_URL, which
-debug builds honor), so alex knows only sfo1 and bea only fra1.
+"""Reason's relay list: two machines homed on different regional relays still join and talk, a machine that knows
+several keeps to one and still reaches teammates on the others, and a team's own relay still wins over the list. Each
+machine gets its own signed list from a local server (REASON_NETWORK_RELAYS_URL, which debug builds honor), so alex
+knows only sfo1 and bea only fra1.
 
     cargo build && env -u CLAUDE_CODE_MESSAGING_SOCKET python3 tests/e2e/regional_relays.py
 
@@ -15,8 +16,10 @@ BIN = os.environ.get("REASON_NETWORK_TEST_BIN", os.path.join(ROOT, "target", "de
 D = tempfile.mkdtemp(prefix="reason-network-relays-")
 FAKE_BIN = os.path.join(D, "bin")
 UNEXPECTED = os.path.join(D, "unexpected.log")
-# Who knows which relays; carl's team runs its own (sin1), which must win over his list (fra1).
-WHO = {"alex": ("laptop", ["sfo1"]), "bea": ("desk", ["fra1"]), "carl": ("box", ["fra1"])}
+# Who knows which relays; carl's team runs its own (sin1), which must win over his list (fra1). dana knows two and
+# keeps to one; bea and evan join after that, one of them on the relay she dropped.
+WHO = {"alex": ("laptop", ["sfo1"]), "bea": ("desk", ["fra1"]), "carl": ("box", ["fra1"]),
+       "dana": ("tower", ["sfo1", "fra1"]), "evan": ("pad", ["sfo1"])}
 LISTS = serve_relay_lists({w: regions for w, (_, regions) in WHO.items()})
 results = []
 
@@ -80,7 +83,15 @@ try:
     check("…and keeps the list he was served", os.path.exists(os.path.join(D, "alex", "relays.json")), os.listdir(os.path.join(D, "alex")))
     out = cli("alex", "link")
     check("alex is homed on sfo1, the only relay his list has", link_relays(out) == ["", RELAY["sfo1"] + "/"], out)
-    out = cli("bea", "join", re.search(r"https://\S+/join/#\S+", out).group(0), "--proof", proof("u_bea", "bea", ep["bea"]), "--no-setup")
+    link = re.search(r"https://\S+/join/#\S+", out).group(0)
+    out = cli("dana", "join", link, "--proof", proof("u_dana", "dana", ep["dana"]), "--no-setup")
+    check("dana, who knows sfo1 and fra1, joins", "Joined team regions as dana on tower." in out, out)
+    deadline = time.time() + 60
+    while not (kept := re.search(r"measuring relay (\S+) only", logged("dana"))) and time.time() < deadline:
+        time.sleep(1)
+    check("…and keeps to one of them once she has measured both",
+          kept is not None and kept.group(1) in (RELAY["sfo1"] + "/", RELAY["fra1"] + "/"), logged("dana")[-1500:])
+    out = cli("bea", "join", link, "--proof", proof("u_bea", "bea", ep["bea"]), "--no-setup")
     check("bea, who knows only fra1, joins through alex on sfo1", "Joined team regions as bea on desk." in out, out)
     out = until("bea", ["link"], lambda o: link_relays(o)[1] == RELAY["fra1"] + "/")
     check("bea is homed on fra1", link_relays(out) == ["", RELAY["fra1"] + "/"], out)
@@ -97,6 +108,24 @@ try:
     cli("bea", "send", "alex/t", "--from", "bea/t", "hello from fra1")
     out = cli("alex", "listen", "--as", "t", "--wait", "15")
     check("and back", "hello from fra1" in out, out)
+
+    # Whichever relay dana kept, bea or evan is on the other, and joined after she dropped it.
+    out = cli("evan", "join", link, "--proof", proof("u_evan", "evan", ep["evan"]), "--no-setup")
+    check("evan, who knows only sfo1, joins", "Joined team regions as evan on pad." in out, out)
+    cli("dana", "listen", "--as", "t", "--wait", "0")
+    cli("evan", "listen", "--as", "t", "--wait", "0")
+    for who, machine in (("bea", "desk"), ("evan", "pad")):
+        seen = rf"{who} \(verified\)\s+{machine}\s+(direct|relay)"
+        out = until("dana", ["team"], lambda o: re.search(seen, o))
+        check(f"dana sees {who} connected", re.search(seen, out) is not None, out)
+        out = until("dana", ["send", f"{who}/t", "--from", "dana/t", f"hello {who}"], lambda o: f"→ {who}/t" in o and "no session" not in o)
+        check(f"dana sends to {who}", f"→ {who}/t" in out, out)
+        out = cli(who, "listen", "--as", "t", "--wait", "15")
+        check("…who gets it", f"hello {who}" in out, out)
+        cli(who, "send", "dana/t", "--from", f"{who}/t", f"hello from {who}")
+        out = cli("dana", "listen", "--as", "t", "--wait", "15")
+        check("and back", f"hello from {who}" in out, out)
+    check("dana's relay connection never changed", "relay connection changed" not in logged("dana"), logged("dana")[-1500:])
 
     # A team's own relay wins: carl's list says fra1, his team says sin1.
     out = cli("carl", "init", "own", "--relay", RELAY["sin1"], "--proof", proof("u_carl", "carl", ep["carl"]), "--no-setup")

@@ -167,6 +167,8 @@ pub struct Net {
 /// How long a relay gets to answer one way (directly, or through the proxy) when the other way is still worth trying.
 const FIRST_WAY: Duration = Duration::from_secs(5);
 const OTHER_WAY: Duration = Duration::from_secs(10);
+/// How long this machine keeps to its home relay before it measures the others again.
+const HOME_ALONE: Duration = Duration::from_secs(30 * 60);
 
 /// The relays an endpoint uses: the team's own (`relay`), or the default ones (fetching the list on a first start).
 pub async fn relays_for(relay: Option<&str>) -> Result<Vec<RelayUrl>> {
@@ -503,6 +505,59 @@ async fn route_loop(net: Weak<Net>) {
     }
 }
 
+/// Keeps only the home relay in the endpoint's list once a report has measured it against another, and puts the rest
+/// back when the home relay's connection changes or after `HOME_ALONE`. iroh dials every listed relay anew for each
+/// net report (about every 25 s, n0-computer/iroh#4715), which is most of what an idle machine sends. The list is
+/// only what reports measure and pick a home from: a teammate on a relay off it is still dialed there.
+async fn home_loop(endpoint: Endpoint, relays: Vec<RelayUrl>) {
+    if relays.len() < 2 {
+        return;
+    }
+    let mut status = endpoint.home_relay_status();
+    let mut reports = endpoint.net_report();
+    let mut kept = None;
+    loop {
+        let home = loop {
+            let on = status.get().into_iter().find(|s| s.is_connected()).map(|s| s.url().clone());
+            let chosen = reports.get().is_some_and(|r| {
+                r.preferred_relay == on && r.relay_latency.iter().any(|(_, url, _)| Some(url) != on.as_ref())
+            });
+            if let Some(home) = on.filter(|_| chosen) {
+                break home;
+            }
+            tokio::select! {
+                r = status.updated() => if r.is_err() { return },
+                r = reports.updated() => if r.is_err() { return },
+                _ = endpoint.closed() => return,
+            }
+        };
+        let mut others = Vec::new();
+        for url in relays.iter().filter(|url| **url != home) {
+            if let Some(config) = endpoint.remove_relay(url).await {
+                others.push((url.clone(), config));
+            }
+        }
+        if kept.as_ref() != Some(&home) {
+            log(&format!("measuring relay {home} only"));
+            kept = Some(home);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(HOME_ALONE) => {}
+            r = status.updated() => {
+                if r.is_err() {
+                    return;
+                }
+                log("relay connection changed: measuring every relay again");
+                kept = None;
+            }
+            _ = endpoint.closed() => return,
+        }
+        for (url, config) in others {
+            endpoint.insert_relay(url, config).await;
+        }
+    }
+}
+
 /// Says in the log when this machine gets onto a relay, and when it can't or loses it, and why.
 async fn log_relay(endpoint: Endpoint) {
     let mut status = endpoint.home_relay_status();
@@ -818,6 +873,7 @@ impl Net {
         });
         tokio::spawn(log_relay(net.endpoint.clone()));
         tokio::spawn(route_loop(Arc::downgrade(&net)));
+        tokio::spawn(home_loop(net.endpoint.clone(), net.relays.clone()));
         tokio::spawn(net.clone().dial_loop());
         tokio::spawn(net.clone().presence_loop());
         net
