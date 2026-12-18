@@ -631,10 +631,10 @@ fn holds_ticket(word: &str) -> bool {
 /// Characters that show as nothing (Unicode's default-ignorable ones, a zero-width space or a direction mark among
 /// them), and a Markdown escape's `\`.
 fn unseen(c: char) -> bool {
-    matches!(c, '\\' | '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
-        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
-        | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{1BCA0}'..='\u{1BCA3}'
-        | '\u{E0000}'..='\u{E0FFF}')
+    util::hidden(c)
+        || matches!(c, '\\' | '\u{00AD}' | '\u{034F}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
+        | '\u{180B}'..='\u{180F}' | '\u{200C}'..='\u{200D}' | '\u{206A}'..='\u{206F}' | '\u{3164}'
+        | '\u{FE00}'..='\u{FE0F}' | '\u{FFA0}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{E0080}'..='\u{E0FFF}')
 }
 
 /// What a ticket starts with. The payload after it is shared with every peer (and earlier builds): never change it.

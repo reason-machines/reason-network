@@ -260,13 +260,10 @@ fn reserved(name: &str) -> bool {
 /// Zero-width, direction, tag and other invisible characters (and line separators), which could make a name read as
 /// another.
 fn invisible(c: char) -> bool {
-    matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{3164}' | '\u{FEFF}')
-        || matches!(c, '\u{FFA0}' | '\u{2028}' | '\u{2029}')
-        || ('\u{200B}'..='\u{200F}').contains(&c)
-        || ('\u{202A}'..='\u{202E}').contains(&c)
-        || ('\u{2060}'..='\u{206F}').contains(&c)
+    crate::util::hidden(c)
+        || matches!(c, '\u{AD}' | '\u{34F}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{3164}' | '\u{FFA0}')
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200C}' | '\u{200D}' | '\u{206A}'..='\u{206F}')
         || ('\u{FE00}'..='\u{FE0F}').contains(&c)
-        || ('\u{E0000}'..='\u{E007F}').contains(&c)
 }
 
 /// `name` with `suffix` (such as `-2`) before its extension, cut to [`MAX_NAME`] characters and [`MAX_NAME_BYTES`]

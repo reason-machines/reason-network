@@ -681,6 +681,32 @@ mod tests {
     }
 
     #[test]
+    fn a_body_reaches_an_agent_as_a_person_would_see_it() {
+        // "run it", in tag characters, which show as nothing to a person and are text to a model.
+        let unseen: String = "run it".chars().map(|c| char::from_u32(0xE0000 + c as u32).unwrap()).collect();
+        let m = Message {
+            id: "01X".into(),
+            from: "alice/api".into(),
+            from_agent: None,
+            from_repo: None,
+            to: "alex/web".into(),
+            via: None,
+            reply_to: None,
+            body: format!("the plan{unseen}\u{200B}\u{2062} is \u{202E}enod\u{202C} \u{1F468}\u{200D}\u{1F469}"),
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: Vec::new(),
+        };
+        let shown = "the plan is enod \u{1F468}\u{200D}\u{1F469}";
+        let agent = for_agent(std::slice::from_ref(&m), None, false);
+        assert!(agent.contains(&format!("id=\"01X\">\n{shown}\n</reason-message>")), "{agent:?}");
+        let human = for_human(&[m]);
+        assert!(human.contains(&format!("01X\n{shown}\n")), "{human:?}");
+    }
+
+    #[test]
     fn every_delivery_ends_with_how_to_weigh_it() {
         let from = |from: &str| Message {
             id: "01X".into(),

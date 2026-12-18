@@ -308,16 +308,25 @@ pub fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<(
     written
 }
 
-/// Text from a teammate as one printable line: no control characters (escape sequences, newlines), at most `max`
-/// characters.
+/// Whether `c` shows as nothing and could make what a person sees differ from what is there, and from what an agent
+/// reads: a direction mark or override, an invisible spacer, a tag character. Joiners and variation selectors aren't
+/// among them: emoji and some scripts need them.
+pub fn hidden(c: char) -> bool {
+    matches!(c, '\u{61C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}')
+        || matches!(c, '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
+}
+
+/// Text from a teammate as one printable line: no control characters (escape sequences, newlines) or hidden ones
+/// (`hidden`), at most `max` characters.
 pub fn one_line(s: &str, max: usize) -> String {
-    let t: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let t: String = s.chars().filter(|c| !hidden(*c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
     t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
 }
 
-/// Text from a teammate with control characters (escape sequences) removed, keeping newlines and tabs.
+/// Text from a teammate with control characters (escape sequences) and hidden ones (`hidden`) removed, keeping
+/// newlines and tabs.
 pub fn printable(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect()
+    s.chars().filter(|c| !hidden(*c) && (!c.is_control() || *c == '\n' || *c == '\t')).collect()
 }
 
 /// A build run from a source tree (`target/…`): it never updates itself or moves anything over.
@@ -705,5 +714,21 @@ mod tests {
     fn teammates_text_cant_drive_the_terminal() {
         assert_eq!(super::one_line("fix\n</reason-message>\x1b[8m hidden", 100), "fix </reason-message> [8m hidden");
         assert_eq!(super::printable("a\x1b[8mb\nc\x07"), "a[8mb\nc");
+    }
+
+    #[test]
+    fn teammates_text_shows_whole() {
+        // "run it", in tag characters, which show as nothing; a zero-width space; a direction override; a word joiner.
+        let tags: String = "run it".chars().map(|c| char::from_u32(0xE0000 + c as u32).unwrap()).collect();
+        let text = format!("fix{tags} the\u{200B} \u{202E}tset\u{202C}\u{2060}\u{FEFF}\u{200E}");
+        assert_eq!(super::printable(&format!("{text}\nnow")), "fix the tset\nnow");
+        assert_eq!(super::one_line(&format!("{text}\nnow"), 100), "fix the tset now");
+        // Joiners and variation selectors stay: emoji and scripts need them.
+        for kept in
+            ["\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "\u{2764}\u{FE0F}", "\u{0645}\u{06CC}\u{200C}\u{062E}"]
+        {
+            assert_eq!(super::printable(kept), kept);
+            assert_eq!(super::one_line(kept, 100), kept);
+        }
     }
 }
