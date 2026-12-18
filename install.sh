@@ -19,6 +19,18 @@ version="${REASON_NETWORK_VERSION:-latest}"
 
 say() { printf '%s\n' "$*"; }
 die() { say "reason-network install: $*" >&2; exit 1; }
+# Whether version $1 is later than $2, by their first three numbers, each as far as it is digits ("0.12.18-rc1" is 0,
+# 12 and 18; one that is left out is 0). In sh alone: not every machine has awk.
+later() {
+  a="$1." b="$2."
+  for i in 1 2 3; do
+    x="${a%%.*}" y="${b%%.*}"
+    a="${a#*.}" b="${b#*.}"
+    x="${x%%[!0-9]*}" y="${y%%[!0-9]*}"
+    [ "${x:-0}" -eq "${y:-0}" ] || { [ "${x:-0}" -gt "${y:-0}" ]; return; }
+  done
+  return 1
+}
 
 case "$(uname -s)" in
   Darwin) os=apple-darwin ;;
@@ -92,9 +104,7 @@ new="$("$tmp/reason-network" --version 2>/dev/null)" || die "the downloaded bina
 # An update takes only a later version than the one running: a release serving an older build (one with a hole fixed
 # since, say) doesn't get it put back.
 if [ -n "${REASON_NETWORK_NEWER_THAN:-}" ]; then
-  printf '%s\n' "${new##* }" "$REASON_NETWORK_NEWER_THAN" |
-    awk -F. '{ for (i = 1; i <= 3; i++) v[NR, i] = $i + 0 }
-      END { for (i = 1; i <= 3; i++) if (v[1, i] != v[2, i]) exit !(v[1, i] > v[2, i]); exit 1 }' ||
+  later "${new##* }" "$REASON_NETWORK_NEWER_THAN" ||
     die "the release is ${new##* }, which is not newer than $REASON_NETWORK_NEWER_THAN; keeping that one"
 fi
 mkdir -p "$bin_dir"

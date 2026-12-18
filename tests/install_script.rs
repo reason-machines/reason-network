@@ -58,6 +58,8 @@ case "$*" in
 esac
 echo "TeamIdentifier=${t:-not set}" >&2"#,
     );
+    // Not every machine has awk (a small container, say): an install needs none.
+    script(&fake.join("awk"), "exit 127");
     engine(&bin.join("reason-network"), "1.0.0", old, "");
     let ran = root.join("ran");
     let first = format!("{}echo ran >> '{}'", if release.changed { "# changed\n" } else { "" }, ran.display());
@@ -159,6 +161,11 @@ fn an_update_installs_only_a_later_version() {
     // It is run to ask its version, and not installed.
     assert_eq!(running("same", "1.0.1", "1.0.1"), (false, true, "reason-network 1.0.0".into()));
     assert_eq!(running("older", "0.9.9", "1.0.0"), (false, true, "reason-network 1.0.0".into()));
+    // By the numbers alone: what follows them makes a version neither later nor earlier, and a number left out is 0.
+    assert_eq!(running("later-rc", "1.0.2-rc1", "1.0.1"), (true, true, "reason-network 1.0.2-rc1".into()));
+    assert_eq!(running("same-rc", "1.0.1-rc1", "1.0.1"), (false, true, "reason-network 1.0.0".into()));
+    assert_eq!(running("same-short", "1.1", "1.1.0"), (false, true, "reason-network 1.0.0".into()));
+    assert_eq!(running("later-short", "1.1", "1.0.9"), (true, true, "reason-network 1.1".into()));
     // On a signed install an older build is still only run if the team signed it.
     let other = Release { team: Some(TEAM2), version: Some("0.9.9"), newer_than: Some("1.0.0"), ..Default::default() };
     assert_eq!(install("older-other-team", Some(TEAM1), other), refused());

@@ -43,8 +43,8 @@ async fn update() -> Result<Option<String>> {
     let exe = dir.join(format!("{}{}", crate::AGENT_NAME, std::env::consts::EXE_SUFFIX));
     let waiting = crate::migrate::waiting(&exe);
     let mut cmd = crate::util::no_window(tokio::process::Command::from(crate::installer(&dir)));
-    // install.sh then leaves this binary in place unless the release's is newer. (`upgrade`, run by hand, may put the
-    // same version back.)
+    // The install script then leaves this binary in place unless the release's is newer. (`upgrade`, run by hand,
+    // may put the same version back.)
     cmd.env("REASON_NETWORK_NEWER_THAN", env!("CARGO_PKG_VERSION"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -74,8 +74,8 @@ async fn update() -> Result<Option<String>> {
     if waiting {
         crate::migrate::keep_waiting_copy(&exe);
     }
-    // Restart only on a binary that really is newer (a release tagged without bumping its version must not loop;
-    // install.ps1 doesn't look at the version before it installs).
+    // Restart only on a binary that really is newer: the install script refused any other, and should one be there
+    // all the same, a release tagged without bumping its version must not loop.
     let installed =
         crate::util::no_window(tokio::process::Command::new(&exe)).arg("--version").kill_on_drop(true).output();
     let installed = tokio::time::timeout(Duration::from_secs(30), installed).await??;
