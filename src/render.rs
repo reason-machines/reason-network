@@ -250,10 +250,19 @@ pub fn udp_port(u: &crate::proto::UdpPort) -> String {
     }
 }
 
+/// What a teammate's machine said of a message (the note it answers one with, which it words itself), to show next
+/// to who said it: on one line, at most `max` characters, in quotes it can't close, opening no frame. Nothing in it
+/// then reads as Reason Network's words, or the user's. None when it said nothing.
+pub fn quoted(words: &str, max: usize) -> Option<String> {
+    let line = defang(&util::one_line(words, max)).replace('"', "'");
+    (!line.is_empty()).then(|| format!("\"{line}\""))
+}
+
 pub fn send_result(r: &SendResult) -> String {
     let mut out = String::new();
     for rc in &r.recipients {
-        let _ = writeln!(out, "→ {}: {}", rc.address, util::one_line(&rc.note, 300));
+        // Room for another machine's note (300 characters), its quotes and its name.
+        let _ = writeln!(out, "→ {}: {}", rc.address, util::one_line(&rc.note, 400));
     }
     if let [id] = r.ids.as_slice() {
         let _ = writeln!(out, "message id {id}");

@@ -1810,10 +1810,9 @@ mod tests {
         });
         assert_eq!(told.iter().map(|(id, _)| id.as_deref()).collect::<Vec<_>>(), [Some("01LATE"), Some("01GAVEUP")]);
         // Each with what the other machine said.
-        assert!(
-            told.iter()
-                .all(|(_, body)| body.ends_with(". The machine it was for refused it: no session called sven/web"))
-        );
+        assert!(told.iter().all(|(_, body)| {
+            body.ends_with(". The machine it was for refused it, saying: \"no session called sven/web\"")
+        }));
         net.shutdown().await;
     }
 
