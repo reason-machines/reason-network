@@ -2644,7 +2644,8 @@ mod tests {
         assert_eq!(got[0].from, "bob/terminal@xps");
         let text = render::for_agent(&got, Some("codex"), false);
         assert!(
-            text.contains("From bob, typed in a terminal.") && text.contains("send_message) to \"bob/terminal@xps\""),
+            text.contains("From bob, typed in a terminal, not by your user: ")
+                && text.contains("send_message) to \"bob/terminal@xps\""),
             "{text}"
         );
         // Asked the other way: a message to `bob/terminal` names it in its receipt as Bob's answer will show here, so a
