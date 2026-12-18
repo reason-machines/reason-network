@@ -89,19 +89,36 @@ pub fn install_lines(args: &str) -> [String; 2] {
     ]
 }
 
-/// The install script, run without questions, installing into `dir`.
+/// The install script this build shipped with, run without questions, installing into `dir`. Never one from the
+/// download: an update runs nothing from the release until the script has checked the archive's checksum (and, on a
+/// Mac with a signed install, its signature).
 pub fn installer(dir: &std::path::Path) -> std::process::Command {
-    let base = format!("https://github.com/{REPO}/releases/latest/download");
     let mut cmd;
     if cfg!(windows) {
         cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &format!("irm {base}/install.ps1 | iex")]);
+        cmd.args(powershell_args());
     } else {
         cmd = std::process::Command::new("sh");
-        cmd.arg("-c").arg(format!("s=\"$(curl -fsSL {base}/install.sh)\" && printf '%s\\n' \"$s\" | sh"));
+        cmd.arg("-c").arg(include_str!("../install.sh")).arg("install.sh");
     }
     cmd.env("REASON_NETWORK_BIN_DIR", dir).env("REASON_NETWORK_NO_PROMPT", "1");
     cmd
+}
+
+/// What PowerShell is given to run install.ps1: as -EncodedCommand (UTF-16LE, base64), so there is no quoting to get
+/// wrong and no execution policy as for a script file. Text output, or PowerShell writes errors as CLIXML when its
+/// output is captured.
+fn powershell_args() -> [String; 6] {
+    let script: Vec<u8> = include_str!("../install.ps1").encode_utf16().flat_map(u16::to_le_bytes).collect();
+    [
+        "-NoProfile",
+        "-NonInteractive",
+        "-OutputFormat",
+        "Text",
+        "-EncodedCommand",
+        &data_encoding::BASE64.encode(&script),
+    ]
+    .map(String::from)
 }
 
 /// The team link: Reason Network's join page, carrying the `ticket`.
@@ -866,6 +883,81 @@ pub async fn stop_daemon() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn stand_in(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `installer` over a 1.0.0, with a release of 1.0.1 behind a stand-in `curl` that notes each address asked for.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_runs_the_install_script_it_shipped_with_and_no_build_whose_checksum_is_wrong() {
+        use std::process::Command;
+        for right_sum in [true, false] {
+            let root = std::env::temp_dir().join(format!("reason-network-update-{}", ulid::Ulid::generate()));
+            let (fake, release, bin) = (root.join("fake"), root.join("release"), root.join("bin"));
+            for d in [&fake, &release, &bin] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            let (asked, ran) = (root.join("asked"), root.join("ran"));
+            let curl = format!(
+                r##"for a; do case "$a" in *://*) url="$a" ;; esac; done
+echo "$url" >> '{}'
+while [ $# -gt 1 ]; do [ "$1" = -o ] && out="$2"; shift; done
+case "$url" in *.tar.gz) cp '{release}/archive' "$out" ;; *.tar.gz.sha256) cp '{release}/sum' "$out" ;; *) exit 22 ;; esac"##,
+                asked.display(),
+                release = release.display()
+            );
+            stand_in(&fake.join("curl"), &curl);
+            stand_in(&bin.join("reason-network"), "echo 'reason-network 1.0.0'");
+            stand_in(
+                &release.join("reason-network"),
+                &format!("echo ran >> '{}'\necho 'reason-network 1.0.1'", ran.display()),
+            );
+            let pack = "tar -czf archive reason-network && rm reason-network && \
+                        { shasum -a 256 archive 2>/dev/null || sha256sum archive; } > sum";
+            assert!(Command::new("sh").arg("-c").arg(pack).current_dir(&release).status().unwrap().success());
+            if !right_sum {
+                std::fs::write(release.join("sum"), "0".repeat(64)).unwrap();
+            }
+            let out = installer(&bin)
+                .env("PATH", format!("{}:{}", fake.display(), std::env::var("PATH").unwrap()))
+                .env("HOME", &root)
+                .env("REASON_NETWORK_DOWNLOAD_BASE", "https://release.test")
+                .env_remove("REASON_NETWORK_NEWER_THAN")
+                .output()
+                .unwrap();
+            let asked = std::fs::read_to_string(&asked).unwrap_or_default();
+            let ran = ran.exists();
+            let left = Command::new(bin.join("reason-network")).output().unwrap();
+            let (left, said) = (String::from_utf8_lossy(&left.stdout), String::from_utf8_lossy(&out.stderr));
+            std::fs::remove_dir_all(&root).ok();
+            // Only the archive and its checksum are downloaded: no install script, which would run unchecked.
+            assert_eq!(asked.lines().count(), 2, "{asked}{said}");
+            assert!(asked.lines().all(|url| url.contains("/reason-network-") && !url.contains("install")), "{asked}");
+            if right_sum {
+                assert!(out.status.success(), "{said}");
+                assert_eq!(left.trim(), "reason-network 1.0.1");
+            } else {
+                assert!(!out.status.success());
+                assert!(said.contains("checksum mismatch; not installing"), "{said}");
+                assert!(!ran, "a build whose checksum is wrong is never run");
+                assert_eq!(left.trim(), "reason-network 1.0.0");
+            }
+        }
+    }
+
+    #[test]
+    fn the_windows_update_fits_on_a_command_line() {
+        // Windows runs no command line over 32,767 characters, and install.ps1 goes on it whole, as 8 characters for
+        // every 3 of its own: grown too long it must fail here, not every Windows install's updates. powershell.exe's
+        // own path may take 260 of them.
+        let line = 260 + powershell_args().iter().map(|a| a.len() + 1).sum::<usize>();
+        assert!(line < 32_767, "install.ps1 makes a command line of {line} characters");
+    }
 
     #[test]
     fn in_a_folder_that_is_off_the_terminal_goes_by_no_folder_and_an_agents_shell_gets_nothing() {

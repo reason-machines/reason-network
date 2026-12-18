@@ -9,7 +9,8 @@
 #   curl -fsSL <this url> | sh -s -- init <team> --as <name>     install and start a team, non-interactive
 #
 # Environment: REASON_NETWORK_BIN_DIR (default ~/.local/bin), REASON_NETWORK_VERSION (a tag like v0.10.4; default latest), REASON_NETWORK_REPO,
-# REASON_NETWORK_DOWNLOAD_BASE (a mirror serving the release files), REASON_NETWORK_NO_PROMPT (never ask anything: updates).
+# REASON_NETWORK_DOWNLOAD_BASE (a mirror serving the release files), REASON_NETWORK_NO_PROMPT (never ask anything: updates),
+# REASON_NETWORK_NEWER_THAN (the version that is running: install only a later one, as the daemon's own updates do).
 set -eu
 
 repo="${REASON_NETWORK_REPO:-reason-machines/reason-network}"
@@ -72,18 +73,27 @@ fi
 # As whoever runs this owns it, not as the archive says (releases up to v0.12.3 say 1001): as root, tar otherwise gives it
 # to that owner, which a restricted root (in a user namespace) can't.
 tar --no-same-owner -xzf "$tmp/reason-network.tar.gz" -C "$tmp"
-"$tmp/reason-network" --version >/dev/null 2>&1 || die "the downloaded binary doesn't run here; not installing"
 # macOS knows a program by its code signature when it asks whether it may reach the local network. A build signed by
 # a developer team keeps that answer across updates; an unsigned one is a new program every time. So a signed
-# reason-network is only ever replaced by one its team signed.
-team() { codesign -dv "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p'; }
+# reason-network is only ever replaced by one its team signed, and no other build is run at all: the signature is
+# verified (the team's name on a build changed since it was signed, or signed by anyone else, proves nothing).
 if [ "$os" = apple-darwin ] && [ -e "$bin_dir/reason-network" ] && command -v codesign >/dev/null 2>&1; then
-  have="$(team "$bin_dir/reason-network")"
+  have="$(codesign -dv "$bin_dir/reason-network" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
   case "$have" in
     "" | "not set") ;;
-    *) [ "$(team "$tmp/reason-network")" = "$have" ] ||
+    *) codesign --verify --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$have\"" \
+         "$tmp/reason-network" 2>/dev/null ||
          die "this build isn't signed by $have, as the installed one is; keeping that one (try again later)" ;;
   esac
+fi
+new="$("$tmp/reason-network" --version 2>/dev/null)" || die "the downloaded binary doesn't run here; not installing"
+# An update takes only a later version than the one running: a release serving an older build (one with a hole fixed
+# since, say) doesn't get it put back.
+if [ -n "${REASON_NETWORK_NEWER_THAN:-}" ]; then
+  printf '%s\n' "${new##* }" "$REASON_NETWORK_NEWER_THAN" |
+    awk -F. '{ for (i = 1; i <= 3; i++) v[NR, i] = $i + 0 }
+      END { for (i = 1; i <= 3; i++) if (v[1, i] != v[2, i]) exit !(v[1, i] > v[2, i]); exit 1 }' ||
+    die "the release is ${new##* }, which is not newer than $REASON_NETWORK_NEWER_THAN; keeping that one"
 fi
 mkdir -p "$bin_dir"
 # A new file moved into place: whatever runs the old one (a hook, an agent's tools) never sees a half-written binary.
