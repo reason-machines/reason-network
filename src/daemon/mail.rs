@@ -976,7 +976,12 @@ impl Daemon {
         if policy == Policy::Refuse {
             return Ok(("refused".into(), format!("{} doesn't accept messages from {sender}", self.person)));
         }
-        if !self.allow(&peer) {
+        // One that is here already (sent again: word that it was taken hasn't reached its sender) takes none of what
+        // its sender may send in a minute, or the same ones sent over and over would leave no room for a new one. It
+        // is answered as taken, below. (To a session: a pop-up is shown each time it comes.)
+        let here =
+            msg.to.contains('/') && self.inner.lock().unwrap().store.message(&msg.id).context(Unavailable)?.is_some();
+        if !here && !self.allow(&peer) {
             return Ok((
                 "retry".into(),
                 format!("queued: {} is receiving a lot right now; retrying shortly", self.machine),
@@ -3080,6 +3085,30 @@ mod tests {
         assert_eq!(state, "queued");
         let got = d.inner.lock().unwrap().store.unread(&to).unwrap();
         assert_eq!(got.iter().map(|m| m.body.len()).collect::<Vec<_>>(), [MAX_BODY]);
+    }
+
+    #[test]
+    fn a_message_sent_again_takes_none_of_what_its_sender_may_send_in_a_minute() {
+        let (d, bob, to) = with_teammate();
+        let unread = || d.inner.lock().unwrap().store.unread(&to).unwrap().len();
+        // Bob's machine sends its outbox, and again before word that this one took the messages has reached it (as
+        // one on a build up to v0.12.17 does every 30 seconds): they are here already, and answered as taken.
+        // (Typed in his terminal: so many from an agent would be taken for a loop.)
+        let typed = |body: &str| Message { from: "bob/terminal".into(), ..from_bob(&to, body.into(), Vec::new()) };
+        let outbox: Vec<Message> = (0..RATE_LIMIT - 1).map(|n| typed(&n.to_string())).collect();
+        for _ in 0..3 {
+            for msg in &outbox {
+                assert_eq!(d.receive(bob.public(), msg.clone()).unwrap().0, "queued");
+            }
+        }
+        assert_eq!(unread(), RATE_LIMIT - 1);
+        // A new message in that minute is still taken (before: the ones sent again had used the minute up), the one
+        // after it is one too many, and a message here already is answered as taken all the same.
+        assert_eq!(d.receive(bob.public(), typed("new")).unwrap().0, "queued");
+        let (state, note) = d.receive(bob.public(), typed("one more")).unwrap();
+        assert_eq!(state, "retry", "{note}");
+        assert_eq!(d.receive(bob.public(), outbox[0].clone()).unwrap(), ("queued".into(), "already delivered".into()));
+        assert_eq!(unread(), RATE_LIMIT);
     }
 
     #[test]
