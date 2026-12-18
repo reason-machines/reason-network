@@ -168,9 +168,11 @@ pub struct Net {
 /// How long a relay gets to answer one way (directly, or through the proxy) when the other way is still worth trying.
 const FIRST_WAY: Duration = Duration::from_secs(5);
 const OTHER_WAY: Duration = Duration::from_secs(10);
-/// How long this machine keeps to its home relay before it measures the others again, and how long it keeps them all
-/// once that relay stopped answering over UDP.
+/// How long this machine keeps to its home relay before it measures the others again.
 const HOME_ALONE: Duration = Duration::from_secs(30 * 60);
+/// How long it keeps them all once the home relay stopped answering over UDP: short, as a machine that wakes up is
+/// often without UDP for a moment, and long enough that UDP which comes and goes doesn't fill the log.
+const NO_UDP_HOLD: Duration = Duration::from_secs(5 * 60);
 const NO_UDP: &str = "no answer from the relay over UDP";
 
 /// The relays an endpoint uses: the team's own (`relay`), or the default ones (fetching the list on a first start).
@@ -590,7 +592,7 @@ async fn home_loop(endpoint: Endpoint, relays: Vec<RelayUrl>, whose: &'static st
         // UDP that comes and goes would have the others dropped and put back at every report: they stay a while.
         if why == Some(NO_UDP) {
             tokio::select! {
-                _ = tokio::time::sleep(HOME_ALONE) => {}
+                _ = tokio::time::sleep(NO_UDP_HOLD) => {}
                 _ = endpoint.closed() => return,
             }
         }
