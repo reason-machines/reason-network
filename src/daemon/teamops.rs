@@ -774,7 +774,7 @@ mod tests {
         assert_eq!(d.ticket(&merged, secret.clone()).relay, None);
         let shown = crate::render::team(&d.team_info().unwrap());
         let first = "team acme · relay: Reason's (the default), as the team's own \
-                     (\"x ]52;c;aGk= team other · relay: https://evil.example\") is not an http(s) address\n";
+                     (\"x ]52;c;aGk= team other · relay: https://evil.example\") is not a relay address\n";
         assert!(shown.starts_with(first), "{shown:?}");
         assert!(!shown.contains(|c: char| c.is_control() && c != '\n'), "{shown:?}");
         // One that is an address is used as before.
@@ -785,8 +785,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_an_http_address_is_taken_as_a_relay() {
-        for bad in ["x", "ftp://relay.example.com", "relay.example.com", "javascript:alert(1)", ""] {
+    async fn only_an_address_is_taken_as_a_relay() {
+        for bad in ["x", "relay.example.com", ""] {
             let e = net::relays_for(Some(bad)).await.unwrap_err().to_string();
             assert!(e.starts_with("not a relay url: "), "{bad}: {e}");
         }

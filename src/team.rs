@@ -539,9 +539,9 @@ impl TeamState {
     }
 }
 
-/// `url` as a relay's address, if it is one: an http(s) address, as `relay` takes.
+/// `url` as a relay's address, if it is one: what `relay` takes.
 pub fn relay_url(url: &str) -> Option<RelayUrl> {
-    url.parse::<RelayUrl>().ok().filter(|u| matches!(u.scheme(), "http" | "https"))
+    url.parse::<RelayUrl>().ok()
 }
 
 /// Whether `secret` can go in a link (see `Ticket::encode`): 16 bytes, in hex. The team link's is signed by a

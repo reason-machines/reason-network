@@ -224,7 +224,7 @@ pub fn relay(own: Option<&str>) -> String {
         None => default_relays(),
         Some(r) if crate::team::relay_url(r).is_some() => util::one_line(r, 200),
         Some(r) => {
-            format!("{}, as the team's own (\"{}\") is not an http(s) address", default_relays(), util::one_line(r, 80))
+            format!("{}, as the team's own (\"{}\") is not a relay address", default_relays(), util::one_line(r, 80))
         }
     }
 }
