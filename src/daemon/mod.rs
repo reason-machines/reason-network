@@ -229,20 +229,27 @@ pub fn load_key() -> Result<SecretKey> {
 
 /// The key in `path`; a new one, kept there, only when there is no such file yet. A file that is there but can't be
 /// read (held by a scanner for a moment, a permission) is an error and is left as it is: a new key in its place would
-/// make this a different machine, one that no team knows.
+/// make this a different machine, one that no team knows. The key is its owner's alone to read (mode 0600; on Windows,
+/// as the profile folder it is in): from the moment it is made, and one found readable by others is made so.
 fn load_key_at(path: &std::path::Path) -> Result<SecretKey> {
     match std::fs::read(path) {
         Ok(bytes) => {
             let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| anyhow!("{} is corrupt", path.display()))?;
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(path)?) & 0o077 != 0 {
+                util::chmod(path, 0o600)?;
+            }
             return Ok(SecretKey::from_bytes(&arr));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(anyhow!("can't read {}: {e}", path.display())),
     }
     let key = SecretKey::generate();
-    std::fs::write(path, key.to_bytes())?;
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
     #[cfg(unix)]
-    util::chmod(path, 0o600)?;
+    std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+    std::io::Write::write_all(&mut new.open(path)?, &key.to_bytes())?;
     Ok(key)
 }
 
@@ -662,6 +669,27 @@ mod tests {
         std::fs::write(&path, b"short").unwrap();
         assert!(load_key_at(&path).unwrap_err().to_string().contains("is corrupt"));
         assert_eq!(std::fs::read(&path).unwrap(), b"short");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A key made by an earlier build, or copied here, may be readable by others on this computer.
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_key_is_only_its_owners_new_or_from_before() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir();
+        let path = dir.join("machine.key");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let key = load_key_at(&path).unwrap();
+        assert_eq!(mode(), 0o600);
+        util::chmod(&path, 0o644).unwrap();
+        assert_eq!(load_key_at(&path).unwrap().to_bytes(), key.to_bytes());
+        assert_eq!(mode(), 0o600);
+        // A file that is no key is left as it is found.
+        std::fs::write(&path, b"short").unwrap();
+        util::chmod(&path, 0o644).unwrap();
+        assert!(load_key_at(&path).is_err());
+        assert_eq!(mode(), 0o644);
         std::fs::remove_dir_all(&dir).ok();
     }
 
