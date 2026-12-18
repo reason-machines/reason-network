@@ -79,9 +79,11 @@ tar --no-same-owner -xzf "$tmp/reason-network.tar.gz" -C "$tmp"
 # verified (the team's name on a build changed since it was signed, or signed by anyone else, proves nothing).
 if [ "$os" = apple-darwin ] && [ -e "$bin_dir/reason-network" ] && command -v codesign >/dev/null 2>&1; then
   have="$(codesign -dv "$bin_dir/reason-network" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+  # A team's id is ten capitals and digits. Anything else there (an unsigned build's "not set" too) names no team, and
+  # is put into no requirement, where it could say something of its own.
   case "$have" in
-    "" | "not set") ;;
-    *) codesign --verify --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$have\"" \
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789]*) ;;
+    ??????????) codesign --verify --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$have\"" \
          "$tmp/reason-network" 2>/dev/null ||
          die "this build isn't signed by $have, as the installed one is; keeping that one (try again later)" ;;
   esac

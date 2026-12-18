@@ -7,6 +7,10 @@
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
+/// Two developer teams, by their ids as Apple gives them out: ten capitals and digits.
+const TEAM1: &str = "TEAM000001";
+const TEAM2: &str = "TEAM000002";
+
 fn script(path: &Path, body: &str) {
     fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -103,28 +107,45 @@ fn refused() -> (bool, bool, String) {
 
 #[test]
 fn a_signed_install_takes_only_its_teams_builds_and_runs_no_other() {
-    assert_eq!(update("same-team", Some("TEAM1"), Some("TEAM1")), installed());
-    assert_eq!(update("unsigned", Some("TEAM1"), None), refused());
-    assert_eq!(update("other-team", Some("TEAM1"), Some("TEAM2")), refused());
+    assert_eq!(update("same-team", Some(TEAM1), Some(TEAM1)), installed());
+    assert_eq!(update("unsigned", Some(TEAM1), None), refused());
+    assert_eq!(update("other-team", Some(TEAM1), Some(TEAM2)), refused());
 }
 
 #[test]
 fn a_build_changed_after_its_team_signed_it_is_not_that_teams_build() {
-    let changed = Release { team: Some("TEAM1"), changed: true, ..Default::default() };
-    assert_eq!(install("changed", Some("TEAM1"), changed), refused());
+    let changed = Release { team: Some(TEAM1), changed: true, ..Default::default() };
+    assert_eq!(install("changed", Some(TEAM1), changed), refused());
 }
 
 #[test]
 fn an_unsigned_install_takes_any_build() {
     assert_eq!(update("was-unsigned", None, None), installed());
-    assert_eq!(update("now-signed", None, Some("TEAM1")), installed());
+    assert_eq!(update("now-signed", None, Some(TEAM1)), installed());
+}
+
+/// What the installed build's signature gives as its team goes into what the new build's signature must meet. Text
+/// that is no team id could say something else there (`" or …`): it names no team, and the install is as an unsigned
+/// one.
+#[test]
+fn an_install_whose_team_is_no_team_id_is_taken_as_unsigned() {
+    for (name, odd) in [
+        ("quoted", "TEAM000001\" or anchor apple or \"x"),
+        ("short", "TEAM1"),
+        ("long", "TEAM0000011"),
+        ("small", "team000001"),
+        ("spaced", "TEAM 00001"),
+    ] {
+        assert_eq!(update(&format!("odd-{name}"), Some(odd), None), installed(), "{odd}");
+        assert_eq!(update(&format!("odd-{name}-signed"), Some(odd), Some(TEAM1)), installed(), "{odd}");
+    }
 }
 
 #[test]
 fn a_build_whose_checksum_is_wrong_is_never_run() {
     assert_eq!(install("wrong-sum", None, Release { wrong_sum: true, ..Default::default() }), refused());
-    let signed = Release { team: Some("TEAM1"), wrong_sum: true, ..Default::default() };
-    assert_eq!(install("wrong-sum-signed", Some("TEAM1"), signed), refused());
+    let signed = Release { team: Some(TEAM1), wrong_sum: true, ..Default::default() };
+    assert_eq!(install("wrong-sum-signed", Some(TEAM1), signed), refused());
 }
 
 #[test]
@@ -139,7 +160,6 @@ fn an_update_installs_only_a_later_version() {
     assert_eq!(running("same", "1.0.1", "1.0.1"), (false, true, "reason-network 1.0.0".into()));
     assert_eq!(running("older", "0.9.9", "1.0.0"), (false, true, "reason-network 1.0.0".into()));
     // On a signed install an older build is still only run if the team signed it.
-    let other =
-        Release { team: Some("TEAM2"), version: Some("0.9.9"), newer_than: Some("1.0.0"), ..Default::default() };
-    assert_eq!(install("older-other-team", Some("TEAM1"), other), refused());
+    let other = Release { team: Some(TEAM2), version: Some("0.9.9"), newer_than: Some("1.0.0"), ..Default::default() };
+    assert_eq!(install("older-other-team", Some(TEAM1), other), refused());
 }
