@@ -90,7 +90,7 @@ impl Daemon {
     async fn start_net_now(self: &Arc<Self>) -> Result<()> {
         let team = self.team_state().ok_or_else(|| anyhow!("not in a team"))?;
         self.stop_net_now().await;
-        let relay = team.meta.body.relay.as_deref();
+        let relay = team.relay();
         let endpoint = net::bind(self.key.clone(), relay, self.cfg.lan(), self.cfg.port()).await?;
         // Last known presence of each machine, so `who --all` shows offline teammates after a restart.
         let mut remote = HashMap::new();
@@ -164,7 +164,7 @@ impl Daemon {
         let (state, removed, gone, relay_changed) = {
             let mut g = self.inner.lock().unwrap();
             let Some(team) = g.team.as_mut() else { return };
-            let relay = team.meta.body.relay.clone();
+            let relay = team.relay().map(str::to_string);
             let before: HashSet<EndpointId> = team.active().map(|m| m.endpoint).collect();
             match team.merge(other) {
                 Ok(true) => {}
@@ -173,7 +173,7 @@ impl Daemon {
             }
             let after: HashSet<EndpointId> = team.active().map(|m| m.endpoint).collect();
             let state = team.clone();
-            let relay_changed = state.meta.body.relay != relay;
+            let relay_changed = state.relay() != relay.as_deref();
             let gone = !after.contains(&me);
             // Removed: what came with the news (a team link that replaced the one this machine knew, from a teammate
             // on an older build) is never written here, not even to the database's log.
@@ -458,12 +458,12 @@ impl Daemon {
             let ticket = self.ticket(team, secret);
             let state = team.clone();
             self.save_team(&g)?;
-            if state.meta.body.relay.is_none() {
+            if state.relay().is_none() {
                 g.store.set(&format!("code:{code}"), &expires.to_string())?;
             }
             (state, ticket)
         };
-        let relay = state.meta.body.relay.clone();
+        let relay = state.relay().map(str::to_string);
         net.broadcast(&Wire::State { state: Box::new(state) });
         // Finding the machine behind a code takes n0's address lookup: a team with its own relay gets the long form.
         if relay.is_some() {
@@ -486,7 +486,7 @@ impl Daemon {
             team: team.id.clone(),
             name: team.name().into(),
             secret,
-            relay: team.meta.body.relay.clone(),
+            relay: team.relay().map(str::to_string),
             hint_relay: here.as_ref().and_then(|a| a.relay_urls().next().map(|u| u.to_string())),
             // Private addresses are what helps (same LAN, no internet); public ones are found anyway.
             hint_ips: here.map(|a| a.ip_addrs().filter(|s| is_private(s.ip())).copied().collect()).unwrap_or_default(),
@@ -513,6 +513,11 @@ impl Daemon {
             net.broadcast(&Wire::State { state: Box::new(state.clone()) });
         }
         let secret = state.link_secret().expect("just made").to_string();
+        if !team::fits_a_link(&secret) {
+            bail!(
+                "the team's link is damaged (a machine in the team saved one that is no link): run `{CLI} link --new`"
+            );
+        }
         let ticket = self.ticket(&state, secret).encode();
         Ok(LinkInfo { team: state.whole_name(), url: crate::join_url(&ticket), ticket })
     }
@@ -738,5 +743,70 @@ mod tests {
         assert!(sign_in_needs_a_link(&code.replace('-', " "), Some("jws")).is_err());
         assert!(sign_in_needs_a_link(&code, None).is_ok(), "codes still work without signing in");
         assert!(sign_in_needs_a_link("https://reasonmachines.com/network/join/#rn1-AAAA", Some("jws")).is_ok());
+    }
+
+    /// A daemon in a team of its own.
+    fn in_a_team() -> (Arc<Daemon>, TeamState) {
+        let cfg = Config { person: Some("alex".into()), ..Default::default() };
+        let d = Arc::new(super::super::test_daemon(cfg));
+        let team = TeamState::found("acme", &d.person, &d.machine, &d.key);
+        d.inner.lock().unwrap().team = Some(team.clone());
+        (d, team)
+    }
+
+    #[tokio::test]
+    async fn a_relay_setting_that_is_no_address_is_kept_shown_in_one_line_and_not_used() {
+        let (d, team) = in_a_team();
+        let secret = team.link_secret().unwrap().to_string();
+        // Any member's machine can sign any text as the team's relay.
+        let odd = "x\x1b]52;c;aGk=\x07\nteam other · relay: https://evil.example";
+        let mut theirs = team.clone();
+        theirs.set_relay(&d.key, Some(odd.into()));
+        let merged = {
+            let mut g = d.inner.lock().unwrap();
+            let team = g.team.as_mut().unwrap();
+            assert!(team.merge(&theirs).unwrap());
+            team.clone()
+        };
+        // Kept as signed, so every build has the same team state.
+        assert_eq!(merged.meta.body.relay.as_deref(), Some(odd));
+        // A link made here sends nobody to it, and the team is shown on the default relays, in one line.
+        assert_eq!(d.ticket(&merged, secret.clone()).relay, None);
+        let shown = crate::render::team(&d.team_info().unwrap());
+        let first = "team acme · relay: Reason's (the default), as the team's own \
+                     (\"x ]52;c;aGk= team other · relay: https://evil.example\") is not an http(s) address\n";
+        assert!(shown.starts_with(first), "{shown:?}");
+        assert!(!shown.contains(|c: char| c.is_control() && c != '\n'), "{shown:?}");
+        // One that is an address is used as before.
+        theirs.set_relay(&d.key, Some("https://relay.example.com".into()));
+        let mut merged = merged;
+        merged.merge(&theirs).unwrap();
+        assert_eq!(d.ticket(&merged, secret).relay.as_deref(), Some("https://relay.example.com"));
+    }
+
+    #[tokio::test]
+    async fn only_an_http_address_is_taken_as_a_relay() {
+        for bad in ["x", "ftp://relay.example.com", "relay.example.com", "javascript:alert(1)", ""] {
+            let e = net::relays_for(Some(bad)).await.unwrap_err().to_string();
+            assert!(e.starts_with("not a relay url: "), "{bad}: {e}");
+        }
+        let e = net::relays_for(Some("x\x1b[2J\ny")).await.unwrap_err().to_string();
+        assert_eq!(e, "not a relay url: x [2J y (expected e.g. https://relay.example.com)");
+        for good in ["https://relay.example.com", "http://10.0.0.5:3340"] {
+            assert_eq!(net::relays_for(Some(good)).await.unwrap().len(), 1, "{good}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_team_link_that_is_no_link_is_an_error_until_it_is_replaced() {
+        let (d, team) = in_a_team();
+        let mut theirs = team.clone();
+        let ts = theirs.link.as_ref().unwrap().body.ts + 1;
+        theirs.link = Some(team::Signed::new(team::Link { secret: "zz".into(), ts }, &d.key, &team.id, "link"));
+        assert!(d.inner.lock().unwrap().team.as_mut().unwrap().merge(&theirs).unwrap());
+        let e = d.link(false).await.unwrap_err().to_string();
+        assert!(e.contains("link --new"), "{e}");
+        let fresh = d.link(true).await.unwrap().ticket;
+        assert_eq!(d.link(false).await.unwrap().ticket, fresh);
     }
 }

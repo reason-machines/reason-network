@@ -192,9 +192,9 @@ const NO_UDP: &str = "no answer from the relay over UDP";
 pub async fn relays_for(relay: Option<&str>) -> Result<Vec<RelayUrl>> {
     Ok(match relay {
         None => crate::relays::current_or_fetch().await,
-        Some(url) => {
-            vec![url.parse().map_err(|_| anyhow!("not a relay url: {url} (expected e.g. https://relay.example.com)"))?]
-        }
+        Some(url) => vec![crate::team::relay_url(url).ok_or_else(|| {
+            anyhow!("not a relay url: {} (expected e.g. https://relay.example.com)", util::one_line(url, 200))
+        })?],
     })
 }
 

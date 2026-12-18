@@ -541,7 +541,7 @@ impl Daemon {
     /// Keeps Reason's relay list fresh, unless the team runs its own relay. A new list applies at the next start.
     async fn relays_loop(self: Arc<Self>) {
         loop {
-            if self.team_state().is_none_or(|t| t.meta.body.relay.is_none()) {
+            if self.team_state().is_none_or(|t| t.relay().is_none()) {
                 crate::relays::refresh().await;
             }
             tokio::time::sleep(crate::relays::EVERY).await;

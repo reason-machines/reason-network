@@ -1648,7 +1648,7 @@ pub async fn doctor() -> Result<()> {
                 println!("  {}", render::udp_port(u));
             }
             if t.relay_connected == Some(false) {
-                let relay = crate::shown(&t.relay.clone().unwrap_or_else(render::default_relays));
+                let relay = crate::shown(&render::relay(t.relay.as_deref()));
                 println!(
                     "  ! can't reach the team's relay {relay}: until it's up, teammates are only found on this network"
                 );

@@ -217,11 +217,22 @@ pub fn default_relays() -> String {
     "Reason's (the default)".into()
 }
 
+/// The relay a team is on, as it is shown. Any member's machine can sign any text as the team's own: it shows in one
+/// line, cut, and one that is no address isn't used (`TeamState::relay`), which is said.
+pub fn relay(own: Option<&str>) -> String {
+    match own {
+        None => default_relays(),
+        Some(r) if crate::team::relay_url(r).is_some() => util::one_line(r, 200),
+        Some(r) => {
+            format!("{}, as the team's own (\"{}\") is not an http(s) address", default_relays(), util::one_line(r, 80))
+        }
+    }
+}
+
 pub fn team(t: &TeamInfo) -> String {
     let now = util::now_ms();
     let mut out = String::new();
-    let relay = t.relay.clone().unwrap_or_else(default_relays);
-    let _ = writeln!(out, "team {} · relay: {relay}", crate::team::shown_name(&t.name));
+    let _ = writeln!(out, "team {} · relay: {}", crate::team::shown_name(&t.name), relay(t.relay.as_deref()));
     let pw = t.machines.iter().map(|m| person(m).chars().count()).max().unwrap_or(0);
     let mw = t.machines.iter().map(|m| m.machine.chars().count()).max().unwrap_or(0);
     for m in &t.machines {
@@ -476,6 +487,15 @@ mod tests {
         assert_eq!(team(&t), "team vibes · relay: Reason's (the default)\n");
         t.relay = Some("https://relay.example.com".into());
         assert_eq!(team(&t), "team vibes · relay: https://relay.example.com\n");
+        // Any member's machine can sign the relay: it is shown in one line, cut, with nothing a terminal would act on.
+        t.relay = Some(format!("https://relay.example.com/\x1b]0;hi\x07\x1b[2J\nteam other{}", "/x".repeat(200)));
+        let shown = team(&t);
+        assert!(
+            shown.starts_with("team vibes · relay: https://relay.example.com/ ]0;hi [2J team other/x/x"),
+            "{shown:?}"
+        );
+        assert!(shown.ends_with('\n') && shown.chars().count() < 250 && shown.lines().count() == 1, "{shown:?}");
+        assert!(!shown.contains('\x1b') && !shown.contains('\x07'), "{shown:?}");
     }
 
     #[test]

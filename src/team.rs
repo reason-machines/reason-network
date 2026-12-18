@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
-use iroh::{EndpointAddr, EndpointId, SecretKey, Signature};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -241,6 +241,13 @@ impl TeamState {
 
     pub fn name(&self) -> &str {
         &self.meta.body.name
+    }
+
+    /// The team's own relay, if it has one. Any member's machine can sign any text there, and it is kept as signed so
+    /// that every build has the same state: text that is no relay address (`relay_url`) counts as none here, where it
+    /// is used, and the team is on the default relays.
+    pub fn relay(&self) -> Option<&str> {
+        self.meta.body.relay.as_deref().filter(|r| relay_url(r).is_some())
     }
 
     /// The name as it is shown: see `shown_name`.
@@ -530,6 +537,17 @@ impl TeamState {
         let cutoff = util::now_ms() - 7 * 86_400_000;
         self.invites.retain(|_, i| i.body.reusable || i.body.expires > cutoff);
     }
+}
+
+/// `url` as a relay's address, if it is one: an http(s) address, as `relay` takes.
+pub fn relay_url(url: &str) -> Option<RelayUrl> {
+    url.parse::<RelayUrl>().ok().filter(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+/// Whether `secret` can go in a link (see `Ticket::encode`): 16 bytes, in hex. The team link's is signed by a
+/// member's machine, like the relay.
+pub fn fits_a_link(secret: &str) -> bool {
+    HEXLOWER.decode(secret.as_bytes()).is_ok_and(|b| b.len() == 16)
 }
 
 pub fn hash(secret: &str) -> String {
