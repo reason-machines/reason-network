@@ -677,10 +677,14 @@ async fn write_frame<T: Serialize>(send: &mut SendStream, v: &T) -> Result<()> {
 }
 
 async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
+    read_frame_within(recv, MAX_FRAME).await
+}
+
+async fn read_frame_within<T: DeserializeOwned>(recv: &mut RecvStream, max: usize) -> Result<T> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;
     let n = u32::from_be_bytes(len) as usize;
-    if n > MAX_FRAME {
+    if n > max {
         bail!("frame of {n} bytes is too large");
     }
     let mut buf = vec![0; n];
@@ -690,6 +694,10 @@ async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
 
 /// How long a join waits on each machine on the link.
 const JOIN_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 25 });
+/// How long a machine waits for a joiner's request, and the most it reads of one: nothing is known of who sends it
+/// until it is read. A request is a few hundred bytes and its sign-in proof, which is most of it.
+const JOIN_READ: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+const MAX_JOIN_FRAME: usize = 4 * crate::proof::MAX_LEN;
 
 /// How a join went: the team and the machine that let this one in, or why not; and whether a machine on the link
 /// couldn't be reached (it may yet be, shortly).
@@ -851,8 +859,12 @@ impl ProtocolHandler for JoinProto {
         let Some(net) = self.0.upgrade() else { return Ok(()) };
         let joiner = conn.remote_id();
         let res: Result<()> = async {
-            let (mut send, mut recv) = conn.accept_bi().await?;
-            let req: JoinRequest = read_frame(&mut recv).await?;
+            let asked = async {
+                let (send, mut recv) = conn.accept_bi().await?;
+                anyhow::Ok((send, read_frame_within::<JoinRequest>(&mut recv, MAX_JOIN_FRAME).await?))
+            };
+            let (mut send, req) =
+                tokio::time::timeout(JOIN_READ, asked).await.map_err(|_| anyhow!("no request in time"))??;
             let daemon = net.daemon.upgrade().ok_or_else(|| anyhow!("shutting down"))?;
             let (reply, joined) = match daemon.redeem(joiner, &req) {
                 Ok(state) => {
@@ -1573,6 +1585,63 @@ mod tests {
         assert!(e.contains("can't let itself in") && e.contains("ask an online teammate for a fresh link"), "{e}");
         assert!(!e.contains("made the invite"), "{e}");
         assert!(joined.unreachable);
+    }
+
+    /// A network for `daemon`, and where to dial it on this machine.
+    async fn on_loopback(daemon: &Arc<Daemon>) -> (Arc<Net>, EndpointAddr) {
+        let relay = "https://relay.example.com";
+        let bound = bind(SecretKey::generate(), Some(relay), false, None).await.unwrap();
+        let net = Net::start(daemon, bound, Some(relay), HashMap::new());
+        let addr = EndpointAddr::new(net.id()).with_ip_addr((Ipv4Addr::LOCALHOST, net.udp().port).into());
+        (net, addr)
+    }
+
+    #[tokio::test]
+    async fn a_join_that_says_nothing_or_too_much_is_hung_up_on_and_the_longest_real_one_is_answered() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let (net, addr) = on_loopback(&daemon).await;
+        let joiner =
+            bind(SecretKey::generate(), Some("https://relay.example.com"), false, None).await.unwrap().endpoint;
+        // Connected and silent, or stopped partway through a request: waited for only so long.
+        let silent = joiner.connect(addr.clone(), JOIN_ALPN).await.unwrap();
+        let partway = joiner.connect(addr.clone(), JOIN_ALPN).await.unwrap();
+        let (mut half, _recv) = partway.open_bi().await.unwrap();
+        half.write_all(&(MAX_JOIN_FRAME as u32).to_be_bytes()).await.unwrap();
+        half.write_all(b"{").await.unwrap();
+        // A frame said to be longer than any request: hung up on at once, before those, with none of it read or made
+        // room for.
+        let long = joiner.connect(addr.clone(), JOIN_ALPN).await.unwrap();
+        let (mut send, _recv) = long.open_bi().await.unwrap();
+        send.write_all(&(MAX_JOIN_FRAME as u32 + 1).to_be_bytes()).await.unwrap();
+        let hung_up = async {
+            let long_first = tokio::select! {
+                biased;
+                _ = silent.closed() => false,
+                _ = long.closed() => true,
+            };
+            tokio::join!(silent.closed(), partway.closed());
+            long_first
+        };
+        let long_first = tokio::time::timeout(JOIN_READ + Duration::from_secs(10), hung_up).await;
+        assert_eq!(long_first, Ok(true), "a joiner that sent no request, or one over the limit, was waited for");
+        // The longest request a joiner makes (names, ids and a sign-in proof at their limits) is read and answered:
+        // here with a refusal, as the proof is no proof.
+        let req = JoinRequest {
+            team: "0".repeat(32),
+            secret: "0".repeat(32),
+            person: "a".repeat(40),
+            machine: "m".repeat(40),
+            proof: Some("p".repeat(crate::proof::MAX_LEN)),
+            owner_only: true,
+        };
+        let size = serde_json::to_vec(&req).unwrap().len();
+        assert!(size * 2 < MAX_JOIN_FRAME, "the longest join request is {size} bytes");
+        let joined = tokio::time::timeout(JOIN_WAIT * 2, join(&joiner, &[], &[addr], &req)).await.expect("answered");
+        assert!(!joined.unreachable, "{:?}", joined.result.err());
+        let e = joined.result.err().unwrap().to_string();
+        assert!(e.contains("sign-in proof"), "{e}");
+        joiner.close().await;
+        net.shutdown().await;
     }
 
     #[tokio::test]
