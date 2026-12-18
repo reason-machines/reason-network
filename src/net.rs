@@ -2202,6 +2202,60 @@ mod tests {
         net.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn all_that_waits_for_a_machine_that_takes_only_so_much_a_minute_arrives_and_none_of_it_twice() {
+        in_time(arrives_once()).await;
+    }
+
+    async fn arrives_once() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let key = SecretKey::generate();
+        let bob = key.public();
+        daemon.team_up(bob);
+        let (net, addr) = on_loopback(&daemon).await;
+        // More waits for bob's machine than two links take at once. It takes 60 from a machine in a minute (the
+        // daemon's `RATE_LIMIT`) and answers "retry" to the rest; the test is that machine, and says when a minute
+        // has passed.
+        let a_minute = 60;
+        let ids: Vec<String> = (0..600).map(|_| ulid::Ulid::generate().to_string()).collect();
+        for id in &ids {
+            let msg = mail(id, "alex/api", "bob/web");
+            daemon.with_store(|store, _| store.outbox_add(&bob.to_string(), &msg, None)).unwrap();
+        }
+        let endpoint = Endpoint::builder(presets::Minimal).secret_key(key).bind().await.unwrap();
+        let conn = endpoint.connect(addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &Wire::Hello { team: daemon.team_id().unwrap(), proto: PROTO }).await.unwrap();
+        let unanswered = || {
+            let mail = net.links.lock().unwrap()[&bob].mail.clone();
+            let turns = mail.turns.lock().unwrap();
+            turns.unanswered.len()
+        };
+        // The link coming up sends as many as it takes; after that a flush does, twice a minute.
+        let (mut sent, mut taken) = (LINK_QUEUE / 2, HashSet::new());
+        while taken.len() < ids.len() {
+            let mut room = a_minute;
+            for _ in 0..2 {
+                let came = next_mail(&mut recv, sent).await;
+                let (fit, over) = came.split_at(room.min(came.len()));
+                room -= fit.len();
+                assert!(over.iter().all(|id| !taken.contains(id)), "one it had taken was sent again");
+                assert!(fit.iter().all(|id| taken.insert(id.clone())), "one it had taken was sent again");
+                assert_eq!(came.iter().collect::<HashSet<_>>().len(), came.len(), "one was sent twice at once");
+                assert!(answer(&mut send, &mut recv, fit, "queued").await.is_empty());
+                assert!(answer(&mut send, &mut recv, over, "retry").await.is_empty());
+                net.flush(&daemon);
+                sent = unanswered();
+            }
+            assert!(room < a_minute, "mail waits, and in a minute bob's machine was sent none it could take");
+        }
+        // Each arrived, once, and nothing is left to send.
+        assert!(ids.iter().all(|id| taken.contains(id)) && taken.len() == ids.len());
+        assert_eq!((sent, daemon.outbox_for(&bob).len()), (0, 0));
+        endpoint.close().await;
+        net.shutdown().await;
+    }
+
     /// What builds up to v0.12.17 do with an outbox that filled while a machine was away: all of it goes out the
     /// moment the link is up, and again every 30 seconds.
     #[tokio::test(flavor = "multi_thread")]
