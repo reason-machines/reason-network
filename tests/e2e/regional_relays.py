@@ -125,7 +125,14 @@ try:
         cli(who, "send", "dana/t", "--from", f"{who}/t", f"hello from {who}")
         out = cli("dana", "listen", "--as", "t", "--wait", "15")
         check("and back", f"hello from {who}" in out, out)
-    check("dana's relay connection never changed", "relay connection changed" not in logged("dana"), logged("dana")[-1500:])
+    # A one-time code listens on a connection of its own, which keeps to one relay as well.
+    out = cli("dana", "invite", "--code")
+    check("dana makes a one-time code", "One-time code for a teammate:" in out, out)
+    deadline = time.time() + 60
+    while len(re.findall(r"measuring relay \S+ only", logged("dana"))) < 2 and time.time() < deadline:
+        time.sleep(1)
+    check("…whose connection keeps to one relay too", len(re.findall(r"measuring relay \S+ only", logged("dana"))) == 2, logged("dana")[-1500:])
+    check("dana's relay connection never changed", "measuring every relay again" not in logged("dana"), logged("dana")[-1500:])
 
     # A team's own relay wins: carl's list says fra1, his team says sin1.
     out = cli("carl", "init", "own", "--relay", RELAY["sin1"], "--proof", proof("u_carl", "carl", ep["carl"]), "--no-setup")

@@ -170,7 +170,11 @@ LAN peers with `iroh-mdns-address-lookup` (works with no internet), hole-punches
 over HTTPS. Relays only see encrypted QUIC. The default relays are Reason's, one per region, as Reason lists them at
 `https://reasonmachines.com/network/relays.json` (`src/relays.rs`), as n0's public relays are rate-limited and meant
 for development. Each machine makes the one with the lowest latency its home relay; relays don't talk to each other,
-but iroh reaches a peer through the peer's home relay, so machines homed on different ones still find each other. The
+but iroh reaches a peer through the peer's home relay, so machines homed on different ones still find each other.
+iroh dials every relay it lists anew for each net report (about every 25 s), so once a report has chosen the home
+relay over another, the daemon takes the others off the endpoint's list, and puts them back to be measured again when
+the home relay's connection changes, when it stops answering over UDP, or after 30 minutes (`home_loop` in
+`src/net.rs`); a machine on a fixed UDP port keeps them all. The
 list steers relay traffic (end-to-end encrypted, but a bad list could cut machines off or show who talks to whom), so
 it is taken only signed with the same key as sign-in proofs (its own `typ`, `reason-network-relays`, and `iss`),
 fetched only over HTTPS from that address without following redirects, and rejected whole on any fault (an http
