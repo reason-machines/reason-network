@@ -950,6 +950,111 @@ case "$url" in *.tar.gz) cp '{release}/archive' "$out" ;; *.tar.gz.sha256) cp '{
         }
     }
 
+    /// `installer` into an empty folder on Windows, as the daemon's update and `upgrade` run it: the PowerShell that is
+    /// there, given the built-in install.ps1, with a release of 1.0.1 at a local address. The release's build notes
+    /// each time it runs.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_update_installs_a_release_whose_checksum_matches_and_runs_no_other() {
+        use std::io::{Read, Write};
+        use std::process::Command;
+        // The installer adds the folder to the user's PATH, for good: only where the machine is thrown away after.
+        if std::env::var_os("CI").is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("reason-network-update-{}", ulid::Ulid::generate()));
+        let (release, archive) = (root.join("release"), root.join("release.zip"));
+        std::fs::create_dir_all(&release).unwrap();
+        // Built and packed as tests/install_windows.ps1 does.
+        let build = "$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -TypeDefinition $env:RN_TEST_SOURCE -OutputAssembly $env:RN_TEST_BUILD -OutputType ConsoleApplication
+[IO.File]::Copy($env:RN_TEST_BUILD, (Join-Path $env:RN_TEST_RELEASE 'reason-network.exe'))
+[IO.Compression.ZipFile]::CreateFromDirectory($env:RN_TEST_RELEASE, $env:RN_TEST_ARCHIVE)";
+        let source = r#"public static class Release {
+    public static void Main() {
+        string ran = System.Environment.GetEnvironmentVariable("RN_TEST_RAN");
+        if (ran != null) System.IO.File.AppendAllText(ran, "ran ");
+        System.Console.WriteLine("reason-network 1.0.1");
+    }
+}"#;
+        let encoded: Vec<u8> = build.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let built = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand"])
+            .arg(data_encoding::BASE64.encode(&encoded))
+            .env("RN_TEST_SOURCE", source)
+            .env("RN_TEST_BUILD", root.join("build.exe"))
+            .env("RN_TEST_RELEASE", &release)
+            .env("RN_TEST_ARCHIVE", &archive)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let archive = std::fs::read(&archive).unwrap();
+        let sum = data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, &archive).as_ref());
+
+        for right_sum in [true, false] {
+            let sum = if right_sum { sum.clone() } else { "0".repeat(64) };
+            // The release's download address: the archive and its checksum, to whatever asks, one at a time.
+            let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let base = format!("http://{}", server.local_addr().unwrap());
+            let archive = archive.clone();
+            std::thread::spawn(move || {
+                for stream in server.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                    let (mut asked, mut buf) = (Vec::new(), [0u8; 1024]);
+                    while !asked.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(n) if n > 0 => asked.extend_from_slice(&buf[..n]),
+                            _ => break,
+                        }
+                    }
+                    let asked = String::from_utf8_lossy(&asked);
+                    let path = asked.split_whitespace().nth(1).unwrap_or_default();
+                    let (status, body) = match path {
+                        p if p.ends_with(".zip.sha256") => ("200 OK", sum.as_bytes()),
+                        p if p.ends_with(".zip") => ("200 OK", &archive[..]),
+                        _ => ("404 Not Found", &b""[..]),
+                    };
+                    let head =
+                        format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body));
+                }
+            });
+            let case = root.join(if right_sum { "right" } else { "wrong" });
+            let (bin, temp, ran) = (case.join("bin"), case.join("temp"), case.join("ran"));
+            std::fs::create_dir_all(&temp).unwrap();
+            let mut cmd = installer(&bin);
+            cmd.env("REASON_NETWORK_DOWNLOAD_BASE", &base)
+                .env("RN_TEST_RAN", &ran)
+                .env("TEMP", &temp)
+                .env("TMP", &temp)
+                .env_remove("REASON_NETWORK_VERSION")
+                .stdin(std::process::Stdio::null());
+            // On its own thread, so that an install that never ends fails the test.
+            let (done, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done.send(cmd.output()));
+            let out =
+                ended.recv_timeout(std::time::Duration::from_secs(300)).expect("the install ended in time").unwrap();
+            let exe = bin.join("reason-network.exe");
+            // PowerShell may break an error's lines anywhere.
+            let said = String::from_utf8_lossy(&out.stderr).to_string();
+            let unbroken: String = said.chars().filter(|c| !c.is_whitespace()).collect();
+            if right_sum {
+                assert!(out.status.success(), "{said}");
+                let left = Command::new(&exe).output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "reason-network 1.0.1");
+                assert!(ran.exists(), "the installer asks the build for its version");
+            } else {
+                assert!(!out.status.success());
+                assert!(unbroken.contains("checksummismatch;notinstalling"), "{said}");
+                assert!(!ran.exists(), "a build whose checksum is wrong is never run");
+                assert!(!exe.exists());
+            }
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn the_windows_update_fits_on_a_command_line() {
         // Windows runs no command line over 32,767 characters, and install.ps1 goes on it whole, as 8 characters for
