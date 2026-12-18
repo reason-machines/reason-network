@@ -168,8 +168,10 @@ pub struct Net {
 /// How long a relay gets to answer one way (directly, or through the proxy) when the other way is still worth trying.
 const FIRST_WAY: Duration = Duration::from_secs(5);
 const OTHER_WAY: Duration = Duration::from_secs(10);
-/// How long this machine keeps to its home relay before it measures the others again.
+/// How long this machine keeps to its home relay before it measures the others again, and how long it keeps them all
+/// once that relay stopped answering over UDP.
 const HOME_ALONE: Duration = Duration::from_secs(30 * 60);
+const NO_UDP: &str = "no answer from the relay over UDP";
 
 /// The relays an endpoint uses: the team's own (`relay`), or the default ones (fetching the list on a first start).
 pub async fn relays_for(relay: Option<&str>) -> Result<Vec<RelayUrl>> {
@@ -524,8 +526,9 @@ fn home_alone(report: &NetReport, on: Option<&RelayUrl>) -> Option<RelayUrl> {
 /// listed relay anew for each net report (about every 25 s, n0-computer/iroh#4715), which is most of what an idle
 /// machine sends. Reports measure the listed relays and pick a home from them, and a teammate on a relay off the list
 /// is still dialed there. What one relay can't tell is whether the router gives each destination another port, which
-/// only matters on a fixed UDP port (see `Net::start`).
-async fn home_loop(endpoint: Endpoint, relays: Vec<RelayUrl>) {
+/// only matters on a fixed UDP port (see `Net::start`). `whose` starts the log lines of an endpoint that isn't the
+/// machine's own.
+async fn home_loop(endpoint: Endpoint, relays: Vec<RelayUrl>, whose: &'static str) {
     if relays.len() < 2 {
         return;
     }
@@ -554,7 +557,7 @@ async fn home_loop(endpoint: Endpoint, relays: Vec<RelayUrl>) {
             }
         }
         if kept.as_ref() != Some(&home) {
-            log(&format!("measuring relay {home} only"));
+            log(&format!("{whose}measuring relay {home} only"));
             kept = Some(home);
         }
         let again = tokio::time::sleep(HOME_ALONE);
@@ -571,18 +574,25 @@ async fn home_loop(endpoint: Endpoint, relays: Vec<RelayUrl>) {
                 r = reports.updated() => match r {
                     Err(_) => return,
                     Ok(report) => if udp && !report.is_some_and(|r| r.has_udp()) {
-                        break Some("no answer from the relay over UDP");
+                        break Some(NO_UDP);
                     }
                 },
                 _ = endpoint.closed() => return,
             }
         };
         if let Some(why) = why {
-            log(&format!("{why}: measuring every relay again"));
+            log(&format!("{whose}{why}: measuring every relay again"));
             kept = None;
         }
         for (url, config) in others {
             endpoint.insert_relay(url, config).await;
+        }
+        // UDP that comes and goes would have the others dropped and put back at every report: they stay a while.
+        if why == Some(NO_UDP) {
+            tokio::select! {
+                _ = tokio::time::sleep(HOME_ALONE) => {}
+                _ = endpoint.closed() => return,
+            }
         }
     }
 }
@@ -905,7 +915,7 @@ impl Net {
         // A machine on a fixed UDP port keeps every relay: iroh needs two to see that the router gives each destination
         // another port, and only then offers the public address with the fixed port, which is the forwarded one.
         if net.udp.fixed.is_none() || net.udp.fell_back {
-            tokio::spawn(home_loop(net.endpoint.clone(), net.relays.clone()));
+            tokio::spawn(home_loop(net.endpoint.clone(), net.relays.clone(), ""));
         }
         tokio::spawn(net.clone().dial_loop());
         tokio::spawn(net.clone().presence_loop());
@@ -954,7 +964,7 @@ impl Net {
         lan: bool,
     ) -> Result<()> {
         let endpoint = bind(key, relay, lan, None).await?.endpoint;
-        tokio::spawn(home_loop(endpoint.clone(), self.relays.clone()));
+        tokio::spawn(home_loop(endpoint.clone(), self.relays.clone(), "one-time code: "));
         let id = endpoint.id();
         let router = Router::builder(endpoint).accept(JOIN_ALPN, JoinProto(Arc::downgrade(self), Some(id))).spawn();
         self.invites.lock().unwrap().insert(id, router);
