@@ -15,6 +15,7 @@ use iroh::{
     address_lookup::{self, AddressLookup, EndpointData, EndpointInfo, Item},
     endpoint::{Builder, ConnectError, ConnectWithOptsError, Connection, RecvStream, SendStream, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
+    unstable_net_report::{NetReport, Probe},
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -167,6 +168,12 @@ pub struct Net {
 /// How long a relay gets to answer one way (directly, or through the proxy) when the other way is still worth trying.
 const FIRST_WAY: Duration = Duration::from_secs(5);
 const OTHER_WAY: Duration = Duration::from_secs(10);
+/// How long this machine keeps to its home relay before it measures the others again.
+const HOME_ALONE: Duration = Duration::from_secs(30 * 60);
+/// How long it keeps them all once the home relay stopped answering over UDP: short, as a machine that wakes up is
+/// often without UDP for a moment, and long enough that UDP which comes and goes doesn't fill the log.
+const NO_UDP_HOLD: Duration = Duration::from_secs(5 * 60);
+const NO_UDP: &str = "no answer from the relay over UDP";
 
 /// The relays an endpoint uses: the team's own (`relay`), or the default ones (fetching the list on a first start).
 pub async fn relays_for(relay: Option<&str>) -> Result<Vec<RelayUrl>> {
@@ -503,6 +510,95 @@ async fn route_loop(net: Weak<Net>) {
     }
 }
 
+/// The home relay, if `report` says the others can leave the endpoint's list: this machine is on the relay the report
+/// prefers, the report measured another relay too, and where UDP gets out at all the home relay answered over it (it
+/// is then the only one telling this machine its public address).
+fn home_alone(report: &NetReport, on: Option<&RelayUrl>) -> Option<RelayUrl> {
+    let home = on.filter(|url| report.preferred_relay.as_ref() == Some(url))?;
+    let (mut compared, mut over_udp) = (false, false);
+    for (probe, url, _) in report.relay_latency.iter() {
+        compared |= url != home;
+        over_udp |= url == home && probe != Probe::Https;
+    }
+    (compared && (over_udp || !report.has_udp())).then(|| home.clone())
+}
+
+/// Keeps only the home relay in the endpoint's list once a report allows it (see `home_alone`), and puts the rest back
+/// when the home relay's connection changes, when it stops answering over UDP, or after `HOME_ALONE`. iroh dials every
+/// listed relay anew for each net report (about every 25 s, n0-computer/iroh#4715), which is most of what an idle
+/// machine sends. Reports measure the listed relays and pick a home from them, and a teammate on a relay off the list
+/// is still dialed there. What one relay can't tell is whether the router gives each destination another port, which
+/// only matters on a fixed UDP port (see `Net::start`). `whose` starts the log lines of an endpoint that isn't the
+/// machine's own.
+async fn home_loop(endpoint: Endpoint, relays: Vec<RelayUrl>, whose: &'static str) {
+    if relays.len() < 2 {
+        return;
+    }
+    let mut status = endpoint.home_relay_status();
+    let mut reports = endpoint.net_report();
+    let mut kept = None;
+    loop {
+        let (home, udp) = loop {
+            let on = status.get().into_iter().find(|s| s.is_connected()).map(|s| s.url().clone());
+            let report = reports.get();
+            if let Some(report) = &report
+                && let Some(home) = home_alone(report, on.as_ref())
+            {
+                break (home, report.has_udp());
+            }
+            tokio::select! {
+                r = status.updated() => if r.is_err() { return },
+                r = reports.updated() => if r.is_err() { return },
+                _ = endpoint.closed() => return,
+            }
+        };
+        let mut others = Vec::new();
+        for url in relays.iter().filter(|url| **url != home) {
+            if let Some(config) = endpoint.remove_relay(url).await {
+                others.push((url.clone(), config));
+            }
+        }
+        if kept.as_ref() != Some(&home) {
+            log(&format!("{whose}measuring relay {home} only"));
+            kept = Some(home);
+        }
+        let again = tokio::time::sleep(HOME_ALONE);
+        tokio::pin!(again);
+        let why = loop {
+            tokio::select! {
+                _ = &mut again => break None,
+                r = status.updated() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    break Some("relay connection changed");
+                }
+                r = reports.updated() => match r {
+                    Err(_) => return,
+                    Ok(report) => if udp && !report.is_some_and(|r| r.has_udp()) {
+                        break Some(NO_UDP);
+                    }
+                },
+                _ = endpoint.closed() => return,
+            }
+        };
+        if let Some(why) = why {
+            log(&format!("{whose}{why}: measuring every relay again"));
+            kept = None;
+        }
+        for (url, config) in others {
+            endpoint.insert_relay(url, config).await;
+        }
+        // UDP that comes and goes would have the others dropped and put back at every report: they stay a while.
+        if why == Some(NO_UDP) {
+            tokio::select! {
+                _ = tokio::time::sleep(NO_UDP_HOLD) => {}
+                _ = endpoint.closed() => return,
+            }
+        }
+    }
+}
+
 /// Says in the log when this machine gets onto a relay, and when it can't or loses it, and why.
 async fn log_relay(endpoint: Endpoint) {
     let mut status = endpoint.home_relay_status();
@@ -818,6 +914,11 @@ impl Net {
         });
         tokio::spawn(log_relay(net.endpoint.clone()));
         tokio::spawn(route_loop(Arc::downgrade(&net)));
+        // A machine on a fixed UDP port keeps every relay: iroh needs two to see that the router gives each destination
+        // another port, and only then offers the public address with the fixed port, which is the forwarded one.
+        if net.udp.fixed.is_none() || net.udp.fell_back {
+            tokio::spawn(home_loop(net.endpoint.clone(), net.relays.clone(), ""));
+        }
         tokio::spawn(net.clone().dial_loop());
         tokio::spawn(net.clone().presence_loop());
         net
@@ -865,6 +966,7 @@ impl Net {
         lan: bool,
     ) -> Result<()> {
         let endpoint = bind(key, relay, lan, None).await?.endpoint;
+        tokio::spawn(home_loop(endpoint.clone(), self.relays.clone(), "one-time code: "));
         let id = endpoint.id();
         let router = Router::builder(endpoint).accept(JOIN_ALPN, JoinProto(Arc::downgrade(self), Some(id))).spawn();
         self.invites.lock().unwrap().insert(id, router);
@@ -1224,6 +1326,34 @@ mod tests {
             Wire::Ack { id: "m1".into(), state: "queued".into(), note: "ok".into(), to: Some("bob/web-fix".into()) };
         let json = serde_json::to_string(&moved).unwrap();
         assert!(matches!(serde_json::from_str(&json).unwrap(), Wire::Ack { to: Some(t), .. } if t == "bob/web-fix"));
+    }
+
+    #[test]
+    fn the_other_relays_leave_the_list_only_once_a_report_chose_the_home_relay_over_one_of_them() {
+        let (sfo, fra) = ("https://relay-sfo1.example.com/", "https://relay-fra1.example.com/");
+        let url = |u: &str| -> RelayUrl { u.parse().unwrap() };
+        let ms = |n: u32| serde_json::json!({ "secs": 0, "nanos": n * 1_000_000 });
+        let report = |preferred: &str, udp: &[&str], https: &[&str]| -> NetReport {
+            let map = |urls: &[&str]| urls.iter().map(|u| (u.to_string(), ms(20))).collect::<serde_json::Map<_, _>>();
+            serde_json::from_value(serde_json::json!({
+                "udp_v4": !udp.is_empty(), "udp_v6": false,
+                "mapping_varies_by_dest_ipv4": null, "mapping_varies_by_dest_ipv6": null,
+                "preferred_relay": preferred,
+                "relay_latency": { "ipv4": map(udp), "ipv6": {}, "https": map(https) },
+                "global_v4": null, "global_v6": null, "captive_portal": null,
+            }))
+            .unwrap()
+        };
+        let on = url(sfo);
+        assert_eq!(home_alone(&report(sfo, &[sfo, fra], &[]), Some(&on)), Some(url(sfo)));
+        // Where no UDP gets out, HTTPS latencies are all there is to go by.
+        assert_eq!(home_alone(&report(sfo, &[], &[sfo, fra]), Some(&on)), Some(url(sfo)));
+        // Not until another relay was measured, this machine is on the relay the report prefers, and that relay is
+        // one that answers over UDP where others do.
+        assert_eq!(home_alone(&report(sfo, &[sfo], &[]), Some(&on)), None);
+        assert_eq!(home_alone(&report(fra, &[sfo, fra], &[]), Some(&on)), None);
+        assert_eq!(home_alone(&report(sfo, &[sfo, fra], &[]), None), None);
+        assert_eq!(home_alone(&report(sfo, &[fra], &[sfo]), Some(&on)), None);
     }
 
     #[test]
