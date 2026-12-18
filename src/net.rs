@@ -1297,6 +1297,8 @@ impl Net {
                 self.remote.lock().unwrap().insert(peer, rem);
             }
             // An id no engine makes names no message its sender waits on, and may be as long as a frame: not answered.
+            // (Every release, from v0.10.0 on, names a message with a ULID as it is written, and from v0.11.0 on
+            // refuses one named otherwise.)
             Wire::Msg { msg } if !msg.has_id() => {}
             Wire::Msg { msg } => {
                 let id = msg.id.clone();
