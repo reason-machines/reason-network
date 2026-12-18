@@ -152,8 +152,8 @@ impl Daemon {
         messages
     }
 
-    pub fn outbox_done(&self, id: &str, taken: bool, seen: bool, note: &str) {
-        if self.inner.lock().unwrap().store.outbox_done(id, taken, seen, note).unwrap_or(false) {
+    pub fn outbox_done(&self, peer: &EndpointId, id: &str, taken: bool, seen: bool, note: &str) {
+        if self.inner.lock().unwrap().store.outbox_done(&peer.to_string(), id, taken, seen, note).unwrap_or(false) {
             self.usage.stage(id, if taken { "accepted" } else { "rejected" });
         }
     }

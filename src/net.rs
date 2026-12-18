@@ -141,6 +141,9 @@ struct Link {
     since: Instant,
 }
 
+/// Where `send_msg` waits for a machine's answer for a message: its state and note.
+type Waiter = oneshot::Sender<(String, String)>;
+
 pub struct Net {
     endpoint: Endpoint,
     /// Where teammates are dialed: the team's own relay (nothing looks them up on n0's DNS then), or the default ones.
@@ -157,7 +160,9 @@ pub struct Net {
     daemon: Weak<Daemon>,
     links: Mutex<HashMap<EndpointId, Link>>,
     remote: Mutex<HashMap<EndpointId, Remote>>,
-    acks: Mutex<HashMap<String, oneshot::Sender<(String, String)>>>,
+    /// Senders waiting for a machine's answer for a message, by that machine and the message's id: only the machine it
+    /// went to answers for it.
+    acks: Mutex<HashMap<(EndpointId, String), Waiter>>,
     dialing: Mutex<HashSet<EndpointId>>,
     wake: Notify,
     /// A local session came or went: announce it now, not at the next tick.
@@ -1047,15 +1052,16 @@ impl Net {
     pub async fn send_msg(&self, target: &EndpointId, msg: &Message) -> Option<(String, String)> {
         let tx = self.links.lock().unwrap().get(target).map(|l| l.tx.clone())?;
         let (otx, orx) = oneshot::channel();
-        self.acks.lock().unwrap().insert(msg.id.clone(), otx);
+        let waiting = (*target, msg.id.clone());
+        self.acks.lock().unwrap().insert(waiting.clone(), otx);
         if tx.send(Wire::Msg { msg: msg.clone() }).is_err() {
-            self.acks.lock().unwrap().remove(&msg.id);
+            self.acks.lock().unwrap().remove(&waiting);
             return None;
         }
         match tokio::time::timeout(ACK_TIMEOUT, orx).await {
             Ok(Ok(verdict)) => Some(verdict),
             _ => {
-                self.acks.lock().unwrap().remove(&msg.id);
+                self.acks.lock().unwrap().remove(&waiting);
                 None
             }
         }
@@ -1272,7 +1278,7 @@ impl Net {
     /// The receiving machine's answer for a message. The sender saw it if it reached `send_msg` still waiting for it
     /// (see `Daemon::outbox_done`).
     fn acked(&self, daemon: &Daemon, peer: &EndpointId, id: String, state: String, note: String, to: Option<String>) {
-        let waiter = self.acks.lock().unwrap().remove(&id);
+        let waiter = self.acks.lock().unwrap().remove(&(*peer, id.clone()));
         // Handed over before anything waits on the daemon: `send_msg` may give up in the meantime, and then didn't see
         // it, waiter or not.
         let seen = waiter.is_some_and(|w| w.send((state.clone(), note.clone())).is_ok());
@@ -1719,6 +1725,7 @@ mod tests {
             Some(relay),
             HashMap::new(),
         );
+        let peer = SecretKey::generate().public();
         daemon.with_store(|store, person| {
             let api = crate::store::Remembered {
                 name: "api".into(),
@@ -1750,28 +1757,27 @@ mod tests {
                     approval: None,
                     files: Vec::new(),
                 };
-                store.outbox_add("sven-box", &m, Some("codex:api")).unwrap();
+                store.outbox_add(&peer.to_string(), &m, Some("codex:api")).unwrap();
             }
         });
-        let peer = SecretKey::generate().public();
         let refused = |id: &str| {
             net.acked(&daemon, &peer, id.into(), "refused".into(), "no session called sven/web".into(), None)
         };
         // Answered within ACK_TIMEOUT: `send_msg` still waits for it (its waiter is in `acks`), and passes the refusal
         // on to the sender, which so knows.
         let (waiter, verdict) = oneshot::channel();
-        net.acks.lock().unwrap().insert("01SEEN".into(), waiter);
+        net.acks.lock().unwrap().insert((peer, "01SEEN".into()), waiter);
         refused("01SEEN");
         assert_eq!(verdict.await.unwrap().0, "refused");
         // Answered after it: `send_msg` has given up and taken its waiter out, so nobody told the sender.
         refused("01LATE");
         // Answered as it gave up: its waiter was still in `acks`, but nothing was left to hand the refusal to.
         let (waiter, gave_up) = oneshot::channel();
-        net.acks.lock().unwrap().insert("01GAVEUP".into(), waiter);
+        net.acks.lock().unwrap().insert((peer, "01GAVEUP".into()), waiter);
         drop(gave_up);
         refused("01GAVEUP");
         let told = daemon.with_store(|store, _| {
-            assert!(store.outbox_for("sven-box", 0).unwrap().0.is_empty());
+            assert!(store.outbox_for(&peer.to_string(), 0).unwrap().0.is_empty());
             store.take_notices().into_iter().map(|m| (m.reply_to, m.body)).collect::<Vec<_>>()
         });
         assert_eq!(told.iter().map(|(id, _)| id.as_deref()).collect::<Vec<_>>(), [Some("01LATE"), Some("01GAVEUP")]);
@@ -1780,6 +1786,43 @@ mod tests {
             told.iter()
                 .all(|(_, body)| body.ends_with(". The machine it was for refused it: no session called sven/web"))
         );
+        net.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn only_the_machine_a_message_went_to_answers_for_it() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let (net, _) = on_loopback(&daemon).await;
+        let (bob, mallory) = (SecretKey::generate().public(), SecretKey::generate().public());
+        let id = ulid::Ulid::generate().to_string();
+        let m = Message {
+            id: id.clone(),
+            from: "alex/api".into(),
+            from_agent: None,
+            from_repo: None,
+            to: "bob/web".into(),
+            via: None,
+            reply_to: None,
+            body: "hi".into(),
+            wake: true,
+            notify: false,
+            sent_at: util::now_ms(),
+            approval: None,
+            files: Vec::new(),
+        };
+        daemon.with_store(|store, _| store.outbox_add(&bob.to_string(), &m, None).unwrap());
+        let (waiter, mut verdict) = oneshot::channel();
+        net.acks.lock().unwrap().insert((bob, id.clone()), waiter);
+        // Another teammate's machine, which learned the id, answers for bob's: the sender hears nothing of it, and
+        // the message stays to be sent, neither delivered nor dropped.
+        for state in ["refused", "queued"] {
+            net.acked(&daemon, &mallory, id.clone(), state.into(), "never mind".into(), None);
+            assert!(verdict.try_recv().is_err(), "{state}");
+            assert_eq!(daemon.outbox_for(&bob).len(), 1, "{state}");
+        }
+        net.acked(&daemon, &bob, id, "queued".into(), "ok".into(), None);
+        assert_eq!(verdict.await.unwrap(), ("queued".into(), "ok".into()));
+        assert!(daemon.outbox_for(&bob).is_empty());
         net.shutdown().await;
     }
 

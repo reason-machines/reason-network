@@ -1092,7 +1092,7 @@ impl Daemon {
         }
         // "retry": the other side is busy; keep it in the outbox for the next flush.
         if state != "retry" {
-            self.outbox_done(id, state != "refused", seen, note);
+            self.outbox_done(peer, id, state != "refused", seen, note);
         }
     }
 
