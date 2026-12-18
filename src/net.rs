@@ -36,9 +36,13 @@ pub const JOIN_ALPN: &[u8] = b"tincan/join/1";
 const PROTO: u32 = 1;
 const MAX_FRAME: usize = 4 << 20;
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
-/// How many frames wait to be written to one teammate's machine before it counts as not reading (see `Link`). One
-/// that reads what it is sent keeps them near none.
+/// How many frames of a kind wait to be written to one teammate's machine (see `Link`). One that reads what it is
+/// sent keeps them near none.
 const LINK_QUEUE: usize = 512;
+/// How long an answer waits for room among those before its machine counts as not reading (see `Net::on_wire`).
+/// Nothing more is read from that machine meanwhile, so waiting takes no memory, and it may take a while: on a slow
+/// link, one large message being written holds up the answers behind it.
+const ANSWER_ROOM: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// Two machines that dial each other at once open their connections within this long of each other.
 const DIALED_TOGETHER: Duration = Duration::from_secs(5);
 /// The relay of a team that doesn't run its own while this machine has no list of Reason's relays (see `relays`).
@@ -138,11 +142,15 @@ pub struct LinkInfo {
 #[derive(Clone)]
 struct Link {
     id: u64,
-    /// What the other machine must get: answers for its messages, team state, presence. Written first. When it is
-    /// full, that machine has stopped reading and the link is dropped; a new one starts with all of it again.
+    /// What this machine tells the other of itself: hello, team state, presence. Written first. Only this machine
+    /// adds to it (a presence when its sessions change, the team's state when that does), whatever the other sends:
+    /// full, the other has taken nothing for a long while, and the link is dropped. A new one starts with the team
+    /// state and presence of then. (Leaving one out for a full link would leave that machine with an old team: a
+    /// team state goes out when it changes, and not again.)
     tx: mpsc::Sender<Wire>,
-    /// Messages for it, half as many: answered one for one, they leave the other machine's `tx` room to spare. One
-    /// that doesn't fit stays in the outbox for the next flush.
+    /// Messages for it, half as many as the answers that wait for it on its side (see `run_link`): answered one for
+    /// one, a full outbox each way fits there with room to spare, so neither side waits for the other. One that
+    /// doesn't fit stays in the outbox for the next flush.
     mail: mpsc::Sender<Wire>,
     conn: Connection,
     dialer: EndpointId,
@@ -1191,6 +1199,9 @@ impl Net {
         // Both sides may dial at once. Both keep the connection dialed by the smaller id.
         let dialer = if outgoing { self.me } else { peer };
         let (tx, mut rx) = mpsc::channel::<Wire>(LINK_QUEUE);
+        // Answers for its messages, written before messages for it. Only the loop below adds to them, and waits for
+        // room (see `on_wire`).
+        let (answers, mut answers_rx) = mpsc::channel::<Wire>(LINK_QUEUE);
         let (mail, mut mail_rx) = mpsc::channel::<Wire>(LINK_QUEUE / 2);
         let id = self.next_link.fetch_add(1, Ordering::Relaxed);
         {
@@ -1215,6 +1226,7 @@ impl Net {
                 let w = tokio::select! {
                     biased;
                     Some(w) = rx.recv() => w,
+                    Some(w) = answers_rx.recv() => w,
                     Some(w) = mail_rx.recv() => w,
                     else => break,
                 };
@@ -1239,7 +1251,7 @@ impl Net {
         let res = loop {
             match read_frame::<Wire>(&mut recv).await {
                 Ok(w) => {
-                    if let Err(e) = self.on_wire(peer, &tx, w).await {
+                    if let Err(e) = self.on_wire(peer, &answers, w).await {
                         break Err(e);
                     }
                 }
@@ -1264,7 +1276,7 @@ impl Net {
         res
     }
 
-    async fn on_wire(&self, peer: EndpointId, tx: &mpsc::Sender<Wire>, w: Wire) -> Result<()> {
+    async fn on_wire(&self, peer: EndpointId, answers: &mpsc::Sender<Wire>, w: Wire) -> Result<()> {
         let daemon = self.daemon.upgrade().ok_or_else(|| anyhow!("shutting down"))?;
         if !daemon.is_member(&peer) {
             bail!("{} is no longer a member", peer.fmt_short());
@@ -1294,8 +1306,18 @@ impl Net {
                 };
                 // A refusal may quote the message (a file's name, as long as its sender likes): an answer stays short.
                 let note = note.chars().take(1000).collect();
-                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(Wire::Ack { id, state, note, to }) {
-                    bail!("it isn't reading the answers to its messages");
+                // A machine is read only as fast as its answers go out to it. However much it sends at once (an
+                // outbox that filled while this machine was away, which builds up to v0.12.17 send whole), each
+                // message is answered, and what waits here stays within the queue. Nothing waits for this loop in
+                // turn: the writer takes from the queues on its own, and what this machine sends of its own
+                // (`broadcast`, `send_msg`, the flush) never waits for room. Only one that takes no answer for this
+                // long isn't reading them.
+                match answers.send_timeout(Wire::Ack { id, state, note, to }, ANSWER_ROOM).await {
+                    Ok(()) => {}
+                    Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                        bail!("it isn't reading the answers to its messages")
+                    }
+                    Err(mpsc::error::SendTimeoutError::Closed(_)) => bail!("the link closed"),
                 }
             }
             Wire::Ack { id, state, note, to } => self.acked(&daemon, &peer, id, state, note, to),
@@ -1853,8 +1875,17 @@ mod tests {
         net.shutdown().await;
     }
 
+    /// A test on a real connection ends, whatever becomes of the connection.
+    async fn in_time(test: impl Future<Output = ()>) {
+        tokio::time::timeout(Duration::from_secs(120), test).await.expect("the test ended in time");
+    }
+
     #[tokio::test]
     async fn a_teammate_that_sends_and_never_reads_loses_the_link_and_its_mail_goes_out_on_the_next() {
+        in_time(never_reads()).await;
+    }
+
+    async fn never_reads() {
         let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
         let key = SecretKey::generate();
         let bob = key.public();
@@ -1920,6 +1951,62 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), read).await.expect("its mail and two answers");
         // And an answer that quotes a file's name quotes no more than a line or two of it.
         assert_eq!(answers, [(theirs, "malformed message".len()), (named, 1000)]);
+        endpoint.close().await;
+        net.shutdown().await;
+    }
+
+    /// What builds up to v0.12.17 do with an outbox that filled while a machine was away: all of it goes out the
+    /// moment the link is up, and again every 30 seconds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_teammate_that_sends_thousands_at_once_and_reads_the_answers_keeps_its_link() {
+        in_time(sends_thousands()).await;
+    }
+
+    async fn sends_thousands() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let key = SecretKey::generate();
+        let bob = key.public();
+        daemon.team_up(bob);
+        let (net, addr) = on_loopback(&daemon).await;
+        let to = daemon.with_store(|_, person| format!("{person}/api"));
+        let msg = |id: &str| Message {
+            id: id.into(),
+            from: "bob/web".into(),
+            from_agent: None,
+            from_repo: None,
+            to: to.clone(),
+            via: None,
+            reply_to: None,
+            body: "hi".into(),
+            wake: true,
+            notify: false,
+            sent_at: util::now_ms(),
+            approval: None,
+            files: Vec::new(),
+        };
+        let endpoint = Endpoint::builder(presets::Minimal).secret_key(key).bind().await.unwrap();
+        let conn = endpoint.connect(addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ids: Vec<String> = (0..5000).map(|_| ulid::Ulid::generate().to_string()).collect();
+        let mut frames = Vec::new();
+        for id in &ids {
+            let frame = serde_json::to_vec(&Wire::Msg { msg: msg(id) }).unwrap();
+            frames.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            frames.extend_from_slice(&frame);
+        }
+        // Sent as fast as they go, while the answers are read. (The stream is kept: dropped, it would end the link.)
+        let sent = tokio::spawn(async move { send.write_all(&frames).await.map(|()| send) });
+        let mut answered = HashSet::new();
+        while answered.len() < ids.len() {
+            match read_frame::<Wire>(&mut recv).await {
+                Ok(Wire::Ack { id, .. }) => answered.extend([id]),
+                Ok(_) => {}
+                Err(e) => panic!("the link was lost after {} of {} answers: {e:#}", answered.len(), ids.len()),
+            }
+        }
+        let _send = sent.await.unwrap().expect("every message was sent");
+        assert!(ids.iter().all(|id| answered.contains(id)), "each message has its answer");
+        assert!(conn.close_reason().is_none() && net.is_online(&bob), "the link is still up");
         endpoint.close().await;
         net.shutdown().await;
     }
