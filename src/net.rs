@@ -148,13 +148,72 @@ struct Link {
     /// state and presence of then. (Leaving one out for a full link would leave that machine with an old team: a
     /// team state goes out when it changes, and not again.)
     tx: mpsc::Sender<Wire>,
-    /// Messages for it, half as many as the answers that wait for it on its side (see `run_link`): answered one for
-    /// one, a full outbox each way fits there with room to spare, so neither side waits for the other. One that
-    /// doesn't fit stays in the outbox for the next flush.
-    mail: mpsc::Sender<Wire>,
+    /// Messages for it (see `Mail`).
+    mail: Arc<Mail>,
     conn: Connection,
     dialer: EndpointId,
     since: Instant,
+}
+
+/// The messages on one link for the machine at its other end. At most half as many wait for that machine's answer as
+/// answers wait for it on its side (see `run_link`): answered one for one, they never fill that, so a machine with
+/// this limit is never made to wait for room there by another with it, and two never wait for each other. One that
+/// doesn't fit stays in the outbox for a later flush.
+struct Mail {
+    queue: mpsc::Sender<Wire>,
+    turns: Mutex<Turns>,
+}
+
+#[derive(Default)]
+struct Turns {
+    /// On the link, and not answered yet.
+    unanswered: HashSet<String>,
+    /// Answered "retry" (the other machine can't take it now): not sent again until every other message for that
+    /// machine has had its turn, so that mail behind many of these still goes.
+    put_off: HashSet<String>,
+}
+
+impl Mail {
+    /// Puts a message on the link, once: false if as many as may are there unanswered, and it is left for later.
+    fn send(&self, msg: Message) -> bool {
+        Self::put(&self.queue, &mut self.turns.lock().unwrap(), msg)
+    }
+
+    fn put(queue: &mpsc::Sender<Wire>, turns: &mut Turns, msg: Message) -> bool {
+        if turns.unanswered.contains(&msg.id) {
+            return true;
+        }
+        let id = msg.id.clone();
+        if turns.unanswered.len() >= LINK_QUEUE / 2 || queue.try_send(Wire::Msg { msg }).is_err() {
+            return false;
+        }
+        turns.put_off.remove(&id);
+        turns.unanswered.insert(id);
+        true
+    }
+
+    /// Puts on the link what of `outbox` (the messages that wait for its machine, oldest first) fits there and has
+    /// not had its turn: not one that is there unanswered, nor one put off while another has yet to go.
+    fn flush(&self, outbox: Vec<Message>) {
+        let mut turns = self.turns.lock().unwrap();
+        let had_turn = |turns: &Turns, m: &Message| turns.unanswered.contains(&m.id) || turns.put_off.contains(&m.id);
+        if outbox.iter().all(|m| had_turn(&turns, m)) {
+            turns.put_off.clear();
+        }
+        for msg in outbox {
+            if !had_turn(&turns, &msg) && !Self::put(&self.queue, &mut turns, msg) {
+                break;
+            }
+        }
+    }
+
+    /// The other machine answered message `id`.
+    fn answered(&self, id: &str, state: &str) {
+        let mut turns = self.turns.lock().unwrap();
+        if turns.unanswered.remove(id) && state == "retry" {
+            turns.put_off.insert(id.to_string());
+        }
+    }
 }
 
 /// Where `send_msg` waits for a machine's answer for a message: its state and note.
@@ -1072,7 +1131,7 @@ impl Net {
         let (otx, orx) = oneshot::channel();
         let waiting = (*target, msg.id.clone());
         self.acks.lock().unwrap().insert(waiting.clone(), otx);
-        if mail.try_send(Wire::Msg { msg: msg.clone() }).is_err() {
+        if !mail.send(msg.clone()) {
             self.acks.lock().unwrap().remove(&waiting);
             return None;
         }
@@ -1136,8 +1195,6 @@ impl Net {
         }
     }
 
-    /// Every 2s: tell teammates if anything here changed (and at least every minute). Every 30s: resend what
-    /// the outbox still holds for connected machines (lost in a reconnect, or deferred by a busy receiver).
     /// A local session came or went: teammates hear about it right away.
     pub fn presence_changed(&self) {
         self.changed.notify_one();
@@ -1157,6 +1214,8 @@ impl Net {
         }
     }
 
+    /// Every 2s: tell teammates if anything here changed (and at least every minute). Every 30s: send what the
+    /// outbox still holds for connected machines (put off by a busy receiver, or more than fit on the link before).
     async fn presence_loop(self: Arc<Self>) {
         let mut last: Option<Presence> = None;
         let mut sent = Instant::now();
@@ -1175,17 +1234,18 @@ impl Net {
             }
             if flushed.elapsed() > Duration::from_secs(30) {
                 flushed = Instant::now();
-                let stale = util::now_ms() - 20_000;
-                let links: Vec<(EndpointId, mpsc::Sender<Wire>)> =
-                    self.links.lock().unwrap().iter().map(|(id, l)| (*id, l.mail.clone())).collect();
-                for (id, mail) in links {
-                    for msg in daemon.outbox_for(&id).into_iter().filter(|m| m.sent_at < stale) {
-                        if mail.try_send(Wire::Msg { msg }).is_err() {
-                            break;
-                        }
-                    }
-                }
+                self.flush(&daemon);
             }
+        }
+    }
+
+    /// Sends what the outbox holds for each connected machine, but for what was sent only just now.
+    fn flush(&self, daemon: &Daemon) {
+        let stale = util::now_ms() - 20_000;
+        let links: Vec<(EndpointId, Arc<Mail>)> =
+            self.links.lock().unwrap().iter().map(|(id, l)| (*id, l.mail.clone())).collect();
+        for (id, mail) in links {
+            mail.flush(daemon.outbox_for(&id).into_iter().filter(|m| m.sent_at < stale).collect());
         }
     }
 
@@ -1202,7 +1262,8 @@ impl Net {
         // Answers for its messages, written before messages for it. Only the loop below adds to them, and waits for
         // room (see `on_wire`).
         let (answers, mut answers_rx) = mpsc::channel::<Wire>(LINK_QUEUE);
-        let (mail, mut mail_rx) = mpsc::channel::<Wire>(LINK_QUEUE / 2);
+        let (queue, mut mail_rx) = mpsc::channel::<Wire>(LINK_QUEUE / 2);
+        let mail = Arc::new(Mail { queue, turns: Default::default() });
         let id = self.next_link.fetch_add(1, Ordering::Relaxed);
         {
             let mut links = self.links.lock().unwrap();
@@ -1241,17 +1302,13 @@ impl Net {
             let _ = tx.try_send(for_peer(&Wire::State { state: Box::new(state) }, &peer));
         }
         let _ = tx.try_send(Wire::Presence { presence: daemon.presence().await });
-        for msg in daemon.outbox_for(&peer) {
-            if mail.try_send(Wire::Msg { msg }).is_err() {
-                break;
-            }
-        }
+        mail.flush(daemon.outbox_for(&peer));
         drop(daemon);
 
         let res = loop {
             match read_frame::<Wire>(&mut recv).await {
                 Ok(w) => {
-                    if let Err(e) = self.on_wire(peer, &answers, w).await {
+                    if let Err(e) = self.on_wire(peer, &answers, &mail, w).await {
                         break Err(e);
                     }
                 }
@@ -1276,7 +1333,7 @@ impl Net {
         res
     }
 
-    async fn on_wire(&self, peer: EndpointId, answers: &mpsc::Sender<Wire>, w: Wire) -> Result<()> {
+    async fn on_wire(&self, peer: EndpointId, answers: &mpsc::Sender<Wire>, mail: &Mail, w: Wire) -> Result<()> {
         let daemon = self.daemon.upgrade().ok_or_else(|| anyhow!("shutting down"))?;
         if !daemon.is_member(&peer) {
             bail!("{} is no longer a member", peer.fmt_short());
@@ -1322,7 +1379,10 @@ impl Net {
                     Err(mpsc::error::SendTimeoutError::Closed(_)) => bail!("the link closed"),
                 }
             }
-            Wire::Ack { id, state, note, to } => self.acked(&daemon, &peer, id, state, note, to),
+            Wire::Ack { id, state, note, to } => {
+                mail.answered(&id, &state);
+                self.acked(&daemon, &peer, id, state, note, to)
+            }
         }
         Ok(())
     }
@@ -1953,6 +2013,108 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), read).await.expect("its mail and two answers");
         // And an answer that quotes a file's name quotes no more than a line or two of it.
         assert_eq!(answers, [(theirs, "malformed message".len()), (named, 1000)]);
+        endpoint.close().await;
+        net.shutdown().await;
+    }
+
+    fn mail(id: &str, from: &str, to: &str) -> Message {
+        Message {
+            id: id.into(),
+            from: from.into(),
+            from_agent: None,
+            from_repo: None,
+            to: to.into(),
+            via: None,
+            reply_to: None,
+            body: "hi".into(),
+            wake: true,
+            notify: false,
+            sent_at: util::now_ms() - 60_000,
+            approval: None,
+            files: Vec::new(),
+        }
+    }
+
+    /// The ids of the next `n` messages a machine is sent.
+    async fn next_mail(recv: &mut RecvStream, n: usize) -> Vec<String> {
+        let mut ids = Vec::new();
+        while ids.len() < n {
+            if let Wire::Msg { msg } = read_frame::<Wire>(recv).await.unwrap() {
+                ids.push(msg.id);
+            }
+        }
+        ids
+    }
+
+    /// Answers each of `ids` with `state`, and waits until the other machine has read that: it reads in order, and
+    /// has by then answered a message sent after them. Returns the ids of the messages it sent meanwhile.
+    async fn answer(send: &mut SendStream, recv: &mut RecvStream, ids: &[String], state: &str) -> Vec<String> {
+        for id in ids {
+            let ack = Wire::Ack { id: id.clone(), state: state.into(), note: String::new(), to: None };
+            write_frame(send, &ack).await.unwrap();
+        }
+        let after = ulid::Ulid::generate().to_string();
+        write_frame(send, &Wire::Msg { msg: mail(&after, "", "alex/api") }).await.unwrap();
+        let mut sent = Vec::new();
+        loop {
+            match read_frame::<Wire>(recv).await.unwrap() {
+                Wire::Ack { id, .. } if id == after => return sent,
+                Wire::Msg { msg } => sent.push(msg.id),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mail_behind_what_a_machine_puts_off_gets_its_turn_and_only_so_much_waits_for_answers() {
+        in_time(takes_turns()).await;
+    }
+
+    async fn takes_turns() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let key = SecretKey::generate();
+        let bob = key.public();
+        daemon.team_up(bob);
+        let (net, addr) = on_loopback(&daemon).await;
+        // More waits for bob's machine than a link takes at once.
+        let ids: Vec<String> = (0..300).map(|_| ulid::Ulid::generate().to_string()).collect();
+        let add = |id: &str| {
+            daemon.with_store(|store, _| store.outbox_add(&bob.to_string(), &mail(id, "alex/api", "bob/web"), None))
+        };
+        ids.iter().for_each(|id| add(id).unwrap());
+        let (fits, behind) = ids.split_at(LINK_QUEUE / 2);
+        let endpoint = Endpoint::builder(presets::Minimal).secret_key(key).bind().await.unwrap();
+        let conn = endpoint.connect(addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &Wire::Hello { team: daemon.team_id().unwrap(), proto: PROTO }).await.unwrap();
+        assert_eq!(next_mail(&mut recv, fits.len()).await, fits);
+        let unanswered = || {
+            let mail = net.links.lock().unwrap()[&bob].mail.clone();
+            let turns = mail.turns.lock().unwrap();
+            turns.unanswered.len()
+        };
+        // None is answered yet: a flush puts no more on the link, however fast the link took those.
+        net.flush(&daemon);
+        assert!(answer(&mut send, &mut recv, &[], "").await.is_empty());
+        assert_eq!(unanswered(), fits.len());
+        // Bob's machine can take none of them now. The next flush is for the mail behind them, which it takes.
+        assert!(answer(&mut send, &mut recv, fits, "retry").await.is_empty());
+        net.flush(&daemon);
+        assert_eq!(next_mail(&mut recv, behind.len()).await, behind);
+        assert!(answer(&mut send, &mut recv, behind, "queued").await.is_empty());
+        assert_eq!(daemon.outbox_for(&bob).len(), fits.len());
+        // Every message has had its turn: the ones put off get theirs again.
+        net.flush(&daemon);
+        assert_eq!(next_mail(&mut recv, fits.len()).await, fits);
+        // While those wait for an answer, a new one stays in the outbox; once they are answered, it goes.
+        let late = ulid::Ulid::generate().to_string();
+        add(&late).unwrap();
+        net.flush(&daemon);
+        assert!(answer(&mut send, &mut recv, &[], "").await.is_empty());
+        assert_eq!(unanswered(), fits.len());
+        assert!(answer(&mut send, &mut recv, fits, "queued").await.is_empty());
+        net.flush(&daemon);
+        assert_eq!(next_mail(&mut recv, 1).await, [late]);
         endpoint.close().await;
         net.shutdown().await;
     }
