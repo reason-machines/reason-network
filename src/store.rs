@@ -192,8 +192,21 @@ impl Store {
     pub fn delivery_status(&self, key: &str, ids: &[String]) -> Result<Vec<serde_json::Value>> {
         anyhow::ensure!(ids.len() <= 100, "request at most 100 delivery receipts");
         let mut out = Vec::new();
+        // Any session on this machine reads any receipt kept here: one daemon serves one person, and the session that
+        // sent a message is often gone (finished, restarted) by the time someone asks after it. A receipt another
+        // session sent names that session (`sentBy`), so `unknown` means only that this machine keeps no such receipt.
         for id in ids {
-            let found = self.db.query_row("SELECT recipient,stage,sent_at,updated_at FROM sent_receipts WHERE id=?1 AND sender_key=?2 AND sent_at>=?3", params![id,key,crate::util::now_ms()-RECEIPT_KEEP_MS], |r| Ok(serde_json::json!({"id":id,"recipient":r.get::<_,String>(0)?,"stage":r.get::<_,String>(1)?,"sentAt":r.get::<_,i64>(2)?,"updatedAt":r.get::<_,i64>(3)?}))).optional()?;
+            let found = self.db.query_row(
+                "SELECT recipient,stage,sent_at,updated_at,sender_key,sender FROM sent_receipts WHERE id=?1 AND sent_at>=?2",
+                params![id, crate::util::now_ms() - RECEIPT_KEEP_MS],
+                |r| {
+                    let mut v = serde_json::json!({"id":id,"recipient":r.get::<_,String>(0)?,"stage":r.get::<_,String>(1)?,"sentAt":r.get::<_,i64>(2)?,"updatedAt":r.get::<_,i64>(3)?});
+                    if r.get::<_, String>(4)? != key {
+                        v["sentBy"] = r.get::<_, String>(5)?.into();
+                    }
+                    Ok(v)
+                },
+            ).optional()?;
             out.push(found.unwrap_or_else(|| serde_json::json!({"id":id,"stage":"unknown"})));
         }
         Ok(out)
@@ -1600,6 +1613,10 @@ mod tests {
         }
     }
 
+    fn stage_of_own(store: &Store) -> serde_json::Value {
+        store.delivery_status("sender", &["accepted".into()]).unwrap()[0].clone()
+    }
+
     #[test]
     fn receipts_track_remote_refusal_and_only_the_approved_matching_terminal_reply() {
         let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
@@ -1625,7 +1642,11 @@ mod tests {
         assert_eq!(stage(), "accepted");
         store.settle_held(&[reply.id], true).unwrap();
         assert_eq!(stage(), "replied");
-        assert_eq!(store.delivery_status("other-session", &["accepted".into()]).unwrap()[0]["stage"], "unknown");
+        // Another session on this machine (the sender since restarted, say) reads it too, told who sent it.
+        let other = &store.delivery_status("other-session", &["accepted".into()]).unwrap()[0];
+        assert_eq!(other["stage"], "replied");
+        assert_eq!(other["sentBy"], outgoing.from.as_str());
+        assert!(stage_of_own(&store).get("sentBy").is_none());
     }
 
     #[test]
