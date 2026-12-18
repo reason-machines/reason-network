@@ -555,6 +555,7 @@ Or paste the invite line into any agent.
 | `lan` | `true` | find teammates on the local network (mDNS) |
 | `auto_update` | `true` | install new releases when they come out (checked every few hours) |
 | `reason` | `false` | list your live Reason sessions (set by `reason-network setup`) |
+| `relay_tls` | `embedded` | `"system"` verifies relay and other non-peer TLS (e.g. pkarr publishing) against the operating system's certificate store instead of the compiled-in roots; for a TLS-inspecting proxy (read when the daemon starts) |
 | `debug_log` | `false` | write the networking library's events to `debug.log`, on this computer only (read when the daemon starts) |
 | `inbound` | accept | see above |
 | `folders` | none | folders whose sessions are never shared, e.g. `"~/personal" = "off"` (`reason-network folder <path> off`, `on` undoes it) |
