@@ -230,14 +230,38 @@ pub fn load_key() -> Result<SecretKey> {
 /// The key in `path`; a new one, kept there, only when there is no such file yet. A file that is there but can't be
 /// read (held by a scanner for a moment, a permission) is an error and is left as it is: a new key in its place would
 /// make this a different machine, one that no team knows. The key is its owner's alone to read (mode 0600; on Windows,
-/// as the profile folder it is in): from the moment it is made, and one found readable by others is made so.
+/// as the profile folder it is in): from the moment it is made, and one found readable by others is made so where it
+/// can be.
 fn load_key_at(path: &std::path::Path) -> Result<SecretKey> {
+    load_key_with(path, keep_private)
+}
+
+/// Makes a key that others on this computer can read its owner's alone.
+#[cfg(unix)]
+fn keep_private(key: &std::path::Path) -> std::io::Result<()> {
+    if std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(key)?) & 0o077 != 0 {
+        util::chmod(key, 0o600)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn keep_private(_: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// `load_key_at`, given what makes a key private: that can fail, and a test makes it.
+fn load_key_with(
+    path: &std::path::Path,
+    keep_private: impl Fn(&std::path::Path) -> std::io::Result<()>,
+) -> Result<SecretKey> {
     match std::fs::read(path) {
         Ok(bytes) => {
             let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| anyhow!("{} is corrupt", path.display()))?;
-            #[cfg(unix)]
-            if std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(path)?) & 0o077 != 0 {
-                util::chmod(path, 0o600)?;
+            // Where it can't be (the key is mounted read-only, or is another user's file, as for a bot), it is used
+            // as it is, as it was before keys were made private.
+            if let Err(e) = keep_private(path) {
+                log(&format!("{} may be readable by others, and couldn't be made private: {e}", path.display()));
             }
             return Ok(SecretKey::from_bytes(&arr));
         }
@@ -690,6 +714,18 @@ mod tests {
         util::chmod(&path, 0o644).unwrap();
         assert!(load_key_at(&path).is_err());
         assert_eq!(mode(), 0o644);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A key this machine can read and can't change (mounted read-only for a bot, say) is used as it is, as it was
+    /// before keys were made private.
+    #[test]
+    fn a_machine_key_that_cant_be_made_private_still_loads() {
+        let dir = scratch_dir();
+        let path = dir.join("machine.key");
+        let key = load_key_at(&path).unwrap();
+        let denied = |_: &std::path::Path| Err(std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(load_key_with(&path, denied).unwrap().to_bytes(), key.to_bytes());
         std::fs::remove_dir_all(&dir).ok();
     }
 
