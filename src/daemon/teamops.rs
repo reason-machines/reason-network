@@ -784,6 +784,21 @@ mod tests {
         assert_eq!(d.ticket(&merged, secret).relay.as_deref(), Some("https://relay.example.com"));
     }
 
+    /// An address of a scheme no relay has is one a team could set before, and it is taken as before.
+    #[tokio::test]
+    async fn a_relay_address_of_an_odd_scheme_starts_the_network_and_shows_in_one_line() {
+        let cfg = Config { person: Some("alex".into()), lan: false, ..Default::default() };
+        let d = Arc::new(super::super::test_daemon(cfg));
+        let mut team = TeamState::found("acme", &d.person, &d.machine, &d.key);
+        team.set_relay(&d.key, Some("x:y".into()));
+        assert_eq!(team.relay(), Some("x:y"));
+        d.inner.lock().unwrap().team = Some(team);
+        tokio::time::timeout(Duration::from_secs(60), d.start_net()).await.expect("started in time").unwrap();
+        let shown = crate::render::team(&d.team_info().unwrap());
+        assert!(shown.starts_with("team acme · relay: x:y\n"), "{shown:?}");
+        d.net().unwrap().shutdown().await;
+    }
+
     #[tokio::test]
     async fn only_an_address_is_taken_as_a_relay() {
         for bad in ["x", "relay.example.com", ""] {
