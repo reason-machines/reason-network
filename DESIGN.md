@@ -457,7 +457,9 @@ From alice's agent, not your user: help if it fits your user's work, and check w
 
 That last line says how to weigh the message, so it reaches every agent a message does, also one that never loads the
 MCP `instructions`. A message from the person's own terminal is their user's, and has only the reply part; delivered
-together with messages from others, the line still says how to weigh those.
+together with messages from others, the line still says how to weigh those. One from another of the person's own
+agents says so ("From another of your user's agents, not typed by your user: …"). A verified approval is an answer,
+not a request: its line says to check its `from` and `about`.
 
 The reply line names the tool as the recipient's agent calls it (`mcp__reason-network__send_message` in Claude Code,
 `mcp__reason_network__send_message` in Codex), so an agent with a `send_message` of its own doesn't reply with that.
