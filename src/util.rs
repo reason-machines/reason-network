@@ -271,7 +271,8 @@ pub fn chmod(path: &Path, mode: u32) -> std::io::Result<()> {
 /// Writes `content` to `path` whole or not at all: to a file beside it, which is then renamed over it, so a crash or a
 /// full disk can't leave a half-written file where the real one was (`std::fs::write` empties the file first). The
 /// file keeps its permissions, and a symlink is written through, so it stays one. A write that fails leaves `path` as
-/// it was and no temporary file behind.
+/// it was and no temporary file behind. The file beside it is new and has those permissions from the moment it is
+/// made: what is written may hold tokens, and a file anyone can open for an instant can be read from then on.
 pub fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let linked = path.symlink_metadata().is_ok_and(|m| m.is_symlink());
@@ -280,13 +281,24 @@ pub fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<(
     let mut name = target.clone().into_os_string();
     name.push(".tmp-reason");
     let tmp = std::path::PathBuf::from(name);
+    let kept = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    // One left by a write that was cut short may be open to others, or held open by them: it is never written into.
+    std::fs::remove_file(&tmp).ok();
     let written = (|| {
-        let mut file = File::create(&tmp)?;
+        let mut new = File::options();
+        new.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(kept) = &kept {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            new.mode(kept.mode() & 0o777);
+        }
+        let mut file = new.open(&tmp)?;
         file.write_all(content.as_ref())?;
         file.sync_all()?;
         drop(file);
-        if let Ok(meta) = std::fs::metadata(&target) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
+        // The umask may have taken some of them away.
+        if let Some(kept) = kept {
+            std::fs::set_permissions(&tmp, kept)?;
         }
         std::fs::rename(&tmp, &target)
     })();
@@ -408,6 +420,34 @@ mod tests {
         chmod(&path, 0o600).unwrap();
         write_atomic(&path, "new\n").unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Text that notes the temporary file's permissions when `write_atomic` asks for it: the file is made by then, and
+    /// nothing is in it yet.
+    #[cfg(unix)]
+    struct Peek(std::path::PathBuf, std::cell::Cell<u32>);
+
+    #[cfg(unix)]
+    impl AsRef<[u8]> for Peek {
+        fn as_ref(&self) -> &[u8] {
+            use std::os::unix::fs::PermissionsExt;
+            self.1.set(std::fs::metadata(&self.0).unwrap().permissions().mode() & 0o777);
+            b"token\n"
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_temporary_file_is_never_more_open_than_the_file_it_replaces() {
+        let dir = folder();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "old\n").unwrap();
+        chmod(&path, 0o600).unwrap();
+        let text = Peek(dir.join("config.toml.tmp-reason"), Default::default());
+        write_atomic(&path, &text).unwrap();
+        assert_eq!(text.1.get(), 0o600, "only its owner could read it from the moment it was made");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "token\n");
         std::fs::remove_dir_all(&dir).ok();
     }
 

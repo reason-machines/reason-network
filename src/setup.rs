@@ -147,20 +147,10 @@ fn write_file(path: &Path, content: &str, dry: bool) -> Result<bool> {
     if path.exists() && !backup.exists() && !wired {
         std::fs::copy(path, &backup)?;
     }
-    // A config that is a symlink (kept in a dotfiles repository, say) is written through the link, so it stays one:
-    // the rename below would otherwise put a plain file in its place and cut it off from where the person keeps it.
-    // (Only a link is resolved, so a plain path goes through exactly as before.)
-    let linked = path.symlink_metadata().is_ok_and(|m| m.is_symlink());
-    let target =
-        if linked { std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()) } else { path.to_path_buf() };
-    // Write then rename, so an agent never reads a half-written file.
-    let tmp = PathBuf::from(format!("{}.tmp-reason", target.display()));
-    std::fs::write(&tmp, content)?;
-    // Keep its permissions (a config holding tokens may be 0600).
-    if let Ok(meta) = std::fs::metadata(&target) {
-        std::fs::set_permissions(&tmp, meta.permissions())?;
-    }
-    std::fs::rename(&tmp, &target)?;
+    // Whole or not at all, so an agent never reads a half-written file; with the permissions the file had (a config
+    // holding tokens may be 0600) from the first byte; and through a symlink (a config kept in a dotfiles repository,
+    // say), so it stays one.
+    crate::util::write_atomic(path, content)?;
     Ok(true)
 }
 
@@ -1764,6 +1754,27 @@ mod tests {
             assert_eq!(names, ["settings.json"]);
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_file_left_behind_is_replaced_not_written_into() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let path = file("mcp.json", "{}\n");
+        crate::util::chmod(&path, 0o600).unwrap();
+        // Left by a write that was cut short, readable by anyone, and held open by someone else since.
+        let left = PathBuf::from(format!("{}.tmp-reason", path.display()));
+        std::fs::write(&left, "").unwrap();
+        crate::util::chmod(&left, 0o644).unwrap();
+        let mut held = std::fs::File::open(&left).unwrap();
+        assert!(write_file(&path, "{\"token\": \"secret\"}\n", false).unwrap());
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "", "the file they hold is not the one the config was written to");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"token\": \"secret\"}\n");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     /// A file in a folder of its own.
