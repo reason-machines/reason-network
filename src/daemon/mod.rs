@@ -589,6 +589,13 @@ impl Daemon {
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store, &str) -> R) -> R {
         f(&self.inner.lock().unwrap().store, &self.person)
     }
+
+    /// Puts this machine in a team with `teammate`'s, for tests outside the daemon.
+    pub(crate) fn team_up(&self, teammate: iroh::EndpointId) {
+        let mut team = TeamState::found("acme", &self.person, &self.machine, &self.key);
+        team.put_member(&self.key, teammate, "bob", "xps", true);
+        self.inner.lock().unwrap().team = Some(team);
+    }
 }
 
 #[cfg(test)]

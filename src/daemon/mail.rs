@@ -1355,9 +1355,7 @@ fn clean(m: Message) -> Result<Message> {
     let ok = |s: &str, extra: &str| {
         !s.is_empty() && s.len() <= 120 && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
     };
-    // Every engine names a message by a ULID, as written: one id, in one case.
-    let canonical = Ulid::from_string(&m.id).is_ok_and(|u| u.to_string() == m.id);
-    if !canonical || !ok(&m.from, "-/") || !ok(&m.to, "-/") {
+    if !m.has_id() || !ok(&m.from, "-/") || !ok(&m.to, "-/") {
         bail!("malformed message");
     }
     // Held to what its sender's machine checks (as are its files, below): past that, it is refused and nothing kept.

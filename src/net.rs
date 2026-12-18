@@ -36,6 +36,9 @@ pub const JOIN_ALPN: &[u8] = b"tincan/join/1";
 const PROTO: u32 = 1;
 const MAX_FRAME: usize = 4 << 20;
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many frames wait to be written to one teammate's machine before it counts as not reading (see `Link`). One
+/// that reads what it is sent keeps them near none.
+const LINK_QUEUE: usize = 512;
 /// Two machines that dial each other at once open their connections within this long of each other.
 const DIALED_TOGETHER: Duration = Duration::from_secs(5);
 /// The relay of a team that doesn't run its own while this machine has no list of Reason's relays (see `relays`).
@@ -135,7 +138,12 @@ pub struct LinkInfo {
 #[derive(Clone)]
 struct Link {
     id: u64,
-    tx: mpsc::UnboundedSender<Wire>,
+    /// What the other machine must get: answers for its messages, team state, presence. Written first. When it is
+    /// full, that machine has stopped reading and the link is dropped; a new one starts with all of it again.
+    tx: mpsc::Sender<Wire>,
+    /// Messages for it, half as many: answered one for one, they leave the other machine's `tx` room to spare. One
+    /// that doesn't fit stays in the outbox for the next flush.
+    mail: mpsc::Sender<Wire>,
     conn: Connection,
     dialer: EndpointId,
     since: Instant,
@@ -1012,7 +1020,9 @@ impl Net {
 
     pub fn broadcast(&self, w: &Wire) {
         for (peer, l) in self.links.lock().unwrap().iter() {
-            let _ = l.tx.send(for_peer(w, peer));
+            if let Err(mpsc::error::TrySendError::Full(_)) = l.tx.try_send(for_peer(w, peer)) {
+                l.conn.close(0u32.into(), b"not reading");
+            }
         }
     }
 
@@ -1050,11 +1060,11 @@ impl Net {
     /// Sends a message and waits briefly for the receiving machine's verdict. `None`: not connected or no
     /// answer in time; the caller keeps it in the outbox.
     pub async fn send_msg(&self, target: &EndpointId, msg: &Message) -> Option<(String, String)> {
-        let tx = self.links.lock().unwrap().get(target).map(|l| l.tx.clone())?;
+        let mail = self.links.lock().unwrap().get(target).map(|l| l.mail.clone())?;
         let (otx, orx) = oneshot::channel();
         let waiting = (*target, msg.id.clone());
         self.acks.lock().unwrap().insert(waiting.clone(), otx);
-        if tx.send(Wire::Msg { msg: msg.clone() }).is_err() {
+        if mail.try_send(Wire::Msg { msg: msg.clone() }).is_err() {
             self.acks.lock().unwrap().remove(&waiting);
             return None;
         }
@@ -1158,11 +1168,13 @@ impl Net {
             if flushed.elapsed() > Duration::from_secs(30) {
                 flushed = Instant::now();
                 let stale = util::now_ms() - 20_000;
-                let links: Vec<(EndpointId, mpsc::UnboundedSender<Wire>)> =
-                    self.links.lock().unwrap().iter().map(|(id, l)| (*id, l.tx.clone())).collect();
-                for (id, tx) in links {
+                let links: Vec<(EndpointId, mpsc::Sender<Wire>)> =
+                    self.links.lock().unwrap().iter().map(|(id, l)| (*id, l.mail.clone())).collect();
+                for (id, mail) in links {
                     for msg in daemon.outbox_for(&id).into_iter().filter(|m| m.sent_at < stale) {
-                        let _ = tx.send(Wire::Msg { msg });
+                        if mail.try_send(Wire::Msg { msg }).is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -1178,7 +1190,8 @@ impl Net {
 
         // Both sides may dial at once. Both keep the connection dialed by the smaller id.
         let dialer = if outgoing { self.me } else { peer };
-        let (tx, mut rx) = mpsc::unbounded_channel::<Wire>();
+        let (tx, mut rx) = mpsc::channel::<Wire>(LINK_QUEUE);
+        let (mail, mut mail_rx) = mpsc::channel::<Wire>(LINK_QUEUE / 2);
         let id = self.next_link.fetch_add(1, Ordering::Relaxed);
         {
             let mut links = self.links.lock().unwrap();
@@ -1190,27 +1203,36 @@ impl Net {
                 }
                 old.conn.close(0u32.into(), b"replaced");
             }
-            links.insert(peer, Link { id, tx: tx.clone(), conn: conn.clone(), dialer, since: Instant::now() });
+            let (tx, since) = (tx.clone(), Instant::now());
+            links.insert(peer, Link { id, tx, mail: mail.clone(), conn: conn.clone(), dialer, since });
         }
         log(&format!("connected to {} ({})", peer.fmt_short(), if outgoing { "out" } else { "in" }));
         daemon.usage_transport("reconnected", false, 0);
         let paths = tokio::spawn(log_paths(conn.clone(), self.daemon.clone()));
 
         let writer = tokio::spawn(async move {
-            while let Some(w) = rx.recv().await {
+            loop {
+                let w = tokio::select! {
+                    biased;
+                    Some(w) = rx.recv() => w,
+                    Some(w) = mail_rx.recv() => w,
+                    else => break,
+                };
                 if write_frame(&mut send, &w).await.is_err() {
                     break;
                 }
             }
             let _ = send.finish();
         });
-        let _ = tx.send(Wire::Hello { team, proto: PROTO });
+        let _ = tx.try_send(Wire::Hello { team, proto: PROTO });
         if let Some(state) = daemon.team_state() {
-            let _ = tx.send(for_peer(&Wire::State { state: Box::new(state) }, &peer));
+            let _ = tx.try_send(for_peer(&Wire::State { state: Box::new(state) }, &peer));
         }
-        let _ = tx.send(Wire::Presence { presence: daemon.presence().await });
+        let _ = tx.try_send(Wire::Presence { presence: daemon.presence().await });
         for msg in daemon.outbox_for(&peer) {
-            let _ = tx.send(Wire::Msg { msg });
+            if mail.try_send(Wire::Msg { msg }).is_err() {
+                break;
+            }
         }
         drop(daemon);
 
@@ -1242,7 +1264,7 @@ impl Net {
         res
     }
 
-    async fn on_wire(&self, peer: EndpointId, tx: &mpsc::UnboundedSender<Wire>, w: Wire) -> Result<()> {
+    async fn on_wire(&self, peer: EndpointId, tx: &mpsc::Sender<Wire>, w: Wire) -> Result<()> {
         let daemon = self.daemon.upgrade().ok_or_else(|| anyhow!("shutting down"))?;
         if !daemon.is_member(&peer) {
             bail!("{} is no longer a member", peer.fmt_short());
@@ -1262,13 +1284,19 @@ impl Net {
                 daemon.save_presence(&peer, &rem);
                 self.remote.lock().unwrap().insert(peer, rem);
             }
+            // An id no engine makes names no message its sender waits on, and may be as long as a frame: not answered.
+            Wire::Msg { msg } if !msg.has_id() => {}
             Wire::Msg { msg } => {
                 let id = msg.id.clone();
                 let (state, note, to) = match daemon.receive_readdressed(peer, msg) {
                     Ok(v) => v,
                     Err(e) => ("refused".into(), format!("{e:#}"), None),
                 };
-                let _ = tx.send(Wire::Ack { id, state, note, to });
+                // A refusal may quote the message (a file's name, as long as its sender likes): an answer stays short.
+                let note = note.chars().take(1000).collect();
+                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(Wire::Ack { id, state, note, to }) {
+                    bail!("it isn't reading the answers to its messages");
+                }
             }
             Wire::Ack { id, state, note, to } => self.acked(&daemon, &peer, id, state, note, to),
         }
@@ -1823,6 +1851,77 @@ mod tests {
         net.acked(&daemon, &bob, id, "queued".into(), "ok".into(), None);
         assert_eq!(verdict.await.unwrap(), ("queued".into(), "ok".into()));
         assert!(daemon.outbox_for(&bob).is_empty());
+        net.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_teammate_that_sends_and_never_reads_loses_the_link_and_its_mail_goes_out_on_the_next() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let key = SecretKey::generate();
+        let bob = key.public();
+        daemon.team_up(bob);
+        let (net, addr) = on_loopback(&daemon).await;
+        let msg = |id: &str, from: &str| Message {
+            id: id.into(),
+            from: from.into(),
+            from_agent: None,
+            from_repo: None,
+            to: "bob/web".into(),
+            via: None,
+            reply_to: None,
+            body: "hi".into(),
+            wake: true,
+            notify: false,
+            sent_at: util::now_ms(),
+            approval: None,
+            files: Vec::new(),
+        };
+        let (ours, theirs) = (ulid::Ulid::generate().to_string(), ulid::Ulid::generate().to_string());
+        daemon.with_store(|store, _| store.outbox_add(&bob.to_string(), &msg(&ours, "alex/api"), None).unwrap());
+        // Bob's machine, which takes little that it hasn't read, so that what it leaves unread backs up here soon.
+        let unread = iroh::endpoint::QuicTransportConfig::builder().stream_receive_window(4096u32.into()).build();
+        let endpoint = Endpoint::builder(presets::Minimal).secret_key(key).transport_config(unread);
+        let endpoint = endpoint.bind().await.unwrap();
+
+        // Each message is answered (these, from nobody, with a refusal), and bob's machine reads none of the answers.
+        let conn = endpoint.connect(addr.clone(), ALPN).await.unwrap();
+        let (mut send, _unread) = conn.open_bi().await.unwrap();
+        let frame = serde_json::to_vec(&Wire::Msg { msg: msg(&theirs, "") }).unwrap();
+        let frame = [&(frame.len() as u32).to_be_bytes()[..], &frame].concat();
+        let flood = async {
+            while send.write_all(&frame).await.is_ok() {}
+            conn.closed().await;
+        };
+        let dropped = tokio::time::timeout(Duration::from_secs(10), flood).await;
+        assert!(dropped.is_ok(), "answers were kept without end for a teammate that reads none");
+
+        // It connects again and reads: the mail that waited for it here comes again, and an id no engine makes (as
+        // long as its sender likes) is not answered, where the messages after it are.
+        let conn = endpoint.connect(addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let named = ulid::Ulid::generate().to_string();
+        let file = crate::proto::Attachment { name: "n".repeat(100_000), content: "\u{1}".into(), path: None };
+        for m in [
+            msg(&"0".repeat(100_000), ""),
+            msg(&theirs, ""),
+            Message { to: "alex/api".into(), files: vec![file], ..msg(&named, "bob/web") },
+        ] {
+            write_frame(&mut send, &Wire::Msg { msg: m }).await.unwrap();
+        }
+        let (mut resent, mut answers) = (false, Vec::new());
+        let read = async {
+            while !resent || answers.len() < 2 {
+                match read_frame::<Wire>(&mut recv).await.unwrap() {
+                    Wire::Msg { msg } => resent |= msg.id == ours,
+                    Wire::Ack { id, note, .. } => answers.push((id, note.chars().count())),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), read).await.expect("its mail and two answers");
+        // And an answer that quotes a file's name quotes no more than a line or two of it.
+        assert_eq!(answers, [(theirs, "malformed message".len()), (named, 1000)]);
+        endpoint.close().await;
         net.shutdown().await;
     }
 
