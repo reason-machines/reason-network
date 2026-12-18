@@ -39,10 +39,6 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many frames of a kind wait to be written to one teammate's machine (see `Link`). One that reads what it is
 /// sent keeps them near none.
 const LINK_QUEUE: usize = 512;
-/// How long an answer waits for room among those before its machine counts as not reading (see `Net::on_wire`).
-/// Nothing more is read from that machine meanwhile, so waiting takes no memory, and it may take a while: on a slow
-/// link, one large message being written holds up the answers behind it.
-const ANSWER_ROOM: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// Two machines that dial each other at once open their connections within this long of each other.
 const DIALED_TOGETHER: Duration = Duration::from_secs(5);
 /// The relay of a team that doesn't run its own while this machine has no list of Reason's relays (see `relays`).
@@ -1365,18 +1361,22 @@ impl Net {
                 };
                 // A refusal may quote the message (a file's name, as long as its sender likes): an answer stays short.
                 let note = note.chars().take(1000).collect();
+                // The wait below can be long: nothing of the daemon is held through it.
+                drop(daemon);
                 // A machine is read only as fast as its answers go out to it. However much it sends at once (an
                 // outbox that filled while this machine was away, which builds up to v0.12.17 send whole), each
                 // message is answered, and what waits here stays within the queue. Nothing waits for this loop in
                 // turn: the writer takes from the queues on its own, and what this machine sends of its own
-                // (`broadcast`, `send_msg`, the flush) never waits for room. Only one that takes no answer for this
-                // long isn't reading them.
-                match answers.send_timeout(Wire::Ack { id, state, note, to }, ANSWER_ROOM).await {
-                    Ok(()) => {}
-                    Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
-                        bail!("it isn't reading the answers to its messages")
-                    }
-                    Err(mpsc::error::SendTimeoutError::Closed(_)) => bail!("the link closed"),
+                // (`broadcast`, `send_msg`, the flush) never waits for room.
+                //
+                // The wait has no time limit: on a slow link a large message being written holds up the answers
+                // behind it for as long as it takes, and a machine that reads all it is sent is not to lose its link
+                // to a timer. One that reads nothing is read no further, and that is all it gets: this link's queues
+                // and this loop, until its connection ends (gone, QUIC ends it within 30 seconds; it hangs up; the
+                // network here stops; `broadcast` finds it not reading). The writer ends with the connection, and
+                // this wait with the writer.
+                if answers.send(Wire::Ack { id, state, note, to }).await.is_err() {
+                    bail!("the link closed");
                 }
             }
             Wire::Ack { id, state, note, to } => {
@@ -1943,8 +1943,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_teammate_that_sends_and_never_reads_loses_the_link_and_its_mail_goes_out_on_the_next() {
+    async fn a_teammate_that_sends_and_never_reads_is_read_no_further_and_its_mail_goes_out_on_the_next_link() {
         in_time(never_reads()).await;
+    }
+
+    /// Sends `frame` again and again on a link whose other end is read by nobody here, until no more of it is taken:
+    /// the machine at the other end has stopped reading. The link is still there then.
+    async fn send_until_unread(send: &mut SendStream, frame: &[u8]) {
+        while let Ok(sent) = tokio::time::timeout(Duration::from_secs(1), send.write_all(frame)).await {
+            sent.expect("the link is kept");
+        }
     }
 
     async fn never_reads() {
@@ -1976,16 +1984,25 @@ mod tests {
         let endpoint = endpoint.bind().await.unwrap();
 
         // Each message is answered (these, from nobody, with a refusal), and bob's machine reads none of the answers.
+        // Once as many wait for it as may, nothing more is read from it: it gets to send only so much, and what is
+        // kept for it here has an end. It is not dropped for that (a machine that only reads slowly isn't either),
+        // and the mail that waits for it stays in the outbox.
         let conn = endpoint.connect(addr.clone(), ALPN).await.unwrap();
         let (mut send, _unread) = conn.open_bi().await.unwrap();
         let frame = serde_json::to_vec(&Wire::Msg { msg: msg(&theirs, "") }).unwrap();
         let frame = [&(frame.len() as u32).to_be_bytes()[..], &frame].concat();
-        let flood = async {
-            while send.write_all(&frame).await.is_ok() {}
-            conn.closed().await;
+        send_until_unread(&mut send, &frame).await;
+        assert!(conn.close_reason().is_none() && net.is_online(&bob), "a link that isn't read is kept");
+        assert_eq!(daemon.outbox_for(&bob).len(), 1, "the mail for it waits");
+        // Its connection ends (here it hangs up; gone without a word, QUIC ends it within 30 seconds): so does the
+        // wait for it, at once.
+        conn.close(0u32.into(), b"gone");
+        let ended = async {
+            while net.is_online(&bob) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         };
-        let dropped = tokio::time::timeout(Duration::from_secs(10), flood).await;
-        assert!(dropped.is_ok(), "answers were kept without end for a teammate that reads none");
+        tokio::time::timeout(Duration::from_secs(10), ended).await.expect("the link ends with its connection");
 
         // It connects again and reads: the mail that waited for it here comes again, and an id no engine makes (as
         // long as its sender likes) is not answered, where the messages after it are.
@@ -2013,6 +2030,72 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), read).await.expect("its mail and two answers");
         // And an answer that quotes a file's name quotes no more than a line or two of it.
         assert_eq!(answers, [(theirs, "malformed message".len()), (named, 1000)]);
+        // It stops reading again. Stopping the network doesn't wait for it.
+        send_until_unread(&mut send, &frame).await;
+        tokio::time::timeout(Duration::from_secs(10), net.shutdown()).await.expect("the network stops");
+        tokio::time::timeout(Duration::from_secs(10), conn.closed()).await.expect("its connection is closed");
+        endpoint.close().await;
+    }
+
+    /// A machine on a slow link that reads all it is sent: a large message on its way to it holds up the answers to
+    /// what it sends meanwhile, for as long as that takes.
+    #[tokio::test]
+    async fn a_teammate_that_reads_slowly_gets_every_answer_and_keeps_its_link() {
+        in_time(reads_slowly()).await;
+    }
+
+    async fn reads_slowly() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let key = SecretKey::generate();
+        let bob = key.public();
+        daemon.team_up(bob);
+        let (net, addr) = on_loopback(&daemon).await;
+        let to = daemon.with_store(|_, person| format!("{person}/api"));
+        // A large message waits for bob's machine, which takes little that it hasn't read: the message leaves here
+        // as fast as bob's machine reads it.
+        let large =
+            Message { body: "x".repeat(2 << 20), ..mail(&ulid::Ulid::generate().to_string(), "alex/api", "bob/web") };
+        daemon.with_store(|store, _| store.outbox_add(&bob.to_string(), &large, None).unwrap());
+        let part = 64 << 10;
+        let slow = iroh::endpoint::QuicTransportConfig::builder().stream_receive_window((part as u32).into()).build();
+        let endpoint = Endpoint::builder(presets::Minimal).secret_key(key).transport_config(slow).bind().await.unwrap();
+        let conn = endpoint.connect(addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &Wire::Hello { team: daemon.team_id().unwrap(), proto: PROTO }).await.unwrap();
+        let ids: Vec<String> = (0..600).map(|_| ulid::Ulid::generate().to_string()).collect();
+        let mut frames = Vec::new();
+        for id in &ids {
+            let frame = serde_json::to_vec(&Wire::Msg { msg: mail(id, "bob/web", &to) }).unwrap();
+            frames.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            frames.extend_from_slice(&frame);
+        }
+        let (mut sending, mut sent, mut answered, mut arrived) = (Some((send, frames)), None, HashSet::new(), false);
+        while answered.len() < ids.len() || !arrived {
+            let mut len = [0u8; 4];
+            recv.read_exact(&mut len).await.expect("the link is kept");
+            let mut frame = vec![0; u32::from_be_bytes(len) as usize];
+            let is_large = frame.len() > part;
+            // The large message is on its way: bob's machine sends more than the answers that may wait for it, all
+            // at once, and takes seconds to read the message, a part at a time.
+            if is_large && let Some((mut send, frames)) = sending.take() {
+                sent = Some(tokio::spawn(async move { send.write_all(&frames).await.map(|()| send) }));
+            }
+            for part in frame.chunks_mut(part) {
+                recv.read_exact(part).await.expect("the link is kept");
+                if is_large {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            match serde_json::from_slice(&frame).unwrap() {
+                Wire::Ack { id, .. } => answered.extend([id]),
+                Wire::Msg { msg } => arrived |= msg.body.len() == large.body.len(),
+                _ => {}
+            }
+        }
+        // (The stream is kept: dropped, it would end the link.)
+        let _send = sent.expect("the large message came").await.unwrap().expect("every message was sent");
+        assert!(ids.iter().all(|id| answered.contains(id)), "each message has its answer");
+        assert!(conn.close_reason().is_none() && net.is_online(&bob), "the link is still up");
         endpoint.close().await;
         net.shutdown().await;
     }
