@@ -261,8 +261,7 @@ fn reserved(name: &str) -> bool {
 /// another.
 fn invisible(c: char) -> bool {
     crate::util::hidden(c)
-        || matches!(c, '\u{AD}' | '\u{34F}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{3164}' | '\u{FFA0}')
-        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200C}' | '\u{200D}' | '\u{206A}'..='\u{206F}')
+        || matches!(c, '\u{34F}' | '\u{180E}' | '\u{2028}' | '\u{2029}' | '\u{200C}' | '\u{200D}')
         || ('\u{FE00}'..='\u{FE0F}').contains(&c)
 }
 

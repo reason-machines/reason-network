@@ -309,11 +309,14 @@ pub fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<(
 }
 
 /// Whether `c` shows as nothing and could make what a person sees differ from what is there, and from what an agent
-/// reads: a direction mark or override, an invisible spacer, a tag character. Joiners and variation selectors aren't
-/// among them: emoji and some scripts need them.
+/// reads: a direction mark or override, an invisible spacer or filler, a soft hyphen, a format character no text
+/// needs any more, a tag character or one of the selectors after the tags (enough of them to spell out bytes). The
+/// one list of them: the joiners and variation selectors that emoji and some scripts need aren't on it (a team link
+/// and a file's name need none of those: `team::unseen`, `files::invisible`).
 pub fn hidden(c: char) -> bool {
-    matches!(c, '\u{61C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}')
-        || matches!(c, '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
+    matches!(c, '\u{AD}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{200B}' | '\u{200E}' | '\u{200F}')
+        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}')
+        || matches!(c, '\u{1BCA0}'..='\u{1BCA3}' | '\u{E0000}'..='\u{E0FFF}')
 }
 
 /// Text from a teammate as one printable line: no control characters (escape sequences, newlines) or hidden ones
@@ -723,6 +726,15 @@ mod tests {
         let text = format!("fix{tags} the\u{200B} \u{202E}tset\u{202C}\u{2060}\u{FEFF}\u{200E}");
         assert_eq!(super::printable(&format!("{text}\nnow")), "fix the tset\nnow");
         assert_eq!(super::one_line(&format!("{text}\nnow"), 100), "fix the tset now");
+        // And the rest of what shows as nothing: a soft hyphen, fillers, deprecated format characters, shorthand
+        // controls, and every other tag or selector of that block, which spell out bytes as well as tags do.
+        for unseen in
+            "\u{AD}\u{115F}\u{1160}\u{206A}\u{206F}\u{3164}\u{FFA0}\u{1BCA0}\u{1BCA3}\u{E0080}\u{E0100}\u{E0FFF}"
+                .chars()
+        {
+            assert_eq!(super::printable(&format!("fix{unseen} it")), "fix it", "{:x}", unseen as u32);
+            assert_eq!(super::one_line(&format!("fix{unseen} it"), 100), "fix it", "{:x}", unseen as u32);
+        }
         // Joiners and variation selectors stay: emoji and scripts need them.
         for kept in
             ["\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "\u{2764}\u{FE0F}", "\u{0645}\u{06CC}\u{200C}\u{062E}"]

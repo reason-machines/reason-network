@@ -725,7 +725,9 @@ mod tests {
             to: "alex/web".into(),
             via: None,
             reply_to: None,
-            body: format!("the plan{unseen}\u{200B}\u{2062} is \u{202E}enod\u{202C} \u{1F468}\u{200D}\u{1F469}"),
+            body: format!(
+                "the plan{unseen}\u{200B}\u{2062}\u{AD}\u{3164}\u{E0101} is \u{202E}enod\u{202C} \u{1F468}\u{200D}\u{1F469}"
+            ),
             wake: true,
             notify: false,
             sent_at: 0,
