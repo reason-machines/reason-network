@@ -61,7 +61,15 @@ fn lookup_with(git: &str, cwd: &str, budget: Duration) -> Option<GitInfo> {
         // Its own process group, so whatever git started (a hook, a helper) is killed with it.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut child = cmd.spawn().ok()?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                // No git here is an answer: no checkout it could name. One that can't be started now (out of processes
+                // or files) says nothing of the folder.
+                timed_out = e.kind() != std::io::ErrorKind::NotFound;
+                return None;
+            }
+        };
         // What these print is a line, far below a pipe's buffer, so waiting before reading can't deadlock.
         loop {
             match child.try_wait() {
@@ -140,6 +148,17 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(30), "the killed git was never reaped");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_that_cant_be_started_is_no_answer_and_no_git_at_all_is_one() {
+        use super::{BUDGET, lookup_with};
+        let git = std::env::temp_dir().join(format!("rn-no-git-{}", std::process::id()));
+        std::fs::write(&git, "").unwrap(); // not executable
+        assert!(lookup_with(git.to_str().unwrap(), "/rn-no-git", BUDGET).is_none());
+        std::fs::remove_file(&git).unwrap();
+        assert!(lookup_with(git.to_str().unwrap(), "/rn-no-git", BUDGET).is_some_and(|info| info.repo.is_none()));
     }
 
     #[cfg(unix)]

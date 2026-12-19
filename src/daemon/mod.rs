@@ -49,6 +49,8 @@ pub async fn run(service: bool) -> Result<()> {
         crate::client::start_daemon(true)?;
         return Ok(());
     }
+    #[cfg(unix)]
+    util::raise_open_files();
     paths::ensure_home()?;
     let lock = tokio::task::spawn_blocking(move || util::lock(&paths::lock(), service)).await??;
     let Some(_lock) = lock else {

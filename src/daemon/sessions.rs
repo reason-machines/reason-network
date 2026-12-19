@@ -687,8 +687,15 @@ impl Daemon {
                 crate::codex::turn(rollout).is_some_and(|t| !t.running && t.since >= *from)
             };
             busy.into_iter().filter(|(_, turns)| turns.iter().all(ended)).collect::<Vec<_>>()
-        })
-        .await?;
+        });
+        // A rollout that can't be read through leaves its session busy, not everyone without a directory.
+        let ended = match ended.await {
+            Ok(ended) => ended,
+            Err(e) => {
+                log(&format!("reading Codex rollouts: {e}"));
+                return Ok(());
+            }
+        };
         let now = util::now_ms();
         let mut g = self.inner.lock().unwrap();
         for (key, turns) in ended {
