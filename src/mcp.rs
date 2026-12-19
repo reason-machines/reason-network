@@ -573,6 +573,6 @@ mod tests {
         assert!(text.contains("- One task per session:") && text.contains("`person/session@machine`"), "{text}");
         assert!(text.contains("- If the session you'd give a new task to is on another one (a `doing:`"), "{text}");
         assert!(text.contains("Reply to a message's `from` as given."), "{text}");
-        assert!(text.contains("- Each recipient's state says whether a send got through: `refused` reached"), "{text}");
+        assert!(text.contains("- A send's result has a line per recipient: one that says `refused` reached"), "{text}");
     }
 }
