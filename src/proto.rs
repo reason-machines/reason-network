@@ -395,6 +395,13 @@ pub struct Message {
     pub files: Vec<Attachment>,
 }
 
+impl Message {
+    /// Whether its id is one an engine makes: a ULID, as written (one id, in one case).
+    pub fn has_id(&self) -> bool {
+        ulid::Ulid::from_string(&self.id).is_ok_and(|u| u.to_string() == self.id)
+    }
+}
+
 /// A small text file carried in a message.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
