@@ -20,7 +20,7 @@ data-encoding = "2"
 deunicode = { version = "=1.6.2", default-features = false }
 futures-lite = "2"
 getrandom = "0.4"
-iroh = { version = "1.4", features = ["unstable-net-report"] }
+iroh = { version = "1.7", features = ["unstable-net-report"] }
 iroh-mdns-address-lookup = "0.6"
 ring = "0.17"
 rmcp = { version = "3.5", features = ["server", "macros", "transport-io"] }
@@ -33,11 +33,6 @@ toml = "1.1"
 toml_edit = "0.25"
 tracing-core = { version = "0.1", default-features = false, features = ["std"] }
 ulid = "3"
-
-# Hybrid post-quantum key exchange for peers and relays (`net::key_exchange`). Windows on Arm keeps iroh's ring for now:
-# aws-lc needs clang-cl on the machine that builds it there.
-[target.'cfg(not(all(windows, target_arch = "aarch64")))'.dependencies]
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -53,7 +48,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSString", "NSRunLoop", "NSObjCRuntime"] }
 
 [dev-dependencies]
-noq = { version = "1.4", default-features = false }
+# Reads the key exchange a connection negotiated (`net::tests`).
+noq = { version = "1.7", default-features = false }
 
 [profile.release]
 lto = true

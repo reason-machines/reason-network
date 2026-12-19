@@ -374,10 +374,9 @@ async fn endpoint(
     // n0's: none of its relays, no publishing or looking up addresses in its DNS; teammates are dialed through it.
     let builder = || -> Result<Builder> {
         let relay_mode = RelayMode::custom(relays.to_vec());
-        let mut b =
-            key_exchange(if own { Endpoint::builder(presets::Minimal) } else { Endpoint::builder(presets::N0) })
-                .secret_key(key.clone())
-                .relay_mode(relay_mode);
+        let mut b = if own { Endpoint::builder(presets::Minimal) } else { Endpoint::builder(presets::N0) }
+            .secret_key(key.clone())
+            .relay_mode(relay_mode);
         if let Some(at) = &at {
             b = b.proxy_url(at.clone().into());
         }
@@ -412,19 +411,6 @@ async fn endpoint(
         None => builder()?.bind().await?,
     };
     Ok(Bound { udp: UdpPort { port: udp_port(&endpoint), fixed: port, fell_back }, endpoint, proxy, at })
-}
-
-/// Every connection's key exchange, to teammates and relays alike: hybrid post-quantum (X25519MLKEM768) first, so
-/// traffic recorded now can't be read by a quantum computer later, with plain X25519 offered in the same hello for an
-/// earlier build or a relay without it (no extra round trip). iroh's presets pick ring, which has no ML-KEM.
-#[cfg(not(all(windows, target_arch = "aarch64")))]
-fn key_exchange(b: Builder) -> Builder {
-    b.crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-}
-
-#[cfg(all(windows, target_arch = "aarch64"))]
-fn key_exchange(b: Builder) -> Builder {
-    b
 }
 
 /// `b`, on UDP `port` on IPv4, and IPv6 if `v6`, in place of a random port.
@@ -1719,11 +1705,12 @@ mod tests {
         assert!(joined.unreachable);
     }
 
-    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    /// iroh's presets offer the hybrid post-quantum group X25519MLKEM768 first, with plain X25519 in the same hello, so
+    /// two builds agree on the hybrid group and an earlier build, whose ring provider has no ML-KEM, gets X25519.
     #[tokio::test]
     async fn connections_are_post_quantum_and_an_earlier_build_still_connects() {
         use iroh::endpoint::presets;
-        use rustls::NamedGroup;
+        use noq::rustls::{NamedGroup, crypto::ring};
         const TEST_ALPN: &[u8] = b"test/key-exchange";
         let relay = Some("https://relay.example.com");
         let ours = || async {
@@ -1731,9 +1718,10 @@ mod tests {
             e.set_alpns(vec![TEST_ALPN.to_vec()]);
             e
         };
-        // What an earlier build binds: iroh's preset, with ring.
+        // What an earlier build binds: iroh before 1.7, whose preset picks ring's provider as it is.
         let earlier = || async {
             Endpoint::builder(presets::Minimal)
+                .crypto_provider(Arc::new(ring::default_provider()))
                 .relay_mode(RelayMode::Disabled)
                 .alpns(vec![TEST_ALPN.to_vec()])
                 .bind()
