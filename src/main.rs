@@ -296,6 +296,9 @@ enum Cmd {
     Doctor,
     /// Update to the latest release (with the Reason CLI, `reason update` does it)
     Upgrade,
+    /// Re-apply agent wiring after the daemon installs this release.
+    #[command(hide = true)]
+    RefreshWiring,
     /// Called by agents' hooks
     #[command(hide = true)]
     Hook {
@@ -342,7 +345,7 @@ enum Cmd {
 async fn main() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
-    if !matches!(cmd, Some(Cmd::Doctor)) {
+    if !matches!(cmd, Some(Cmd::Doctor | Cmd::RefreshWiring)) {
         paths::migrate();
     }
     match cmd {
@@ -351,6 +354,7 @@ async fn main() -> Result<()> {
             debuglog::flush();
             r
         }
+        Some(Cmd::RefreshWiring) => setup::refresh_wiring().await,
         Some(Cmd::Mcp) => mcp::run().await,
         Some(Cmd::AntigravitySidecar) => antigravity::run().await,
         Some(Cmd::Bridge) => bridge::run().await,
@@ -737,6 +741,7 @@ async fn cli(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Daemon { .. }
+        | Cmd::RefreshWiring
         | Cmd::Mcp
         | Cmd::Bridge
         | Cmd::AntigravitySidecar

@@ -1,12 +1,17 @@
-//! Keeps a standalone install up to date: every few hours the daemon looks for a newer release and, if there is one,
-//! installs it over its own binary (with the install.sh, or install.ps1 on Windows, it shipped with, which checks the
-//! archive's checksum before running it) and restarts on it.
+//! Keeps a standalone install up to date. Every few hours the daemon looks for a newer release. When it finds one,
+//! it uses the installer it shipped with (`install.sh` or `install.ps1` on Windows) to verify the archive's checksum
+//! and replace its own binary. The daemon asks the new binary to refresh what `setup` wrote into agents that are
+//! already wired, then restarts on the new binary.
 //! Off with `auto_update = false`; never for builds run from a source tree, nor for the build the Reason CLI pins
 //! (in `~/.reason/bin`), which updates with the CLI.
 
 use super::{Daemon, log};
 use anyhow::{Result, bail};
-use std::{sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 
@@ -15,9 +20,8 @@ impl Daemon {
         tokio::time::sleep(Duration::from_secs(90)).await;
         loop {
             match update().await {
-                Ok(Some(v)) => {
-                    log(&format!("updated to {v}; restarting on it"));
-                    self.restart_soon();
+                Ok(Some((exe, v))) => {
+                    finish_update(&exe, &v, log, || self.restart_soon()).await;
                     return;
                 }
                 Ok(None) => {}
@@ -33,15 +37,52 @@ pub(super) fn allowed(enabled: bool) -> bool {
     enabled && !crate::util::from_source() && !crate::managed() && crate::paths::env_var_os("NO_UPDATE").is_none()
 }
 
-/// Installs the latest release if it is newer than this one; returns its version.
-async fn update() -> Result<Option<String>> {
+fn installed_exe() -> Result<PathBuf> {
+    let dir = crate::util::current_exe()?.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    Ok(dir.join(format!("{}{}", crate::AGENT_NAME, std::env::consts::EXE_SUFFIX)))
+}
+
+async fn finish_update(exe: &Path, version: &str, log: impl Fn(&str), restart: impl FnOnce()) {
+    if let Err(e) = refresh_with(exe).await {
+        log(&format!("agent wiring: refresh failed: {e:#}"));
+    }
+    log(&format!("updated to {version}; restarting on it"));
+    restart();
+}
+
+/// Run the installed release's wiring code. Its stderr goes to the daemon log.
+async fn refresh_with(exe: &Path) -> Result<()> {
+    let mut cmd = crate::util::no_window(tokio::process::Command::new(exe));
+    cmd.arg("refresh-wiring").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    let status = match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
+        Ok(status) => status?,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pgid) = child.id() {
+                // SAFETY: signals the process group just created for the refresh and any agent CLIs it started.
+                unsafe { libc::killpg(pgid as libc::pid_t, libc::SIGKILL) };
+            }
+            bail!("refresh timed out");
+        }
+    };
+    if !status.success() {
+        bail!("refresh exited with {status}");
+    }
+    Ok(())
+}
+
+/// Installs the latest release if it is newer than this one; returns the installed path and version.
+async fn update() -> Result<Option<(PathBuf, String)>> {
     let latest = latest_version().await?;
     if !newer(&latest, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
-    let dir = crate::util::current_exe()?.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-    let exe = dir.join(format!("{}{}", crate::AGENT_NAME, std::env::consts::EXE_SUFFIX));
+    let exe = installed_exe()?;
     let waiting = crate::migrate::waiting(&exe);
+    let dir = exe.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let mut cmd = crate::util::no_window(tokio::process::Command::from(crate::installer(&dir)));
     // The install script then leaves this binary in place unless the release's is newer. (`upgrade`, run by hand,
     // may put the same version back.)
@@ -84,7 +125,7 @@ async fn update() -> Result<Option<String>> {
     if !newer(&installed, env!("CARGO_PKG_VERSION")) {
         bail!("the latest release installed as {installed:?}, which is not newer than this one; not restarting");
     }
-    Ok(Some(installed))
+    Ok(Some((exe, installed)))
 }
 
 /// The newest release's version, from where GitHub's "latest release" link redirects.
@@ -127,5 +168,30 @@ mod tests {
         assert!(super::newer("1.0.0", "0.99.99"));
         assert!(!super::newer("0.6.3", "0.6.3"));
         assert!(!super::newer("0.6.2", "0.6.10"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refresh_process_failure_is_logged_before_restart() {
+        use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("rn-update-{}", ulid::Ulid::generate()));
+        fs::create_dir(&dir).unwrap();
+        let exe = dir.join("reason-network");
+        fs::write(&exe, "#!/bin/sh\n[ \"$1\" = refresh-wiring ] || exit 2\nexit 7\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let events = RefCell::new(Vec::new());
+        super::finish_update(
+            &exe,
+            "42.0.0",
+            |line| events.borrow_mut().push(line.to_string()),
+            || events.borrow_mut().push("restart".into()),
+        )
+        .await;
+        let _ = fs::remove_dir_all(dir);
+        let events = events.into_inner();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(events[0], "agent wiring: refresh failed: refresh exited with exit status: 7");
+        assert_eq!(&events[1..], ["updated to 42.0.0; restarting on it", "restart"]);
     }
 }

@@ -731,6 +731,10 @@ fn command_code(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
 
 // ---- opencode ----
 
+fn js_engine_path(exe: &Path) -> String {
+    exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 fn opencode(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     let dir = opencode_home();
     if !dir.exists() && agent::find_bin("opencode").is_none() {
@@ -767,8 +771,7 @@ fn opencode(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
             r.lines.push(format!("removed {}", crate::util::tilde(&plugin.display().to_string())));
         }
     } else {
-        let code = include_str!("opencode-plugin.ts")
-            .replace("__ENGINE_EXE__", &exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+        let code = include_str!("opencode-plugin.ts").replace("__ENGINE_EXE__", &js_engine_path(exe));
         r.write(&plugin, &code, dry)?;
     }
     Ok(Some(r))
@@ -793,8 +796,7 @@ fn pi(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
             r.lines.push(format!("removed {}", crate::util::tilde(&ext.display().to_string())));
         }
     } else {
-        let code = include_str!("pi-extension.ts")
-            .replace("__ENGINE_EXE__", &exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+        let code = include_str!("pi-extension.ts").replace("__ENGINE_EXE__", &js_engine_path(exe));
         r.write(&ext, &code, dry)?;
     }
     Ok(Some(r))
@@ -1505,6 +1507,83 @@ pub fn detect(exe: &Path) -> Vec<Found> {
         .collect()
 }
 
+/// Refreshes wiring owned by this binary, leaving the login service alone.
+pub async fn refresh_wiring() -> Result<()> {
+    let exe = exe()?;
+    let ids: Vec<_> = AGENTS
+        .iter()
+        .filter(|a| (a.installed)() && wired_for_refresh(a, &exe))
+        .filter(|a| match (a.apply)(&exe, false, true) {
+            Ok(Some(report)) => report.would_change(&exe),
+            Ok(None) => false,
+            Err(_) => true, // Let apply report the error alongside the other agents' results.
+        })
+        .map(|a| a.id)
+        .collect();
+    let out = apply(&exe, &ids, &[], None, false).await;
+    for line in out.lines.iter().chain(&out.notes) {
+        eprintln!("agent wiring: {line}");
+    }
+    if out.agents.len() != ids.len() {
+        anyhow::bail!("could not refresh all agent wiring");
+    }
+    Ok(())
+}
+
+/// A path mentioned by another server or in a comment is not evidence of wiring we can refresh.
+fn wired_for_refresh(a: &Agent, exe: &Path) -> bool {
+    let json_command =
+        |path: PathBuf| read_json(&path).is_ok_and(|v| mcp_command_is(&v["mcpServers"][AGENT_NAME], exe));
+    let plugin = |path: PathBuf| {
+        let command = format!("const ENGINE = \"{}\"", js_engine_path(exe));
+        std::fs::read_to_string(path).is_ok_and(|s| s.lines().any(|line| same_text(line, &command)))
+    };
+    let toml_command = |path: PathBuf| {
+        std::fs::read_to_string(path).is_ok_and(|text| {
+            toml::from_str::<toml::Value>(&text).is_ok_and(|v| {
+                v.get("mcp_servers").and_then(|v| v.get(AGENT_NAME)).is_some_and(|server| {
+                    let same_home = match server.get("env").and_then(|env| env.get("REASON_NETWORK_HOME")) {
+                        Some(home) => home.as_str().is_some_and(|home| {
+                            paths::env_var_os("HOME").as_deref() == Some(std::ffi::OsStr::new(home))
+                        }),
+                        // Setup writes the key whenever an override is set, under either name.
+                        None => paths::env_var_os("HOME").is_none(),
+                    };
+                    same_home
+                        && server.get("enabled").and_then(|v| v.as_bool()) != Some(false)
+                        && server.get("command").and_then(|v| v.as_str()).is_some_and(|command| same_path(command, exe))
+                })
+            })
+        })
+    };
+    match a.id {
+        "claude" => agent::find_bin("claude").is_some_and(|bin| {
+            Command::new(bin).args(["mcp", "get", AGENT_NAME]).stdin(std::process::Stdio::null()).output().is_ok_and(
+                |o| o.status.success() && contains(&String::from_utf8_lossy(&o.stdout), &exe.display().to_string()),
+            )
+        }),
+        "codex" => toml_command(codex_home().join("config.toml")) && (a.wired)(exe),
+        "grok" => toml_command(grok_home().join("config.toml")) && (a.wired)(exe),
+        "cmd" => json_command(command_code_home().join("mcp.json")) && (a.wired)(exe),
+        "cursor" => json_command(home().join(".cursor/mcp.json")),
+        "copilot" => json_command(home().join(".copilot/mcp-config.json")),
+        "gemini" => json_command(gemini_home().join("settings.json")),
+        "antigravity" => json_command(home().join(".gemini/config/mcp_config.json")) && (a.wired)(exe),
+        "opencode" => {
+            let dir = opencode_home();
+            plugin(dir.join(format!("plugins/{AGENT_NAME}.ts")))
+                && read_json(&dir.join("opencode.json")).is_ok_and(|v| v["mcp"][AGENT_NAME]["enabled"] != false)
+        }
+        "pi" => plugin(pi_home().join(format!("extensions/{AGENT_NAME}.ts"))),
+        "hermes" => hermes::owns_plugin(),
+        _ => (a.wired)(exe),
+    }
+}
+
+fn mcp_command_is(server: &Value, exe: &Path) -> bool {
+    server["enabled"] != false && server["command"].as_str().is_some_and(|command| same_path(command, exe))
+}
+
 /// What `apply` did: a line per agent (and the service), and things the user should know.
 #[derive(Default)]
 pub struct Applied {
@@ -1621,7 +1700,6 @@ fn agent_lines(agents: &[Agent], exe: &Path) -> Vec<String> {
             if !(a.wired)(exe) {
                 format!("- {name}: installed, not on Reason Network (`{CLI} setup`)")
             } else if out_of_date(a, exe) {
-                // An update doesn't redo what setup wrote, so a release that writes more reaches an agent only this way.
                 format!(
                     "! {name}: wired up, but out of date (`{CLI} setup`; `{CLI} setup --dry-run` shows what it would change)"
                 )
