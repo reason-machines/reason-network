@@ -9,6 +9,7 @@ mod directory;
 mod mail;
 mod notify;
 mod reason;
+pub mod runtime;
 mod sessions;
 mod teamops;
 mod update;
@@ -38,7 +39,7 @@ use tokio::{
 };
 
 const GIT_TTL: Duration = Duration::from_secs(30);
-const MAX_WAIT: u64 = 600;
+pub(crate) const MAX_WAIT: u64 = 600;
 
 /// Runs the daemon. Only one runs per state folder (`REASON_NETWORK_HOME`): a second one exits, or with `service` waits its turn.
 pub async fn run(service: bool) -> Result<()> {
@@ -79,14 +80,24 @@ pub async fn run(service: bool) -> Result<()> {
     if crate::managed() {
         tokio::spawn(daemon.clone().relay_loop());
     }
+    tokio::spawn(daemon.clone().notices_loop());
     tokio::spawn(crate::migrate::run(log));
     tokio::spawn(daemon.clone().relays_loop());
     if update::allowed(daemon.cfg.auto_update) {
         tokio::spawn(daemon.clone().update_loop());
     }
     loop {
-        let stream = listener.accept().await?;
-        tokio::spawn(daemon.clone().serve(stream));
+        match listener.accept().await {
+            Ok(stream) => {
+                tokio::spawn(daemon.clone().serve(stream));
+            }
+            // Out of file handles, say: that client is turned away, but the daemon (and every live session, wait and
+            // handoff it holds) carries on.
+            Err(e) => {
+                log(&format!("a local connection couldn't be accepted: {e}"));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
     }
 }
 
@@ -176,6 +187,8 @@ struct Inner {
     /// Codex sessions whose last `codex queue` failed: while they are offline, their mail waits for their hooks, until
     /// their next SessionStart or a `codex queue` that works.
     codex_failed: HashSet<String>,
+    /// Some mail kept from before notices doesn't say which machine it came from yet (see `find_sources`).
+    sourceless: bool,
 }
 
 /// A session running on this machine.
@@ -191,6 +204,11 @@ struct Live {
     /// From hooks: `busy`/`idle` and when it changed.
     status: Option<(String, i64)>,
     last_hook: Option<i64>,
+    /// The rollouts a Codex session's hooks named since they last said it is busy (its own and its subagents', whose
+    /// hooks run as its own), and how far each was read at the last such hook. No Stop hook runs when a turn fails or
+    /// is interrupted, nor for an internal subagent: the session is idle once each of these records a turn's end
+    /// after that (see `end_codex_turns`).
+    busy_turns: Vec<(std::path::PathBuf, u64)>,
     /// Its push channel failed (e.g. `codex queue`); stick to hooks from now on.
     push_failed: bool,
     /// The agent's transcript (from its hooks), which says what the session is doing.
@@ -226,20 +244,51 @@ pub fn load_key() -> Result<SecretKey> {
 
 /// The key in `path`; a new one, kept there, only when there is no such file yet. A file that is there but can't be
 /// read (held by a scanner for a moment, a permission) is an error and is left as it is: a new key in its place would
-/// make this a different machine, one that no team knows.
+/// make this a different machine, one that no team knows. The key is its owner's alone to read (mode 0600; on Windows,
+/// as the profile folder it is in): from the moment it is made, and one found readable by others is made so where it
+/// can be.
 fn load_key_at(path: &std::path::Path) -> Result<SecretKey> {
+    load_key_with(path, keep_private)
+}
+
+/// Makes a key that others on this computer can read its owner's alone.
+#[cfg(unix)]
+fn keep_private(key: &std::path::Path) -> std::io::Result<()> {
+    if std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(key)?) & 0o077 != 0 {
+        util::chmod(key, 0o600)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn keep_private(_: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// `load_key_at`, given what makes a key private: that can fail, and a test makes it.
+fn load_key_with(
+    path: &std::path::Path,
+    keep_private: impl Fn(&std::path::Path) -> std::io::Result<()>,
+) -> Result<SecretKey> {
     match std::fs::read(path) {
         Ok(bytes) => {
             let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| anyhow!("{} is corrupt", path.display()))?;
+            // Where it can't be (the key is mounted read-only, or is another user's file, as for a bot), it is used
+            // as it is, as it was before keys were made private.
+            if let Err(e) = keep_private(path) {
+                log(&format!("{} may be readable by others, and couldn't be made private: {e}", path.display()));
+            }
             return Ok(SecretKey::from_bytes(&arr));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(anyhow!("can't read {}: {e}", path.display())),
     }
     let key = SecretKey::generate();
-    std::fs::write(path, key.to_bytes())?;
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
     #[cfg(unix)]
-    util::chmod(path, 0o600)?;
+    std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+    std::io::Write::write_all(&mut new.open(path)?, &key.to_bytes())?;
     Ok(key)
 }
 
@@ -289,7 +338,7 @@ impl Daemon {
             store.get("team")?.and_then(|s| serde_json::from_str(&s).ok()).map(TeamState::without_odd_names);
         // In a team, who we are is what the signed roster says, whatever the config file says.
         let member = team.as_ref().and_then(|t| t.member(&key.public()).cloned());
-        Ok(Daemon {
+        let daemon = Daemon {
             usage: Default::default(),
             person: member.as_ref().map_or_else(|| cfg.person(), |m| m.person.clone()),
             machine: member.map_or_else(|| util::hostname(cfg.machine.as_deref()), |m| m.machine),
@@ -311,6 +360,7 @@ impl Daemon {
                 off: HashMap::new(),
                 codex_watch: HashSet::new(),
                 codex_failed: HashSet::new(),
+                sourceless: false,
             }),
             arrived: Notify::new(),
             git_cache: Mutex::new(HashMap::new()),
@@ -319,12 +369,16 @@ impl Daemon {
             rate: Mutex::new(HashMap::new()),
             shown: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
-            startup_grace_ends: Instant::now() + sessions::HOOK_TTL,
+            startup_grace_ends: Instant::now() + sessions::startup_grace(),
             plain_until: Mutex::new(None),
             capped: Default::default(),
             #[cfg(test)]
             fake_bins: Default::default(),
-        })
+        };
+        if let Err(e) = daemon.find_sources(&mut daemon.inner.lock().unwrap()) {
+            log(&format!("finding where mail from before notices came from: {e:#}"));
+        }
+        Ok(daemon)
     }
 
     /// The agent's own CLI `bin` on this machine (in a test, its fake).
@@ -526,7 +580,7 @@ impl Daemon {
     /// Keeps Reason's relay list fresh, unless the team runs its own relay. A new list applies at the next start.
     async fn relays_loop(self: Arc<Self>) {
         loop {
-            if self.team_state().is_none_or(|t| t.meta.body.relay.is_none()) {
+            if self.team_state().is_none_or(|t| t.relay().is_none()) {
                 crate::relays::refresh().await;
             }
             tokio::time::sleep(crate::relays::EVERY).await;
@@ -622,10 +676,25 @@ impl GitSeen {
 
 /// A daemon on an in-memory store, outside any team, with `cfg`.
 #[cfg(test)]
-fn test_daemon(cfg: Config) -> Daemon {
+pub(crate) fn test_daemon(cfg: Config) -> Daemon {
     let inbox = std::env::temp_dir().join(format!("reason-network-inbox-{}", ulid::Ulid::generate()));
     let store = Store::open(std::path::Path::new(":memory:"), inbox).unwrap();
     Daemon::with(cfg, store, SecretKey::generate()).unwrap()
+}
+
+#[cfg(test)]
+impl Daemon {
+    /// Its store and its person, for tests outside the daemon.
+    pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store, &str) -> R) -> R {
+        f(&self.inner.lock().unwrap().store, &self.person)
+    }
+
+    /// Puts this machine in a team with `teammate`'s, for tests outside the daemon.
+    pub(crate) fn team_up(&self, teammate: iroh::EndpointId) {
+        let mut team = TeamState::found("acme", &self.person, &self.machine, &self.key);
+        team.put_member(&self.key, teammate, "bob", "xps", true);
+        self.inner.lock().unwrap().team = Some(team);
+    }
 }
 
 #[cfg(test)]
@@ -692,6 +761,39 @@ mod tests {
         std::fs::write(&path, b"short").unwrap();
         assert!(load_key_at(&path).unwrap_err().to_string().contains("is corrupt"));
         assert_eq!(std::fs::read(&path).unwrap(), b"short");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A key made by an earlier build, or copied here, may be readable by others on this computer.
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_key_is_only_its_owners_new_or_from_before() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir();
+        let path = dir.join("machine.key");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let key = load_key_at(&path).unwrap();
+        assert_eq!(mode(), 0o600);
+        util::chmod(&path, 0o644).unwrap();
+        assert_eq!(load_key_at(&path).unwrap().to_bytes(), key.to_bytes());
+        assert_eq!(mode(), 0o600);
+        // A file that is no key is left as it is found.
+        std::fs::write(&path, b"short").unwrap();
+        util::chmod(&path, 0o644).unwrap();
+        assert!(load_key_at(&path).is_err());
+        assert_eq!(mode(), 0o644);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A key this machine can read and can't change (mounted read-only for a bot, say) is used as it is, as it was
+    /// before keys were made private.
+    #[test]
+    fn a_machine_key_that_cant_be_made_private_still_loads() {
+        let dir = scratch_dir();
+        let path = dir.join("machine.key");
+        let key = load_key_at(&path).unwrap();
+        let denied = |_: &std::path::Path| Err(std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(load_key_with(&path, denied).unwrap().to_bytes(), key.to_bytes());
         std::fs::remove_dir_all(&dir).ok();
     }
 
