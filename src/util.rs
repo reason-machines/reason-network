@@ -468,7 +468,8 @@ mod tests {
     impl AsRef<[u8]> for Peek {
         fn as_ref(&self) -> &[u8] {
             use std::os::unix::fs::PermissionsExt;
-            self.1.set(std::fs::metadata(&self.0).unwrap().permissions().mode() & 0o777);
+            let tmp = names(&self.0).into_iter().find(|n| n.starts_with("config.toml.tmp-reason-")).unwrap();
+            self.1.set(std::fs::metadata(self.0.join(tmp)).unwrap().permissions().mode() & 0o777);
             b"token\n"
         }
     }
@@ -480,7 +481,7 @@ mod tests {
         let path = dir.join("config.toml");
         std::fs::write(&path, "old\n").unwrap();
         chmod(&path, 0o600).unwrap();
-        let text = Peek(dir.join("config.toml.tmp-reason"), Default::default());
+        let text = Peek(dir.clone(), Default::default());
         write_atomic(&path, &text).unwrap();
         assert_eq!(text.1.get(), 0o600, "only its owner could read it from the moment it was made");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "token\n");
