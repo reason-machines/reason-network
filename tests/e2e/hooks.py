@@ -36,6 +36,10 @@ proj = os.path.join(D, "proj")
 os.makedirs(proj)
 run("init", "hooks", "--as", "alex", "--no-setup")
 
+# The address the group-send error suggests works in a terminal that has sent nothing yet.
+out = run("send", "*", "hi", "--from", "alex/terminal")
+check("--from <you>/terminal works before the terminal has sent anything", "isn't registered" not in out and "not registered" not in out, out)
+
 cmd_home = os.path.join(D, "cmd-home")
 cmd_bin = os.path.join(D, "cmd-bin")
 os.makedirs(cmd_bin)
