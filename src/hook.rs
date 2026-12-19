@@ -66,7 +66,8 @@ async fn handle(
     let v: Value = serde_json::from_str(input.trim_start_matches('\u{feff}')).unwrap_or(Value::Null);
     let agent = agent::from_client_name(agent_name).unwrap_or(agent_name);
     let str_at = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-    if agent == "grok" && grok_ignores(event, &v) {
+    // Antigravity no longer installs PostToolUse (setup/antigravity.rs); one left from an older setup does nothing.
+    if (agent == "grok" && grok_ignores(event, &v)) || (agent == "antigravity" && event == "post-tool-use") {
         return None;
     }
 
@@ -173,7 +174,8 @@ fn format_for(agent: &str, event: &str, ev: &str, text: &str) -> String {
     let specific = |name: &str| json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } });
     let block = || json!({ "decision": "block", "reason": text });
     let out = match (agent, ev) {
-        ("antigravity", "start" | "prompt") => json!({"injectSteps": [{"userMessage": text}]}),
+        // A systemMessage step is out-of-band context; a userMessage step would show as the person speaking.
+        ("antigravity", "start" | "prompt") => json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}),
         ("antigravity", "stop") => json!({"decision":"continue","reason":text}),
         ("opencode", _) if event == "poll" => return text.to_string(),
         ("codex" | "cmd", "start") => specific("SessionStart"),
@@ -228,6 +230,13 @@ mod tests {
         assert!(format_for("grok", "post-tool-use", "tool", "hi").contains("\"PostToolUse\""));
         assert_eq!(format_for("grok", "stop", "stop", "hi"), r#"{"decision":"block","reason":"hi"}"#);
         assert_eq!(format_for("opencode", "poll", "stop", "hi"), "hi");
+        for (event, ev) in [("session-start", "start"), ("user-prompt-submit", "prompt")] {
+            assert_eq!(
+                format_for("antigravity", event, ev, "hi"),
+                r#"{"injectSteps":[{"systemMessage":{"systemMessage":"hi"}}]}"#
+            );
+        }
+        assert_eq!(format_for("antigravity", "stop", "stop", "hi"), r#"{"decision":"continue","reason":"hi"}"#);
     }
 
     #[test]
