@@ -363,7 +363,10 @@ or none of its transcripts has one: an older Claude Code), or the pushed text na
 write is the delivery, as it was. So the first push into a new conversation still counts as delivered on the write when
 its server has seen no such entry before: the transcript is not there yet, or has none. From the first entry on, in
 that conversation or a later one of the same process, a push is looked for. The daemon's own post into a session
-without a server (above) is still read on the write.
+without a server (above) is still read on the write. The entry says Claude Code took the message, not that the model
+saw it: a process killed in the moment between the two loses the message (seen when killed on purpose, #258). The
+entry that puts it in the conversation would say more, but for a few messages in a hundred it comes minutes later or
+not at all, and those would be pushed twice.
 
 ## Getting messages into agents
 
