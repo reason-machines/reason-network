@@ -461,7 +461,7 @@ out = codex.tool("send_message", {"to": "alex/*", "message": "x", "notify": True
 check("notify doesn't go to groups", "not a group" in out, out)
 # No waiting for presence: the terminal that just messaged alice can be answered at once.
 out = codex.tool("send_message", {"to": "alex/terminal", "message": "codex here: replying to your terminal"}, meta)
-check("an agent can reply at once to a terminal that just messaged it", "→ alex/terminal@laptop: queued" in out or "→ alex/terminal@laptop: delivered" in out, out)
+check("an agent can reply at once to a terminal that just messaged it", re.search(r'→ alex/terminal@laptop: (machine laptop says: ")?(queued|delivered)', out) is not None, out)
 time.sleep(1)
 out = cli("alex", "listen", "--as", "terminal", "--wait", "5")
 check("…and `reason network listen --as terminal` shows the reply", "replying to your terminal" in out and 'from="alice/work-codex"' in out, out)
