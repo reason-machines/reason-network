@@ -1772,7 +1772,7 @@ mod tests {
     /// A network for `daemon`, and where to dial it on this machine.
     async fn on_loopback(daemon: &Arc<Daemon>) -> (Arc<Net>, EndpointAddr) {
         let relay = "https://relay.example.com";
-        let bound = bind(SecretKey::generate(), Some(relay), false, None).await.unwrap();
+        let bound = bind(SecretKey::generate(), Some(relay), false, None, RelayTls::Embedded).await.unwrap();
         let net = Net::start(daemon, bound, Some(relay), HashMap::new());
         let addr = EndpointAddr::new(net.id()).with_ip_addr((Ipv4Addr::LOCALHOST, net.udp().port).into());
         (net, addr)
@@ -1782,8 +1782,10 @@ mod tests {
     async fn a_join_that_says_nothing_or_too_much_is_hung_up_on_and_the_longest_real_one_is_answered() {
         let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
         let (net, addr) = on_loopback(&daemon).await;
-        let joiner =
-            bind(SecretKey::generate(), Some("https://relay.example.com"), false, None).await.unwrap().endpoint;
+        let joiner = bind(SecretKey::generate(), Some("https://relay.example.com"), false, None, RelayTls::Embedded)
+            .await
+            .unwrap()
+            .endpoint;
         // Connected and silent, or stopped partway through a request: waited for only so long.
         let silent = joiner.connect(addr.clone(), JOIN_ALPN).await.unwrap();
         let partway = joiner.connect(addr.clone(), JOIN_ALPN).await.unwrap();
