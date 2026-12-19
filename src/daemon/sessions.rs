@@ -191,6 +191,8 @@ impl Daemon {
             if !self.forgetting() && !key.starts_with("proc:") {
                 g.seen_since_start.insert(key.clone());
             }
+            // The one its hooks last named, until the next one does.
+            let codex_home = g.store.codex_home(&key)?;
             g.live.insert(
                 key.clone(),
                 Live {
@@ -202,7 +204,10 @@ impl Daemon {
                     doing: None,
                     since: now,
                     status: None,
-                    last_hook: None,
+                    // Without a connection, only its hooks (or Reason) vouch for it, and one just did. Set here and not
+                    // once the caller has the lock again: anything that prunes in between would drop the session, and
+                    // lose that first hook.
+                    last_hook: conn.is_none().then_some(now),
                     busy_turns: Vec::new(),
                     push_failed: false,
                     transcript: None,
@@ -211,7 +216,7 @@ impl Daemon {
                     attached,
                     mcp_push,
                     mailbox: key == TERMINAL,
-                    codex_home: None,
+                    codex_home,
                     introduced: false,
                     told_renamed: former.as_ref().is_some_and(|(_, told)| *told),
                     former: former.map(|(f, _)| f),
@@ -589,6 +594,10 @@ impl Daemon {
             if let Some(d) = doing {
                 let d = crate::team::without_tickets(d.trim());
                 l.doing = Some(d.chars().take(200).collect::<String>()).filter(|d| !d.is_empty());
+            }
+            // Nor does it vouch for a session nothing else has told of (opencode renaming an old one).
+            if !known && l.status.is_none() {
+                l.last_hook = None;
             }
             return Ok(HookReply::default());
         }
@@ -1065,6 +1074,71 @@ mod tests {
             files: Vec::new(),
         };
         d.inner.lock().unwrap().store.insert(&mut m, false).unwrap();
+    }
+
+    /// A hook registers its session, and takes the lock again to note what the hook said. Whatever prunes in between (a
+    /// `who`, a send) must leave the session there.
+    #[test]
+    fn a_session_its_first_hook_just_registered_is_not_pruned_before_the_hook_is_noted() {
+        let d = super::super::test_daemon(Default::default());
+        d.register_quiet(None, named("codex:a", "codex", None), GitInfo::default()).unwrap();
+        d.register_quiet(Some(1), named("codex:b", "codex", None), GitInfo::default()).unwrap();
+        let mut g = d.inner.lock().unwrap();
+        d.prune(&mut g);
+        assert!(g.live.contains_key("codex:a"));
+        // One that has a connection is vouched for by that, not by a hook it never ran.
+        assert!(g.live["codex:b"].last_hook.is_none());
+        // A hook-only session still goes once its hooks have been quiet too long.
+        g.live.get_mut("codex:a").unwrap().last_hook = Some(util::now_ms() - HOOK_TTL_MS - 1);
+        d.prune(&mut g);
+        assert!(!g.live.contains_key("codex:a"));
+    }
+
+    /// What a session is doing says nothing of whether it runs: alone, it keeps no session listed.
+    #[tokio::test]
+    async fn a_session_only_a_doing_report_tells_of_does_not_stay_listed() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let hook = |event: &str| HookCall {
+            through_reason: Some(false),
+            agent: "opencode".into(),
+            event: event.into(),
+            session_id: "old".into(),
+            cwd: Some("/work/api".into()),
+            pid: None,
+            mail: false,
+            transcript: None,
+            doing: Some("a new title".into()),
+            name: None,
+            dirs: Vec::new(),
+            keep: false,
+            codex_home: None,
+        };
+        let listed = || {
+            let mut g = d.inner.lock().unwrap();
+            d.prune(&mut g);
+            g.live.contains_key("opencode:old")
+        };
+        d.hook(hook("doing")).await.unwrap();
+        assert!(!listed());
+        // One its hooks told of stays, whatever it reports.
+        d.hook(hook("prompt")).await.unwrap();
+        d.hook(hook("doing")).await.unwrap();
+        assert!(listed());
+    }
+
+    /// Mail can reach a resumed Codex thread before its first hook is noted: it goes to the thread's own `CODEX_HOME`.
+    #[test]
+    fn a_codex_thread_that_is_back_has_the_codex_home_it_had() {
+        let d = super::super::test_daemon(Default::default());
+        let reg = || named("codex:a", "codex", None);
+        d.register_quiet(None, reg(), GitInfo::default()).unwrap();
+        {
+            let mut g = d.inner.lock().unwrap();
+            g.store.remember_codex_home("codex:a", Some("/work/.codex-b")).unwrap();
+            g.live.clear();
+        }
+        d.register_quiet(None, reg(), GitInfo::default()).unwrap();
+        assert_eq!(d.inner.lock().unwrap().live["codex:a"].codex_home.as_deref(), Some("/work/.codex-b"));
     }
 
     #[test]
