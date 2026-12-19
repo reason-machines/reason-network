@@ -525,16 +525,17 @@ for name, when in [("b", "before"), ("c", "after-call"), ("n", "after-list-now")
     push_case(name, when)
 
 # An uninstall stops the daemon also where no service runs it (a container, WSL): no service manager is on this PATH.
-# Only these variables, so setup finds none of the agents of whoever runs the test.
+# Only these variables, and no `claude` (setup looks for one in /opt/homebrew/bin and the like too), so nothing of
+# whoever runs the test is used.
 lone_home = os.path.join(D, "lone-home")
 os.makedirs(lone_home)
-lone_env = dict(HOME=lone_home, USERPROFILE=lone_home, PATH=os.path.join(D, "no-commands"), REASON_NETWORK_HOME=os.path.join(D, "lone-network"),
-                REASON_NETWORK_MACHINE="lone", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+lone_env = dict(HOME=lone_home, USERPROFILE=lone_home, PATH=os.path.join(D, "no-commands"), REASON_NETWORK_HOME=os.path.join(D, "lone"),
+                REASON_NETWORK_MACHINE="lone", REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
 def lone(*args):
     return subprocess.run([BIN, *args], env=lone_env, capture_output=True, text=True, timeout=30)
 def lone_up():
     with socket.socket(socket.AF_UNIX) as s:
-        return s.connect_ex(os.path.join(D, "lone-network", "network.sock")) == 0
+        return s.connect_ex(os.path.join(D, "lone", "network.sock")) == 0
 lone("init", "lone", "--as", "lee", "--no-setup")
 was_up = lone_up()
 r = lone("setup", "--remove")
