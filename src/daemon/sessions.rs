@@ -2086,7 +2086,7 @@ mod tests {
         assert!(d.name_from_title("claude-code:a", TITLED.into()).unwrap().is_some());
         // Bob has sent all the files this machine takes from him in an hour.
         let hour = crate::files::QUOTA_SENDER_HOUR;
-        d.inner.lock().unwrap().quota.admit("bob", hour, 0, 0, std::time::Instant::now()).unwrap();
+        d.inner.lock().unwrap().quota.admit("bob", 0, hour, 0, 0, std::time::Instant::now()).unwrap();
         let file = crate::proto::Attachment { name: "log.txt".into(), content: "x".into(), path: None };
         let msg = Message { files: vec![file], ..from_bob(&d, "api-claude") };
         let (state, note, to) = d.receive_readdressed(bob.public(), msg).unwrap();

@@ -246,16 +246,43 @@ pub fn claude_sessions() -> PathBuf {
     claude_dir().join("sessions")
 }
 
-/// Only for you: mode 0700 (on Windows, the profile folder already is).
+/// Only for you: mode 0700, also when it was already there with more (on Windows, the profile folder already is).
 pub fn ensure_home() -> std::io::Result<()> {
+    private_dir(&home())
+}
+
+fn private_dir(path: &Path) -> std::io::Result<()> {
     let mut dir = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
-    dir.recursive(true).create(home())
+    dir.recursive(true).create(path)?;
+    // One that was already there may let others in. (A folder `REASON_NETWORK_HOME` names may be someone else's to
+    // change: then it is used as it is, as before.)
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(path)?) & 0o077 != 0 {
+        let _ = crate::util::chmod(path, 0o700);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(unix)]
+    fn the_state_folder_is_only_its_owners_new_or_from_before() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("reason-network-home-{}", ulid::Ulid::generate()));
+        let home = dir.join("network");
+        let mode = || std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        super::private_dir(&home).unwrap();
+        assert_eq!(mode(), 0o700);
+        // One that was already there (made by hand, or by something else) with more: the same.
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::private_dir(&home).unwrap();
+        assert_eq!(mode(), 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[cfg(windows)]
     fn every_spelling_of_the_home_names_one_pipe() {
