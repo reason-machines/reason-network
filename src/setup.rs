@@ -147,20 +147,10 @@ fn write_file(path: &Path, content: &str, dry: bool) -> Result<bool> {
     if path.exists() && !backup.exists() && !wired {
         std::fs::copy(path, &backup)?;
     }
-    // A config that is a symlink (kept in a dotfiles repository, say) is written through the link, so it stays one:
-    // the rename below would otherwise put a plain file in its place and cut it off from where the person keeps it.
-    // (Only a link is resolved, so a plain path goes through exactly as before.)
-    let linked = path.symlink_metadata().is_ok_and(|m| m.is_symlink());
-    let target =
-        if linked { std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()) } else { path.to_path_buf() };
-    // Write then rename, so an agent never reads a half-written file.
-    let tmp = PathBuf::from(format!("{}.tmp-reason", target.display()));
-    std::fs::write(&tmp, content)?;
-    // Keep its permissions (a config holding tokens may be 0600).
-    if let Ok(meta) = std::fs::metadata(&target) {
-        std::fs::set_permissions(&tmp, meta.permissions())?;
-    }
-    std::fs::rename(&tmp, &target)?;
+    // Whole or not at all, so an agent never reads a half-written file; with the permissions the file had (a config
+    // holding tokens may be 0600) from the first byte; and through a symlink (a config kept in a dotfiles repository,
+    // say), so it stays one.
+    crate::util::write_atomic(path, content)?;
     Ok(true)
 }
 
@@ -270,6 +260,15 @@ impl Report {
             return Ok(false);
         }
         self.write(path, &(serde_json::to_string_pretty(v)? + "\n"), dry)
+    }
+
+    fn write_toml(&mut self, path: &Path, content: &str, dry: bool) -> Result<bool> {
+        // As in `write_json`: removing Reason Network from a config that never existed leaves nothing to write.
+        if !path.exists() && content.trim().is_empty() {
+            self.lines.push(changed(path, false));
+            return Ok(false);
+        }
+        self.write(path, content, dry)
     }
 
     /// A change that is no file's.
@@ -455,7 +454,7 @@ fn codex(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         t["default_tools_approval_mode"] = toml_edit::value("approve");
         servers[AGENT_NAME] = toml_edit::Item::Table(t);
     }
-    r.write(&cfg_path, &doc.to_string(), dry)?;
+    r.write_toml(&cfg_path, &doc.to_string(), dry)?;
 
     let hooks_path = dir.join("hooks.json");
     let mut v = read_json(&hooks_path)?;
@@ -523,7 +522,7 @@ fn grok(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         servers[AGENT_NAME] = toml_edit::Item::Table(t);
     }
     grok_allow(&mut doc, remove);
-    r.write(&cfg_path, &doc.to_string(), dry)?;
+    r.write_toml(&cfg_path, &doc.to_string(), dry)?;
 
     let hooks_path = dir.join(format!("hooks/{AGENT_NAME}.json"));
     let mut v = read_json(&hooks_path)?;
@@ -606,7 +605,10 @@ fn cursor(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
 
     let hooks_path = dir.join("hooks.json");
     let mut v = read_json(&hooks_path)?;
-    obj(&mut v)?.entry("version").or_insert(json!(1));
+    // Only when wiring: on its own it would make a hooks.json that never existed look worth writing on remove.
+    if !remove {
+        obj(&mut v)?.entry("version").or_insert(json!(1));
+    }
     let hooks = obj(obj(&mut v)?.entry("hooks").or_insert_with(|| json!({})))?;
     let entry = |event: &str| json!({ "command": shell_cmd(exe, &format!("hook cursor {event}")), "timeout": 10 });
     let mut ours = vec![
@@ -749,10 +751,16 @@ fn opencode(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     let mut r = Report { agent: "opencode", ..Default::default() };
     let path = dir.join("opencode.json");
     if dir.join("opencode.jsonc").exists() && !path.exists() {
-        r.notes.push(format!(
-            "opencode: you use opencode.jsonc, which Reason Network doesn't edit. Add under \"mcp\": \"{AGENT_NAME}\": {{\"type\": \"local\", \"command\": [\"{}\", \"mcp\"], \"environment\": {{\"REASON_NETWORK_AGENT\": \"opencode\"}}}}",
-            exe.display()
-        ));
+        r.notes.push(if remove {
+            format!(
+                "opencode: you use opencode.jsonc, which Reason Network doesn't edit. Remove \"{AGENT_NAME}\" from under \"mcp\" there if you added it"
+            )
+        } else {
+            format!(
+                "opencode: you use opencode.jsonc, which Reason Network doesn't edit. Add under \"mcp\": \"{AGENT_NAME}\": {{\"type\": \"local\", \"command\": [\"{}\", \"mcp\"], \"environment\": {{\"REASON_NETWORK_AGENT\": \"opencode\"}}}}",
+                exe.display()
+            )
+        });
     } else {
         let mut v = read_json(&path)?;
         let mcp = obj(obj(&mut v)?.entry("mcp").or_insert_with(|| json!({})))?;
@@ -1658,7 +1666,7 @@ pub async fn doctor() -> Result<()> {
                 println!("  {}", render::udp_port(u));
             }
             if t.relay_connected == Some(false) {
-                let relay = crate::shown(&t.relay.clone().unwrap_or_else(render::default_relays));
+                let relay = crate::shown(&render::relay(t.relay.as_deref()));
                 println!(
                     "  ! can't reach the team's relay {relay}: until it's up, teammates are only found on this network"
                 );
@@ -1766,12 +1774,47 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_file_left_behind_is_replaced_not_written_into() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let path = file("mcp.json", "{}\n");
+        crate::util::chmod(&path, 0o600).unwrap();
+        // Left by a write that was cut short, readable by anyone, and held open by someone else since.
+        let left = PathBuf::from(format!("{}.tmp-reason", path.display()));
+        std::fs::write(&left, "").unwrap();
+        crate::util::chmod(&left, 0o644).unwrap();
+        let mut held = std::fs::File::open(&left).unwrap();
+        assert!(write_file(&path, "{\"token\": \"secret\"}\n", false).unwrap());
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "", "the file they hold is not the one the config was written to");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"token\": \"secret\"}\n");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
     /// A file in a folder of its own.
     fn file(name: &str, text: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("reason-setup-{}", ulid::Ulid::generate()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(name), text).unwrap();
         dir.join(name)
+    }
+
+    #[test]
+    fn removing_from_a_toml_config_that_never_existed_writes_nothing() {
+        let mut r = Report::default();
+        let missing = std::env::temp_dir().join(format!("reason-setup-{}", ulid::Ulid::generate())).join("config.toml");
+        // What removing Reason Network leaves of a config that was never there.
+        assert!(!r.write_toml(&missing, "", false).unwrap());
+        assert!(!missing.exists());
+        assert_eq!(r.lines, [changed(&missing, false)]);
+        // A config that is there is still written, even when nothing is left in it.
+        let path = file("config.toml", "[mcp_servers.reason-network]\ncommand = \"rn\"\n");
+        assert!(r.write_toml(&path, "", false).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
     fn codex_config(exe: &Path, home: &str) -> String {

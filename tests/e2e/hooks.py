@@ -36,6 +36,10 @@ proj = os.path.join(D, "proj")
 os.makedirs(proj)
 run("init", "hooks", "--as", "alex", "--no-setup")
 
+# The address the group-send error suggests works in a terminal that has sent nothing yet.
+out = run("send", "*", "hi", "--from", "alex/terminal")
+check("--from <you>/terminal works before the terminal has sent anything", "isn't registered" not in out and "not registered" not in out, out)
+
 cmd_home = os.path.join(D, "cmd-home")
 cmd_bin = os.path.join(D, "cmd-bin")
 os.makedirs(cmd_bin)
@@ -338,6 +342,10 @@ link = run("link")
 ticket = re.search(r"#(rn1-[A-Za-z0-9_-]+)", link).group(1)
 secret = base64.urlsafe_b64decode(ticket[4:] + "=" * (-len(ticket[4:]) % 4))[16:32].hex()
 check("link still prints the invite line", "Join the Reason Network: https://reasonmachines.com/network/join/#rn1-" in link, link)
+r = subprocess.run([BIN, "invite", "--hours", "2"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+check("invite --hours alone is refused, with no link", r.returncode != 0 and "--hours" in r.stderr and "rn1-" not in r.stdout + r.stderr, r.stdout + r.stderr)
+r = subprocess.run([BIN, "invite"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+check("…and invite without it still prints the link", r.returncode == 0 and "#rn1-" in r.stdout, r.stdout + r.stderr)
 invite = re.search(r"Join the Reason Network: \S+", link).group(0)
 # A first prompt that is the pasted invite line: the session's title, or its task, is made from it.
 pasted = os.path.join(D, "pasted-transcript.jsonl")
@@ -537,6 +545,17 @@ check("an MCP server collects no zombies across daemon restarts", not mine, f"{l
 starts = open(os.path.join(env["REASON_NETWORK_HOME"], "daemon.log")).read().count("already running")
 check("…and doesn't race to start daemons", starts <= 3, f"{starts} duplicate starts")
 mcp.kill()
+
+# Removing what was never set up makes no files. Only these variables: setup writes to every agent it finds, and some
+# name their own home (GROK_HOME, …), so nothing of whoever runs the test may reach it.
+bare = os.path.join(D, "bare-home")
+for agent_dir in (".codex", ".grok", ".cursor"):
+    os.makedirs(os.path.join(bare, agent_dir))
+bare_env = dict(HOME=bare, USERPROFILE=bare, PATH="/usr/bin:/bin", REASON_NETWORK_HOME=os.path.join(D, "bare-network"),
+                REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+r = subprocess.run([BIN, "setup", "--remove", "--no-service"], env=bare_env, capture_output=True, text=True, timeout=30)
+made = [os.path.join(d, f) for a in (".codex", ".grok", ".cursor") for d, _, fs in os.walk(os.path.join(bare, a)) for f in fs]
+check("setup --remove makes no config for agents that were never wired", r.returncode == 0 and not made, f"{made} {r.stdout}{r.stderr}")
 
 # The daemon being down never breaks the agent.
 run("stop")

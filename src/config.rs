@@ -183,6 +183,7 @@ impl Config {
             };
         }
         key!(person, None);
+        key!(machine, None);
         key!(share_paths, false);
         key!(share_unmanaged, false);
         key!(lan, false);
@@ -195,12 +196,15 @@ impl Config {
         if let Some(value) = table.get("folders") {
             if let Some(folders) = value.as_table() {
                 for (folder, value) in folders {
-                    let rule = if value.as_str() == Some("off") {
-                        "off"
-                    } else {
-                        errors.push(format!("folders.{folder}: expected \"off\""));
-                        cfg.unreadable_folders.push(folder.clone());
-                        "off"
+                    // `on` loads as written, as it does when the rest of the file parses (it is ignored, see
+                    // `rule_holds`). Anything else that isn't `off` may be a misspelled one, so the folder stays off.
+                    let rule = match value.as_str() {
+                        Some(rule @ ("off" | "on")) => rule,
+                        _ => {
+                            errors.push(format!("folders.{folder}: expected \"off\""));
+                            cfg.unreadable_folders.push(folder.clone());
+                            "off"
+                        }
                     };
                     cfg.folders.insert(folder.clone(), rule.into());
                 }
@@ -533,6 +537,16 @@ mod tests {
     }
 
     #[test]
+    fn the_machine_name_is_read_when_another_setting_is_not() {
+        // `port` can't be read, so the file is read key by key, and `machine` has to come through too.
+        let cfg = Config::read_private("machine = \"studio\"\nport = \"41641\"\n");
+        assert_eq!(cfg.machine.as_deref(), Some("studio"));
+        assert!(cfg.warning().is_some_and(|w| w.contains("port")));
+        // And a machine name that can't be read is reported like any other setting.
+        assert!(Config::read_private("machine = 5\n").warning().is_some_and(|w| w.contains("machine")));
+    }
+
+    #[test]
     fn a_person_is_found_under_the_name_the_team_has_for_them() {
         // The team's names are lowercase and plain; an entry written with capitals or spaces is still that person's.
         let cfg =
@@ -577,6 +591,21 @@ mod tests {
         assert!(cfg.warning().is_none() && cfg.lan);
         assert!(!cfg.off_in("/work/api"));
         assert_eq!(cfg.odd_folders().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_value_that_reads_is_kept_when_another_setting_does_not() {
+        // The same `on`, with a `port` that can't be read: the folder is still ignored, not turned off.
+        let cfg = Config::read_private("port = \"41641\"\n[folders]\n\"/work\" = \"on\"\n");
+        assert!(cfg.warning().is_some_and(|w| w.contains("port") && !w.contains("folders")));
+        assert!(!cfg.off_in("/work/api"));
+        assert_eq!(cfg.odd_folders().len(), 1);
+        // What may be a misspelled `off` keeps the folder off, and the warning names it.
+        let cfg = Config::read_private("port = \"41641\"\n[folders]\n\"/work\" = \"OFF\"\n");
+        assert!(cfg.off_in("/work/api"));
+        assert!(cfg.warning().is_some_and(|w| w.contains("folders./work")));
+        // So does a value that isn't a string.
+        assert!(Config::read_private("[folders]\n\"/work\" = 1\n").off_in("/work/api"));
     }
 
     #[test]
