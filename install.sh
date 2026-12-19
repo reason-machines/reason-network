@@ -9,7 +9,8 @@
 #   curl -fsSL <this url> | sh -s -- init <team> --as <name>     install and start a team, non-interactive
 #
 # Environment: REASON_NETWORK_BIN_DIR (default ~/.local/bin), REASON_NETWORK_VERSION (a tag like v0.10.4; default latest), REASON_NETWORK_REPO,
-# REASON_NETWORK_DOWNLOAD_BASE (a mirror serving the release files), REASON_NETWORK_NO_PROMPT (never ask anything: updates).
+# REASON_NETWORK_DOWNLOAD_BASE (a mirror serving the release files), REASON_NETWORK_NO_PROMPT (never ask anything: updates),
+# REASON_NETWORK_NEWER_THAN (the version that is running: install only a later one, as the daemon's own updates do).
 set -eu
 
 repo="${REASON_NETWORK_REPO:-reason-machines/reason-network}"
@@ -18,6 +19,18 @@ version="${REASON_NETWORK_VERSION:-latest}"
 
 say() { printf '%s\n' "$*"; }
 die() { say "reason-network install: $*" >&2; exit 1; }
+# Whether version $1 is later than $2, by their first three numbers, each as far as it is digits ("0.12.18-rc1" is 0,
+# 12 and 18; one that is left out is 0). In sh alone: not every machine has awk.
+later() {
+  a="$1." b="$2."
+  for i in 1 2 3; do
+    x="${a%%.*}" y="${b%%.*}"
+    a="${a#*.}" b="${b#*.}"
+    x="${x%%[!0-9]*}" y="${y%%[!0-9]*}"
+    [ "${x:-0}" -eq "${y:-0}" ] || { [ "${x:-0}" -gt "${y:-0}" ]; return; }
+  done
+  return 1
+}
 
 case "$(uname -s)" in
   Darwin) os=apple-darwin ;;
@@ -72,18 +85,27 @@ fi
 # As whoever runs this owns it, not as the archive says (releases up to v0.12.3 say 1001): as root, tar otherwise gives it
 # to that owner, which a restricted root (in a user namespace) can't.
 tar --no-same-owner -xzf "$tmp/reason-network.tar.gz" -C "$tmp"
-"$tmp/reason-network" --version >/dev/null 2>&1 || die "the downloaded binary doesn't run here; not installing"
 # macOS knows a program by its code signature when it asks whether it may reach the local network. A build signed by
 # a developer team keeps that answer across updates; an unsigned one is a new program every time. So a signed
-# reason-network is only ever replaced by one its team signed.
-team() { codesign -dv "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p'; }
+# reason-network is only ever replaced by one its team signed, and no other build is run at all: the signature is
+# verified (the team's name on a build changed since it was signed, or signed by anyone else, proves nothing).
 if [ "$os" = apple-darwin ] && [ -e "$bin_dir/reason-network" ] && command -v codesign >/dev/null 2>&1; then
-  have="$(team "$bin_dir/reason-network")"
+  have="$(codesign -dv "$bin_dir/reason-network" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+  # A team's id is ten capitals and digits. Anything else there (an unsigned build's "not set" too) names no team, and
+  # is put into no requirement, where it could say something of its own.
   case "$have" in
-    "" | "not set") ;;
-    *) [ "$(team "$tmp/reason-network")" = "$have" ] ||
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789]*) ;;
+    ??????????) codesign --verify --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$have\"" \
+         "$tmp/reason-network" 2>/dev/null ||
          die "this build isn't signed by $have, as the installed one is; keeping that one (try again later)" ;;
   esac
+fi
+new="$("$tmp/reason-network" --version 2>/dev/null)" || die "the downloaded binary doesn't run here; not installing"
+# An update takes only a later version than the one running: a release serving an older build (one with a hole fixed
+# since, say) doesn't get it put back.
+if [ -n "${REASON_NETWORK_NEWER_THAN:-}" ]; then
+  later "${new##* }" "$REASON_NETWORK_NEWER_THAN" ||
+    die "the release is ${new##* }, which is not newer than $REASON_NETWORK_NEWER_THAN; keeping that one"
 fi
 mkdir -p "$bin_dir"
 # A new file moved into place: whatever runs the old one (a hook, an agent's tools) never sees a half-written binary.
