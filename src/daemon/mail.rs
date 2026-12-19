@@ -1651,6 +1651,7 @@ mod tests {
             name: None,
             dirs: Vec::new(),
             codex_home: home.map(str::to_string),
+            no_transcript: false,
         }
     }
 
