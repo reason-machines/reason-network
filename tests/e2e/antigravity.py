@@ -36,8 +36,8 @@ def main():
                 if result:return result
                 time.sleep(.1)
             raise AssertionError('condition did not become true')
-        def hooks(sid,event,workspaces=None):
-            return cli('hook','antigravity',event,payload=dict(conversationId=sid,workspacePaths=workspaces or [str(project)],transcriptPath=str(root/'.gemini/antigravity/brain'/sid/'transcript.jsonl'),invocationNum=0,initialNumSteps=0))
+        def hooks(sid,event,workspaces=None,**extra):
+            return cli('hook','antigravity',event,payload=dict(conversationId=sid,workspacePaths=workspaces or [str(project)],transcriptPath=str(root/'.gemini/antigravity/brain'/sid/'transcript.jsonl'),invocationNum=0,initialNumSteps=0,**extra))
         def sessions():return call('who')['result']['sessions']
         def receipt(ids):return call('delivery_status',**{'from':'cli:sender','ids':ids})['result']
         def sent(to,body,key):
@@ -47,10 +47,23 @@ def main():
         sidecar=mcp=None
         try:
             cli('init','fixture','--as','alice','--no-setup')
+            # Setup drops the PostToolUse hook an older one wrote, and leaves the switch and the person's own hooks alone.
+            hooks_file=root/'.gemini/config/hooks.json';hooks_file.parent.mkdir(parents=True,exist_ok=True)
+            mine={'enabled':True,'PostToolUse':[{'matcher':'*','hooks':[{'type':'command','command':'true'}]}]}
+            hooks_file.write_text(json.dumps({'reason-network':dict(mine,enabled=False),'mine':mine}))
+            # Only these variables: setup writes to every agent it finds, and some name their own home (GROK_HOME, …), so
+            # nothing of whoever runs the test may reach it. Its own network home too, apart from this fixture's daemon.
+            own=dict(HOME=str(root),USERPROFILE=str(root),PATH=os.pathsep.join([str(executables),'/usr/bin','/bin']),REASON_NETWORK_HOME=str(root/'setup-network'),REASON_NETWORK_NO_SERVICE='1',REASON_NETWORK_NO_UPDATE='1',REASON_NETWORK_NO_TRAY='1',REASON_NETWORK_NO_MDNS='1')
+            subprocess.run([str(BIN),'setup','--no-service'],env=own,cwd=project,check=True,capture_output=True,timeout=60)
+            subprocess.run([str(BIN),'stop'],env=own,cwd=project,capture_output=True,timeout=30)
+            written=json.loads(hooks_file.read_text())
+            assert written['mine']==mine and written['reason-network']['enabled'] is False,written
+            assert set(written['reason-network'])=={'enabled','SessionStart','PreInvocation','Stop'},written
+            print('PASS setup replaces only its own hooks, keeps them off when they were, and drops PostToolUse')
             call('hook',agent='cli',event='stop',session_id='sender',name='sender',cwd=str(project),pid=os.getpid(),mail=False,through_reason=False)
             first='b984f9b8-e5c6-44f0-85e6-9529cf7d4f77';second='3c4edbfc-5442-486d-a53e-faeecb3f892f'
             intro=json.loads(hooks(first,'user-prompt-submit'))
-            assert first in intro['injectSteps'][0]['userMessage']
+            assert first in intro['injectSteps'][0]['systemMessage']['systemMessage']
             # PreInvocation fires before every model call: the identity notice is said once per conversation, not each time.
             assert hooks(first,'user-prompt-submit') == '', 'identity notice repeated on the next invocation'
             assert hooks(first,'session-start') == '', 'identity notice repeated at a later session start'
@@ -60,9 +73,18 @@ def main():
             assert hooks(first,'post-tool-use') == ''
             assert receipt(ids)[0]['stage']=='queued'
             injected=json.loads(hooks(first,'user-prompt-submit'))
-            assert 'Receive at the next invocation' in injected['injectSteps'][0]['userMessage']
+            assert 'Receive at the next invocation' in injected['injectSteps'][0]['systemMessage']['systemMessage']
             assert receipt(ids)[0]['stage']=='handed_to_agent'
             print('PASS native PreInvocation injects; PostTool leaves mail unread')
+            ids=sent(recipient,'Continue after a normal finish','stop-message')
+            for held in [dict(terminationReason='USER_CANCELED'),dict(terminationReason='ERROR'),{}]:
+                assert hooks(first,'stop',**held) == '',held
+                assert receipt(ids)[0]['stage']=='queued',held
+            continued=json.loads(hooks(first,'stop',terminationReason='NO_TOOL_CALL'))
+            assert continued['decision']=='continue' and 'Continue after a normal finish' in continued['reason'],continued
+            assert receipt(ids)[0]['stage']=='handed_to_agent'
+            assert hooks(first,'stop',terminationReason='NO_TOOL_CALL') == '', 'a stop with no new mail must let the turn end'
+            print('PASS Stop continues with mail on a normal finish and holds it on any other')
             hooks(second,'user-prompt-submit')
             mcp=subprocess.Popen([str(BIN),'mcp'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=dict(env,REASON_NETWORK_AGENT='antigravity'),cwd=project)
             def rpc(i,method,params):
