@@ -99,8 +99,8 @@ server as `reason-network mcp --no-register` (or with `REASON_NETWORK_NO_REGISTE
 session is then one like any other, with its own name and mailbox, but unlisted: `who` and `list_team` don't show it,
 here or on teammates' machines, and no group send (`*`, `repo:`) includes it. It still sends as itself, and a reply to
 its address reaches it. That also holds for the sessions its agent's hooks or Claude Code's own list make known, and
-for as long as the session is remembered. The daemon has to be this version too: an older one refuses the flag, and
-the server then registers and sends nothing.
+for as long as the session is remembered. Running `setup` again can write the entry without the flag. The daemon has
+to be this version too: an older one refuses the flag, and the server then registers and sends nothing.
 
 With the Reason CLI, `reason network who` and `reason network send` work too, and
 `reason network alice/api-claude "…"` asks and waits for the answer.

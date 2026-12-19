@@ -242,7 +242,7 @@ struct Live {
     /// Its MCP server runs with `--no-register`: a session like any other, but in no directory. Not in `who` here,
     /// in no group, and teammates' machines hear its name only (as an offline session's), so mail to it still finds
     /// it. The mark is kept with the session for as long as it is remembered, so it holds when its hooks bring it
-    /// back; a server without the flag registering it lists it again.
+    /// back; a server without the flag that registers or finds it lists it again.
     unlisted: bool,
 }
 

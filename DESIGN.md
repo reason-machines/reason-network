@@ -331,10 +331,10 @@ The key is `<agent>:<id>`, and it is what a name is kept for (above). Where each
 would have, and is marked unlisted. The server says so on its connection before it registers anything (`Unlisted`,
 which an older daemon refuses), with its agent's process once it knows it. A session that connection registers or
 finds, and one that process's hooks or Claude Code's registry make known while it is connected, carries the mark, kept
-with the remembered session, so it holds when its hooks bring it back, until a server without the flag registers it.
-An unlisted session is left out of `who` (live or offline), of group sends, and of the sessions presence carries;
-presence names it among `known` and `kept`, as it does an offline session, so teammates' replies still resolve and
-the person's other machines don't give its name away. Sending, replies, `check_inbox`, `ask_user`, folders that are
+with the remembered session, so it holds when its hooks bring it back, until a server without the flag registers or
+finds it. An unlisted session is left out of `who` (live or offline), of group sends, and of the sessions presence
+carries; presence names it among `known` and `kept`, as it does an offline session, so teammates' replies still resolve
+and the person's other machines don't give its name away. Sending, replies, `check_inbox`, `ask_user`, folders that are
 off and the repository on its messages are as for any session.
 
 A conversation keeps its name across a resume as long as its agent keeps the id (Claude Code does unless told to fork

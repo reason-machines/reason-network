@@ -195,8 +195,8 @@ pub enum Request {
     /// any other, with its own name and mailbox, but is in no directory: not in `Who` here, not in a group (`*`,
     /// `repo:`), and not among the sessions teammates' machines hear of, which get its name only (as an offline
     /// session's), so a reply still finds it. The mark is the session's: kept for as long as the session is
-    /// remembered, and gone once a server without the flag registers it. An older daemon refuses the request, and
-    /// then the server registers nothing.
+    /// remembered, and gone once a server without the flag registers or finds it. An older daemon refuses the request,
+    /// and then the server registers nothing.
     Unlisted {
         #[serde(default)]
         pid: Option<u32>,

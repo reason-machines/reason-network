@@ -792,6 +792,10 @@ impl Daemon {
     pub(super) fn mark_found(&self, conn: u64, key: Option<&str>) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         let g = &mut *g;
+        // Gone already (as in `register`): its flag went with it.
+        if conn <= g.next_conn && !g.conns.contains_key(&conn) {
+            return Ok(());
+        }
         let unlisted = g.unlisted_conns.contains_key(&conn);
         if let Some(key) = key
             && let Some(l) = g.live.get_mut(key)
