@@ -50,7 +50,7 @@ def main():
             call('hook',agent='cli',event='stop',session_id='sender',name='sender',cwd=str(project),pid=os.getpid(),mail=False,through_reason=False)
             first='b984f9b8-e5c6-44f0-85e6-9529cf7d4f77';second='3c4edbfc-5442-486d-a53e-faeecb3f892f'
             intro=json.loads(hooks(first,'user-prompt-submit'))
-            assert first in intro['injectSteps'][0]['userMessage']
+            assert first in intro['injectSteps'][0]['systemMessage']['systemMessage']
             # PreInvocation fires before every model call: the identity notice is said once per conversation, not each time.
             assert hooks(first,'user-prompt-submit') == '', 'identity notice repeated on the next invocation'
             assert hooks(first,'session-start') == '', 'identity notice repeated at a later session start'
@@ -60,7 +60,7 @@ def main():
             assert hooks(first,'post-tool-use') == ''
             assert receipt(ids)[0]['stage']=='queued'
             injected=json.loads(hooks(first,'user-prompt-submit'))
-            assert 'Receive at the next invocation' in injected['injectSteps'][0]['userMessage']
+            assert 'Receive at the next invocation' in injected['injectSteps'][0]['systemMessage']['systemMessage']
             assert receipt(ids)[0]['stage']=='handed_to_agent'
             print('PASS native PreInvocation injects; PostTool leaves mail unread')
             hooks(second,'user-prompt-submit')
