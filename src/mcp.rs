@@ -2,7 +2,7 @@
 
 use crate::{
     agent::{self, ClaudeSocket},
-    claude,
+    claude::{self, LOOK, Look, conversation_key},
     client::Link,
     proto::*,
     render,
@@ -28,7 +28,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::mpsc;
 
@@ -516,49 +516,13 @@ impl ReasonNetworkMcp {
     }
 }
 
-/// How often a push is looked for in Claude Code's transcript, and for how long.
-#[derive(Clone, Copy)]
-struct Look {
-    every: Duration,
-    within: Duration,
-}
-
-/// Claude Code writes the entry as it takes the message, well within a second. It is looked for as long as the daemon
-/// keeps the push in flight: after that the daemon shows the mail as unread again, which is the answer to a push that
-/// never arrived.
-const LOOK: Look = Look { every: Duration::from_millis(250), within: Duration::from_secs(90) };
-
-/// The transcripts a push into session `key` can turn up in: the conversation it registered with, and the one its
-/// Claude Code process is in now (after `/clear` that is another, and the message arrived all the same).
+/// The transcripts a push into session `key` can turn up in, its Claude Code process being ours.
 fn transcripts_of(key: &str) -> Vec<PathBuf> {
-    let now = agent::env_session_id(agent::CLAUDE_CODE);
-    conversations_of(key, now).iter().filter_map(|id| crate::doing::claude_transcript(id)).collect()
+    claude::transcripts_of(key, agent::env_session_id(agent::CLAUDE_CODE))
 }
 
-/// The key of the session an agent's conversation `id` is: what [`conversations_of`] reads the conversation back from.
-fn conversation_key(agent: &str, id: &str) -> String {
-    format!("{agent}:{id}")
-}
-
-/// The conversations of [`transcripts_of`]: the one session `key` names ([`conversation_key`]), and `now`, the one its
-/// process is in, where that is another.
-fn conversations_of(key: &str, now: Option<String>) -> Vec<String> {
-    let registered = key.strip_prefix(agent::CLAUDE_CODE).and_then(|k| k.strip_prefix(':')).map(str::to_string);
-    let now = now.filter(|id| Some(id) != registered.as_ref());
-    [registered, now].into_iter().flatten().collect()
-}
-
-/// Whether Claude Code's transcript can show `id` arriving with `text`: the text names it (an approval's frame names no
-/// id), as Claude Code will write it down (nothing in it that JSON escapes).
-fn named(text: &str, id: &str) -> bool {
-    !id.is_empty() && text.contains(id) && serde_json::to_string(id).is_ok_and(|j| j.len() == id.len() + 2)
-}
-
-/// Tells the daemon which of `ids`, written into Claude Code's inbox as `text`, the session got: those whose id turns
-/// up in its transcript after the write (see [`claude::Pushed`]). What doesn't turn up is not confirmed, and the daemon
-/// shows it as unread again. Where nothing says its Claude Code writes such entries (no transcript, or none that ever
-/// recorded a message taken from the inbox: an older Claude Code), or the text names no id to look for, the write is
-/// the delivery, as it always was.
+/// Tells the daemon which of `ids`, written into Claude Code's inbox as `text`, the session got (see
+/// [`claude::confirm`]). What it didn't get is not confirmed, and the daemon shows it as unread again.
 #[allow(clippy::too_many_arguments)]
 async fn confirm(
     link: Arc<Link>,
@@ -566,51 +530,23 @@ async fn confirm(
     key: String,
     ids: Vec<String>,
     text: String,
-    mut pushed: claude::Pushed,
+    pushed: claude::Pushed,
     transcripts: impl Fn() -> Vec<PathBuf> + Clone + Send + 'static,
     look: Look,
 ) {
     let delivered = |ids: Vec<String>| {
         let (link, key) = (link.clone(), key.clone());
         async move {
-            if !ids.is_empty() {
-                let _ = link.call::<Value>(Request::Delivered { key, ids }).await;
-            }
+            let _ = link.call::<Value>(Request::Delivered { key, ids }).await;
         }
     };
-    // What the text names no id for arrives with the rest of it: one write, one entry.
-    let (mut waiting, mut unnamed): (Vec<String>, Vec<String>) = ids.into_iter().partition(|id| named(&text, id));
-    let started = Instant::now();
-    while !waiting.is_empty() {
-        let (transcripts, records, looked_for) = (transcripts.clone(), records.clone(), waiting.clone());
-        let looked = tokio::task::spawn_blocking(move || {
-            let transcripts = transcripts();
-            let arrived = pushed.arrived(&transcripts, &looked_for);
-            let recorded = !arrived.is_empty() || records.lock().unwrap().any(&transcripts);
-            (pushed, arrived, recorded)
-        });
-        let Ok((back, mut arrived, recorded)) = looked.await else { return };
-        pushed = back;
-        if !recorded {
-            break;
-        }
-        if !arrived.is_empty() {
-            waiting.retain(|id| !arrived.contains(id));
-            arrived.append(&mut unnamed);
-            delivered(arrived).await;
-            continue;
-        }
-        if started.elapsed() >= look.within {
-            eprintln!(
-                "reason-network: Claude Code's transcript doesn't show what was pushed into {key} ({}): left unread",
-                waiting.join(", ")
-            );
-            return;
-        }
-        tokio::time::sleep(look.every).await;
+    let lost = claude::confirm(records, ids, text, pushed, transcripts, look, delivered).await;
+    if !lost.is_empty() {
+        eprintln!(
+            "reason-network: Claude Code's transcript doesn't show what was pushed into {key} ({}): left unread",
+            lost.join(", ")
+        );
     }
-    waiting.append(&mut unnamed);
-    delivered(waiting).await;
 }
 
 /// Whether this session's folder is off the network (read each time: `folder` may have changed it since).
@@ -873,7 +809,7 @@ mod tests {
 
     #[test]
     fn a_push_is_looked_for_in_the_conversation_its_session_registered_with_and_the_one_its_process_is_in_now() {
-        let of = |key: &str, now: Option<&str>| super::conversations_of(key, now.map(str::to_string));
+        let of = |key: &str, now: Option<&str>| crate::claude::conversations_of(key, now.map(str::to_string));
         // The key as `session` makes it for Claude Code. Its process is in that conversation still: looked in once.
         let key = super::conversation_key(crate::agent::CLAUDE_CODE, "a");
         assert_eq!(of(&key, Some("a")), ["a"]);
@@ -890,10 +826,10 @@ mod tests {
 
     #[test]
     fn only_an_id_the_text_names_is_looked_for() {
-        assert!(super::named(&frame("01AAA"), "01AAA"));
-        assert!(!super::named(&frame("01AAA"), "01BBB"));
-        assert!(!super::named(&frame("01AAA"), ""));
+        assert!(crate::claude::named(&frame("01AAA"), "01AAA"));
+        assert!(!crate::claude::named(&frame("01AAA"), "01BBB"));
+        assert!(!crate::claude::named(&frame("01AAA"), ""));
         // Never written down as it stands: JSON escapes it.
-        assert!(!super::named("id=\"a\"b\"", "a\"b"));
+        assert!(!crate::claude::named("id=\"a\"b\"", "a\"b"));
     }
 }

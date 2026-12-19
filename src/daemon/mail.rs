@@ -20,6 +20,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
 use std::{
     collections::HashMap,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -786,29 +787,55 @@ impl Daemon {
         self.arrived.notify_waiters();
     }
 
-    /// Posts into a Claude Code session's messaging socket; read once it took it.
+    /// Posts into a Claude Code session's messaging socket; read once its transcript shows it took it (see
+    /// `claude::confirm`), and unread again if it never does.
     fn post_direct(self: &Arc<Self>, key: String, sock: agent::ClaudeSocket, ids: Vec<String>, text: String) {
         let this = self.clone();
         tokio::spawn(async move {
-            let res = tokio::task::spawn_blocking(move || agent::post_to_claude(&sock, &text)).await;
+            let (session, path) = (key.clone(), sock.path.clone());
+            let transcripts = move || {
+                let here = |c: &claude::ClaudeSession| c.messaging_socket_path.as_deref().map(Path::new) == Some(&path);
+                claude::transcripts_of(&session, claude::scan().into_iter().find(here).and_then(|c| c.session_id))
+            };
+            let (listed, posted) = (transcripts.clone(), text.clone());
+            let res = tokio::task::spawn_blocking(move || {
+                let before = claude::Pushed::before(&listed());
+                agent::post_to_claude(&sock, &posted).map(|()| before)
+            });
+            match res.await {
+                Ok(Ok(before)) => {
+                    let delivered = |ids: Vec<String>| {
+                        let g = this.inner.lock().unwrap();
+                        let changed = g.store.mark_read(&ids, util::now_ms()).unwrap_or_default();
+                        let _ = g.store.handoff(&changed, util::now_ms());
+                        for id in &changed {
+                            this.usage.stage(id, "delivered");
+                        }
+                        std::future::ready(())
+                    };
+                    let records = Default::default();
+                    let lost =
+                        claude::confirm(records, ids.clone(), text, before, transcripts, claude::LOOK, delivered).await;
+                    if !lost.is_empty() {
+                        let who = this.logged(&this.inner.lock().unwrap(), &key);
+                        log(&format!("{who}: Claude Code's transcript doesn't show what was pushed; left unread"));
+                    }
+                }
+                Ok(Err(e)) => log(&format!(
+                    "delivering to Claude session {}: {e}",
+                    this.logged(&this.inner.lock().unwrap(), &key)
+                )),
+                Err(e) => log(&format!(
+                    "delivering to Claude session {}: {e}",
+                    this.logged(&this.inner.lock().unwrap(), &key)
+                )),
+            }
             let mut g = this.inner.lock().unwrap();
             for id in &ids {
                 g.in_flight.remove(id);
             }
-            if !matches!(res, Ok(Ok(()))) {
-                this.arrived.notify_waiters();
-            }
-            match res {
-                Ok(Ok(())) => {
-                    let changed = g.store.mark_read(&ids, util::now_ms()).unwrap_or_default();
-                    let _ = g.store.handoff(&changed, util::now_ms());
-                    for id in &changed {
-                        this.usage.stage(id, "delivered");
-                    }
-                }
-                Ok(Err(e)) => log(&format!("delivering to Claude session {}: {e}", this.logged(&g, &key))),
-                Err(e) => log(&format!("delivering to Claude session {}: {e}", this.logged(&g, &key))),
-            }
+            drop(g);
+            this.arrived.notify_waiters();
         });
     }
 

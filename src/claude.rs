@@ -3,6 +3,11 @@
 
 use crate::{agent::ClaudeSocket, paths, util};
 use serde::Deserialize;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -218,6 +223,92 @@ impl Records {
         }
         self.seen
     }
+}
+
+/// How often a push is looked for in Claude Code's transcript, and for how long.
+#[derive(Clone, Copy)]
+pub(crate) struct Look {
+    pub(crate) every: Duration,
+    pub(crate) within: Duration,
+}
+
+/// Claude Code writes the entry as it takes the message, well within a second. It is looked for as long as the daemon
+/// keeps the push in flight: after that the daemon shows the mail as unread again, which is the answer to a push that
+/// never arrived.
+pub(crate) const LOOK: Look = Look { every: Duration::from_millis(250), within: Duration::from_secs(90) };
+
+/// The transcripts a push into session `key` can turn up in: the conversation it registered with, and `now`, the one its
+/// Claude Code process is in now (after `/clear` that is another, and the message arrived all the same).
+pub(crate) fn transcripts_of(key: &str, now: Option<String>) -> Vec<PathBuf> {
+    conversations_of(key, now).iter().filter_map(|id| crate::doing::claude_transcript(id)).collect()
+}
+
+/// The key of the session an agent's conversation `id` is: what [`conversations_of`] reads the conversation back from.
+pub(crate) fn conversation_key(agent: &str, id: &str) -> String {
+    format!("{agent}:{id}")
+}
+
+/// The conversations of [`transcripts_of`]: the one session `key` names ([`conversation_key`]), and `now`, the one its
+/// process is in, where that is another.
+pub(crate) fn conversations_of(key: &str, now: Option<String>) -> Vec<String> {
+    let registered = key.strip_prefix(crate::agent::CLAUDE_CODE).and_then(|k| k.strip_prefix(':')).map(str::to_string);
+    let now = now.filter(|id| Some(id) != registered.as_ref());
+    [registered, now].into_iter().flatten().collect()
+}
+
+/// Whether Claude Code's transcript can show `id` arriving with `text`: the text names it (an approval's frame names no
+/// id), as Claude Code will write it down (nothing in it that JSON escapes).
+pub(crate) fn named(text: &str, id: &str) -> bool {
+    !id.is_empty() && text.contains(id) && serde_json::to_string(id).is_ok_and(|j| j.len() == id.len() + 2)
+}
+
+/// Passes to `delivered` which of `ids`, written into Claude Code's inbox as `text`, the session got: those whose id turns
+/// up in its transcript after the write (see [`Pushed`]). Gives back what doesn't turn up: it is not read, and shown as
+/// unread again. Where nothing says its Claude Code writes such entries (no transcript, or none that ever recorded a
+/// message taken from the inbox: an older Claude Code), or the text names no id to look for, the write is the delivery,
+/// as it always was.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn confirm<F: Future<Output = ()>>(
+    records: Arc<Mutex<Records>>,
+    ids: Vec<String>,
+    text: String,
+    mut pushed: Pushed,
+    transcripts: impl Fn() -> Vec<PathBuf> + Clone + Send + 'static,
+    look: Look,
+    delivered: impl Fn(Vec<String>) -> F,
+) -> Vec<String> {
+    // What the text names no id for arrives with the rest of it: one write, one entry.
+    let (mut waiting, mut unnamed): (Vec<String>, Vec<String>) = ids.into_iter().partition(|id| named(&text, id));
+    let started = Instant::now();
+    while !waiting.is_empty() {
+        let (transcripts, records, looked_for) = (transcripts.clone(), records.clone(), waiting.clone());
+        let looked = tokio::task::spawn_blocking(move || {
+            let transcripts = transcripts();
+            let arrived = pushed.arrived(&transcripts, &looked_for);
+            let recorded = !arrived.is_empty() || records.lock().unwrap().any(&transcripts);
+            (pushed, arrived, recorded)
+        });
+        let Ok((back, mut arrived, recorded)) = looked.await else { return waiting };
+        pushed = back;
+        if !recorded {
+            break;
+        }
+        if !arrived.is_empty() {
+            waiting.retain(|id| !arrived.contains(id));
+            arrived.append(&mut unnamed);
+            delivered(arrived).await;
+            continue;
+        }
+        if started.elapsed() >= look.within {
+            return waiting;
+        }
+        tokio::time::sleep(look.every).await;
+    }
+    waiting.append(&mut unnamed);
+    if !waiting.is_empty() {
+        delivered(waiting).await;
+    }
+    Vec::new()
 }
 
 /// The messaging socket of a live session, by its id or process.

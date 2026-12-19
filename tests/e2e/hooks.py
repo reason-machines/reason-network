@@ -534,12 +534,13 @@ for name, when in [("b", "before"), ("c", "after-call"), ("n", "after-list-now")
 
 # A write into the inbox is not the delivery where Claude Code writes down what it takes from it (a `queue-operation`
 # entry in the conversation's transcript): the server confirms a push once the transcript shows its id. One the inbox
-# takes and Claude Code never writes down stays unread, and its receipt never says it was handed to the agent.
-def recorded_case():
-    proj = os.path.join(D, "push-rec")
+# takes and Claude Code never writes down stays unread, and its receipt never says it was handed to the agent. So too for
+# the daemon's own post, into a session that has no server (yet): the first moments of one that is resumed.
+def recorded_case(sid, server):
+    proj = os.path.join(D, sid)
     os.makedirs(proj)
-    sid, sock = "push-rec", os.path.join(D, "prec.sock")
-    os.makedirs(os.path.join(CLAUDE, "projects", "p"))
+    sock = os.path.join(D, f"{sid[-3:]}.sock")
+    os.makedirs(os.path.join(CLAUDE, "projects", "p"), exist_ok=True)
     transcript = os.path.join(CLAUDE, "projects", "p", f"{sid}.jsonl")
     def record(text):
         with open(transcript, "a") as f:
@@ -562,30 +563,39 @@ def recorded_case():
     proc = subprocess.Popen(["sleep", "300"])
     with open(os.path.join(CLAUDE, "sessions", f"{proc.pid}.json"), "w") as f:
         json.dump({"pid": proc.pid, "sessionId": sid, "cwd": proj, "kind": "interactive", "messagingSocketPath": sock}, f)
-    p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                         env=dict(env, CLAUDE_PID=str(proc.pid), CLAUDE_CODE_SESSION_ID=sid), cwd=proj, text=True)
-    rpc(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}}})
-    reply(p, 1)
-    rpc(p, {"jsonrpc": "2.0", "method": "notifications/initialized"})
-    rpc(p, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}}})
-    reply(p, 2)
+    if server:
+        p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env=dict(env, CLAUDE_PID=str(proc.pid), CLAUDE_CODE_SESSION_ID=sid), cwd=proj, text=True)
+        rpc(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}}})
+        reply(p, 1)
+        rpc(p, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        rpc(p, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}}})
+        reply(p, 2)
+    else:
+        # The daemon finds it in the registry.
+        end = time.time() + 15
+        while f"{sid}-claude" not in run("who") and time.time() < end:
+            time.sleep(0.3)
     def read(out):
         db = sqlite3.connect(f"file:{os.path.join(env['REASON_NETWORK_HOME'], 'network.db')}?mode=ro", uri=True, timeout=10)
         row = db.execute("SELECT read_at FROM messages WHERE id = ?", (re.search(r"message id (\S+)", out).group(1),)).fetchone()
         db.close()
         return bool(row and row[0])
-    out = run("send", "push-rec-claude", "push the transcript shows")
-    check("push: one Claude Code's transcript shows is read and handed to the agent",
-          PENDING in out and handed_off(out, 8) and read(out) and "the transcript shows" in "".join(frames), out)
+    out = run("send", f"{sid}-claude", "push the transcript shows")
+    how = "push" if server else "direct"
+    check(f"{how}: one Claude Code's transcript shows is read and handed to the agent",
+          (PENDING in out or not server) and handed_off(out, 8) and read(out) and "the transcript shows" in "".join(frames), out)
     records[0] = False
-    out = run("send", "push-rec-claude", "push written and never taken")
+    out = run("send", f"{sid}-claude", "push written and never taken")
     time.sleep(6)
-    check("push: one written into the inbox that Claude Code's transcript never shows is not read, nor called handed over",
-          PENDING in out and "never taken" in "".join(frames) and not read(out) and not handed_off(out), out)
-    p.kill()
+    check(f"{how}: one written into the inbox that Claude Code's transcript never shows is not read, nor called handed over",
+          (PENDING in out or not server) and "never taken" in "".join(frames) and not read(out) and not handed_off(out), out)
+    if server:
+        p.kill()
     proc.kill()
 
-recorded_case()
+recorded_case("push-rec", True)
+recorded_case("push-dir", False)
 
 # An uninstall stops the daemon also where no service runs it (a container, WSL): no service manager is on this PATH.
 # Only these variables, and no `claude` (setup looks for one in /opt/homebrew/bin and the like too), so nothing of
