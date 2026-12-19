@@ -230,7 +230,7 @@ pub enum Request {
     },
     /// Local delivery health, without message contents.
     Diagnostics,
-    /// Delivery progress for this session's own outgoing messages; never returns their bodies.
+    /// Delivery progress for messages sent from this machine, by any of its sessions; never returns their bodies.
     DeliveryStatus {
         from: String,
         ids: Vec<String>,
