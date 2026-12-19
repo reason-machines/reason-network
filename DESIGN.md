@@ -214,7 +214,7 @@ that was removed while away is first sent the state that says so; strangers lear
 team id, the team link's secret, the inviting machine's relay and LAN address hints, and the keys of the inviting
 machine and up to two other members (online ones first).
 The link secret is a reusable invite in the team state (any member can show the link and any online member can
-redeem it), replaced with `reason-network link --new` and whenever someone is removed; removed machines are never sent it.
+redeem it), replaced with `reason-network link --new`, whenever someone is removed, and when it is shown after the machine that made it has left; removed machines are never sent it.
 It travels as the invite line, `Join the Reason Network: <team link>`, which the joiner pastes to their agent: they
 sign in with Reason, and their computer joins with a sign-in proof (see below). Four-word one-time codes
 (`reason-network invite --code`, ~41 bits) derive a temporary iroh key the inviting machine listens on, for joining

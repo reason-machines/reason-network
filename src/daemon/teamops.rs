@@ -797,6 +797,25 @@ mod tests {
         assert_eq!(Ticket::decode(&d.link(false).await.unwrap().ticket).unwrap().secret, shown.secret);
     }
 
+    #[tokio::test]
+    async fn a_team_link_without_an_invite_that_works_is_replaced() {
+        let secret = |d: &Daemon| d.team_state().unwrap().link_secret().unwrap().to_string();
+        // Its invite isn't in what this machine has of the team.
+        let (d, team) = in_a_team();
+        d.inner.lock().unwrap().team.as_mut().unwrap().invites.clear();
+        d.link(false).await.unwrap();
+        assert_ne!(secret(&d), team.link_secret().unwrap());
+        // Its invite has expired.
+        let (d, team) = in_a_team();
+        {
+            let mut g = d.inner.lock().unwrap();
+            let invites = &mut g.team.as_mut().unwrap().invites;
+            invites.values_mut().for_each(|i| i.body.expires = crate::util::now_ms() - 1);
+        }
+        d.link(false).await.unwrap();
+        assert_ne!(secret(&d), team.link_secret().unwrap());
+    }
+
     /// A daemon in a team of its own.
     fn in_a_team() -> (Arc<Daemon>, TeamState) {
         let cfg = Config { person: Some("alex".into()), ..Default::default() };
