@@ -522,7 +522,7 @@ fn no_register_messages_name_the_repository_of_the_agent_that_sent_them() {
 /// session's hooks said: not the folder the server was started in. A session whose folder nobody said names none.
 #[test]
 fn no_register_names_the_repository_of_the_session_that_called_a_shared_server() {
-    let (home, _) = team("shared");
+    let (home, _) = team("shared-server");
     let checkout = |name: &str| {
         let dir = home.0.join(name);
         fs::create_dir_all(&dir).unwrap();
