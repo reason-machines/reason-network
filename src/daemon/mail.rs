@@ -116,6 +116,9 @@ type Handoff = (Vec<String>, String);
 /// backslash).
 const HANDOFF_MAX: usize = if cfg!(windows) { 15_000 } else { 100_000 };
 
+/// Once this much text of FYI mail goes along with a wake message, in bytes, the rest waits for the next one.
+const FYI_ALONG: usize = 16_000;
+
 const TOO_LONG_NOTE: &str = "queued: too long to hand to the session in one go; it is there when the session checks \
                              its inbox";
 
@@ -153,6 +156,24 @@ fn handoffs(msgs: &[Message], agent: &str, max: usize) -> Vec<Handoff> {
     if !next.is_empty() {
         out.push(carried(&next));
     }
+    out
+}
+
+/// Wake mail `msgs` with the FYI mail among `pending` that goes along: before it, as the line on how to reply is for the
+/// last message, oldest first, until [`FYI_ALONG`] of text is in, and only what still fits one command with the wake
+/// mail. The rest waits for the next wake message.
+fn with_fyi(pending: Vec<Message>, msgs: Vec<Message>) -> Vec<Message> {
+    let size = |m: &Message| render::for_agent(std::slice::from_ref(m), None, false).len();
+    let room = HANDOFF_MAX.saturating_sub(msgs.iter().map(size).sum());
+    let (mut out, mut used) = (Vec::new(), 0);
+    for m in pending.into_iter().filter(|m| !m.wake && !msgs.iter().any(|sent| sent.id == m.id)) {
+        let more = size(&m);
+        if used < FYI_ALONG && used + more <= room {
+            used += more;
+            out.push(m);
+        }
+    }
+    out.extend(msgs);
     out
 }
 
@@ -626,11 +647,7 @@ impl Daemon {
         // FYI never starts a push, but goes along when wake mail gives the session a pause.
         if matches!(channel, Channel::ClaudeSocket(_) | Channel::Command(..) | Channel::ClaudeDirect(_)) {
             let address = self.addr(&l.name);
-            for m in g.pending(&address).unwrap_or_default() {
-                if !m.wake && !msgs.iter().any(|sent| sent.id == m.id) {
-                    msgs.push(m);
-                }
-            }
+            msgs = with_fyi(g.pending(&address).unwrap_or_default(), msgs);
         }
         let l = &g.live[key];
         let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
@@ -2821,13 +2838,42 @@ mod tests {
         assert_eq!(reply["unread"], 2);
         let Event::Deliver { key: recipient, ids, text } = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(recipient, key);
-        assert_eq!(ids, [sent.ids, fyi.ids].concat());
+        assert_eq!(ids, [fyi.ids, sent.ids].concat());
         assert!(text.contains("waiting message") && text.contains("for a natural pause"));
         d.handle(9, rename()).await.unwrap();
         assert!(rx.try_recv().is_err());
         d.handle(7, Request::Delivered { key: key.into(), ids }).await.unwrap();
         let inbox = d.inbox(key.into(), 0, false).await.unwrap();
         assert!(inbox.messages.is_empty());
+    }
+
+    #[test]
+    fn fyi_mail_goes_before_the_wake_mail_and_only_so_much_of_it() {
+        let msg = |id: &str, from: &str, wake: bool, size: usize| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "from": from, "to": "alex/api", "body": "x".repeat(size), "wake": wake, "sent_at": 0
+            }))
+            .unwrap()
+        };
+        let ids = |msgs: &[Message]| msgs.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        let wake = || vec![msg("wake", "alice/api", true, 10)];
+        // The line on how to reply is for the message that woke it, not for the FYI mail that came along.
+        let all = with_fyi(vec![msg("fyi", "bob/web", false, 10), msg("wake", "alice/api", true, 10)], wake());
+        assert_eq!(ids(&all), ["fyi", "wake"]);
+        let text = render::for_agent(&all, Some(agent::CLAUDE_CODE), false);
+        assert!(text.ends_with("to \"alice/api\"."), "{text}");
+        // A backlog: the oldest go, up to the limit, and all of it with the wake mail still fits one command.
+        let backlog = (0..40).map(|n| msg(&format!("f{n:02}"), "bob/web", false, 1_000)).collect();
+        let some = ids(&with_fyi(backlog, wake()));
+        assert!((8..=16).contains(&some.len()), "{some:?}");
+        assert_eq!((some[0].as_str(), some[1].as_str(), some.last().unwrap().as_str()), ("f00", "f01", "wake"));
+        assert_eq!(
+            handoffs(&with_fyi(vec![msg("fyi", "bob/web", false, 9_000)], wake()), "codex", HANDOFF_MAX).len(),
+            1
+        );
+        // Wake mail that fills a command goes alone.
+        let full = vec![msg("wake", "alice/api", true, HANDOFF_MAX - 300)];
+        assert_eq!(ids(&with_fyi(vec![msg("fyi", "bob/web", false, 1_000)], full)), ["wake"]);
     }
 
     #[tokio::test]
@@ -2865,7 +2911,7 @@ mod tests {
             }
             let Event::Deliver { key: recipient, ids, text } = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
             assert_eq!(recipient, key);
-            assert_eq!(ids, [wake.ids, fyi.ids].concat(), "{path}");
+            assert_eq!(ids, [fyi.ids, wake.ids].concat(), "{path}");
             assert!(text.contains("please reply") && text.contains("for the next pause"));
             assert_eq!(d.inner.lock().unwrap().store.unread(&to).unwrap().len(), 2);
             let next = send("another wake", true).await.unwrap();
