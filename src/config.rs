@@ -188,11 +188,11 @@ impl Config {
         if let Some(value) = table.get("folders") {
             if let Some(folders) = value.as_table() {
                 for (folder, value) in folders {
-                    // A string loads as written, as it does when the rest of the file parses (a value other than
-                    // `off` is ignored, see `rule_holds`); only a value that isn't one can't be read.
+                    // `on` loads as written, as it does when the rest of the file parses (it is ignored, see
+                    // `rule_holds`). Anything else that isn't `off` may be a misspelled one, so the folder stays off.
                     let rule = match value.as_str() {
-                        Some(rule) => rule,
-                        None => {
+                        Some(rule @ ("off" | "on")) => rule,
+                        _ => {
                             errors.push(format!("folders.{folder}: expected \"off\""));
                             cfg.unreadable_folders.push(folder.clone());
                             "off"
@@ -577,7 +577,11 @@ mod tests {
         assert!(cfg.warning().is_some_and(|w| w.contains("port") && !w.contains("folders")));
         assert!(!cfg.off_in("/work/api"));
         assert_eq!(cfg.odd_folders().len(), 1);
-        // A value that isn't a string still can't be read, and the folder stays off.
+        // What may be a misspelled `off` keeps the folder off, and the warning names it.
+        let cfg = Config::read_private("port = \"41641\"\n[folders]\n\"/work\" = \"OFF\"\n");
+        assert!(cfg.off_in("/work/api"));
+        assert!(cfg.warning().is_some_and(|w| w.contains("folders./work")));
+        // So does a value that isn't a string.
         assert!(Config::read_private("[folders]\n\"/work\" = 1\n").off_in("/work/api"));
     }
 
