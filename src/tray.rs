@@ -11,7 +11,7 @@ pub use mac::run;
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use crate::{CLI, client::Link, config::Config, proto::*, util, wizard};
+    use crate::{CLI, client::Link, config::Config, proto::*, render, util, wizard};
     use anyhow::{Result, anyhow};
     use objc2::{MainThreadMarker, rc::autoreleasepool};
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSEventMask, NSImage};
@@ -172,17 +172,8 @@ mod mac {
             }
             let sub = Submenu::new(label, true);
             for s in sessions {
-                let place = match (&s.repo, &s.branch) {
-                    (Some(r), Some(b)) => format!("{r}@{b}"),
-                    (Some(r), None) => r.clone(),
-                    _ => s.cwd.clone(),
-                };
-                let _ = sub.append(&MenuItem::with_id(
-                    format!("copy:{}", s.address),
-                    format!("{} · {} · {} · {place}", s.name, s.agent, s.status),
-                    true,
-                    None,
-                ));
+                let _ =
+                    sub.append(&MenuItem::with_id(format!("copy:{}", s.address), line(s, util::now_ms()), true, None));
                 if let Some(doing) = &s.doing {
                     let doing: String = doing.chars().take(70).collect();
                     let _ = sub.append(&info(&format!("    {doing}")));
@@ -203,6 +194,21 @@ mod mac {
         let refs: Vec<&dyn IsMenuItem> = items.iter().map(|i| i.as_ref()).collect();
         let _ = menu.append_items(&refs);
         menu
+    }
+
+    /// A session's line. What it is doing comes right after its name, before anything long, and with how long it has
+    /// been so from a minute on: the menu is rebuilt for that once a minute.
+    fn line(s: &SessionInfo, now: i64) -> String {
+        let status = match s.since {
+            Some(t) if now - t >= 60_000 => render::status(s, now),
+            _ => s.status.clone(),
+        };
+        let place = match (&s.repo, &s.branch) {
+            (Some(r), Some(b)) => format!("{r}@{b}"),
+            (Some(r), None) => r.clone(),
+            _ => s.cwd.clone(),
+        };
+        format!("{} · {status} · {} · {place}", s.name, s.agent)
     }
 
     fn how(m: &MachineInfo) -> String {
@@ -271,7 +277,28 @@ mod mac {
             })
             .collect();
         let me = format!("{} on {}", d.person, d.machine);
-        let key = serde_json::to_string(&(&d.team, &me, &machines))?;
+        let key = serde_json::to_string(&(&d.team, &me, &machines, util::now_ms() / 60_000))?;
         Ok(View { key, team: d.team, me, machines })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_session_says_what_it_is_doing_and_for_how_long_right_after_its_name() {
+            let mut s: SessionInfo = serde_json::from_value(serde_json::json!({
+                "address": "bob/api@box", "name": "api", "person": "bob", "machine": "box", "agent": "codex",
+                "cwd": "/w/api", "repo": null, "branch": null, "status": "busy", "since": 0, "doing": null,
+                "tier": "pull", "unread": 0, "is_me": false,
+            }))
+            .unwrap();
+            assert_eq!(line(&s, 59_000), "api · busy · codex · /w/api");
+            assert_eq!(line(&s, 180_000), "api · busy 3m · codex · /w/api");
+            (s.repo, s.branch, s.status) = (Some("acme/api".into()), Some("main".into()), "idle".into());
+            assert_eq!(line(&s, 2 * 3_600_000), "api · idle 2h · codex · acme/api@main");
+            s.since = None;
+            assert_eq!(line(&s, 180_000), "api · idle · codex · acme/api@main");
+        }
     }
 }
