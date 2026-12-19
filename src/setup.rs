@@ -147,14 +147,10 @@ fn write_file(path: &Path, content: &str, dry: bool) -> Result<bool> {
     if path.exists() && !backup.exists() && !wired {
         std::fs::copy(path, &backup)?;
     }
-    // Write then rename, so an agent never reads a half-written file.
-    let tmp = PathBuf::from(format!("{}.tmp-reason", path.display()));
-    std::fs::write(&tmp, content)?;
-    // Keep its permissions (a config holding tokens may be 0600).
-    if let Ok(meta) = std::fs::metadata(path) {
-        std::fs::set_permissions(&tmp, meta.permissions())?;
-    }
-    std::fs::rename(&tmp, path)?;
+    // Whole or not at all, so an agent never reads a half-written file; with the permissions the file had (a config
+    // holding tokens may be 0600) from the first byte; and through a symlink (a config kept in a dotfiles repository,
+    // say), so it stays one.
+    crate::util::write_atomic(path, content)?;
     Ok(true)
 }
 
@@ -1652,7 +1648,7 @@ fn agent_lines(agents: &[Agent], exe: &Path) -> Vec<String> {
 pub async fn doctor() -> Result<()> {
     let exe = exe()?;
     println!("reason-network {} at {}", env!("CARGO_PKG_VERSION"), crate::util::tilde(&exe.display().to_string()));
-    let link = Link::new(None);
+    let link = Link::existing();
     match link.call::<TeamInfo>(Request::Team).await {
         Ok(t) => {
             let online = t.machines.iter().filter(|m| !m.is_me && m.online).count();
@@ -1664,7 +1660,7 @@ pub async fn doctor() -> Result<()> {
                 println!("  {}", render::udp_port(u));
             }
             if t.relay_connected == Some(false) {
-                let relay = crate::shown(&t.relay.clone().unwrap_or_else(render::default_relays));
+                let relay = crate::shown(&render::relay(t.relay.as_deref()));
                 println!(
                     "  ! can't reach the team's relay {relay}: until it's up, teammates are only found on this network"
                 );
@@ -1684,6 +1680,7 @@ pub async fn doctor() -> Result<()> {
             println!("✓ daemon running");
             println!("- not in a team yet: run `{CLI}`");
         }
+        Err(e) if crate::client::daemon_not_running(&e) => println!("- daemon not running; runtime health unavailable"),
         Err(e) => println!("✗ daemon: {}", crate::shown(&format!("{e:#}"))),
     }
     let cfg = crate::config::Config::load();
@@ -1739,6 +1736,57 @@ mod tests {
         assert_eq!(gemini_dir_in(Some(set), user.clone()), PathBuf::from("/srv/gemini-state").join(".gemini"));
         // An empty value counts as unset, as it does for Gemini CLI.
         assert_eq!(gemini_dir_in(Some(std::ffi::OsString::new()), user.clone()), user.join(".gemini"));
+    }
+
+    /// Makes `link` a symlink to `target`; false where this account may not make one (Windows without developer mode).
+    fn symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        made.is_ok()
+    }
+
+    #[test]
+    fn a_config_that_is_a_symlink_is_written_through_it_and_stays_one() {
+        let dir = std::env::temp_dir().join(format!("reason-setup-{}", ulid::Ulid::generate()));
+        let (kept, home) = (dir.join("dotfiles"), dir.join("home"));
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let (real, link) = (kept.join("settings.json"), home.join("settings.json"));
+        std::fs::write(&real, "{}\n").unwrap();
+        if symlink(&real, &link) {
+            assert!(write_file(&link, "{\"a\": 1}\n", false).unwrap());
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink(), "the link is still a link");
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "{\"a\": 1}\n", "the file it points to has the change");
+            assert_eq!(std::fs::read_to_string(&link).unwrap(), "{\"a\": 1}\n");
+            // Nothing else is left beside the real file but what was there.
+            let mut names: Vec<_> = std::fs::read_dir(&kept).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            assert_eq!(names, ["settings.json"]);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_file_left_behind_is_replaced_not_written_into() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let path = file("mcp.json", "{}\n");
+        crate::util::chmod(&path, 0o600).unwrap();
+        // Left by a write that was cut short, readable by anyone, and held open by someone else since.
+        let left = PathBuf::from(format!("{}.tmp-reason", path.display()));
+        std::fs::write(&left, "").unwrap();
+        crate::util::chmod(&left, 0o644).unwrap();
+        let mut held = std::fs::File::open(&left).unwrap();
+        assert!(write_file(&path, "{\"token\": \"secret\"}\n", false).unwrap());
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "", "the file they hold is not the one the config was written to");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"token\": \"secret\"}\n");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     /// A file in a folder of its own.
