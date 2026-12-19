@@ -123,10 +123,11 @@ pub struct ReasonNetworkMcp {
     tool_router: ToolRouter<Self>,
 }
 
-pub async fn run() -> Result<()> {
+/// With `unlisted` (`mcp --no-register`), the sessions it registers are in no directory (see [`Request::Unlisted`]).
+pub async fn run(unlisted: bool) -> Result<()> {
     let (tx, mut events) = mpsc::unbounded_channel();
     let server = ReasonNetworkMcp {
-        link: Link::new(Some(tx)),
+        link: if unlisted { Link::unlisted(tx) } else { Link::new(Some(tx)) },
         env_agent: agent::detect_env(),
         claude: Default::default(),
         client_agent: Default::default(),
@@ -146,8 +147,12 @@ pub async fn run() -> Result<()> {
     // first tool call. The pause skips health checks (`claude mcp list`) that connect and leave at once.
     let (s, peer) = (server.clone(), service.peer().clone());
     tokio::spawn(async move {
+        // `--no-register` says whom it serves at once, and though no tool is ever called: its agent's hooks, or Claude
+        // Code's registry, make its sessions known meanwhile. Again after the pause, for a process found only then.
+        s.unlist(s.agent(&peer, None)).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         let agent = s.agent(&peer, None);
+        s.unlist(agent).await;
         if agent::multiplexed(agent) || off_here() {
             return;
         }
@@ -372,8 +377,20 @@ impl ReasonNetworkMcp {
         }
     }
 
+    /// `--no-register`: tells the daemon which agent process this serves, whose sessions are then unlisted however
+    /// they become known (its hooks, Claude Code's registry), also one that never calls a tool of a server several
+    /// sessions share.
+    async fn unlist(&self, agent: &str) {
+        if self.link.unlists()
+            && let Some(pid) = if agent == agent::CLAUDE_CODE { agent::claude_pid() } else { agent::agent_process() }
+        {
+            self.link.unlist_process(pid).await;
+        }
+    }
+
     async fn session_for(&self, ctx: &RequestContext<RoleServer>, explicit: Option<&str>) -> Result<String> {
         let agent = self.agent(&ctx.peer, Some(&ctx.meta));
+        self.unlist(agent).await;
         if agent == "antigravity" {
             let id = explicit.map(str::to_string).or_else(|| agent::meta_session_id(&ctx.meta));
             let found: Option<String> = match id {

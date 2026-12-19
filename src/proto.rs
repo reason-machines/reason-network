@@ -188,6 +188,19 @@ pub enum Request {
         agent: String,
         cwd: String,
     },
+    /// `mcp --no-register`, said on its connection before anything else: every session this connection registers, or
+    /// finds through `Attach` or `AntigravitySession`, is unlisted. So is every session of the agent process `pid` it
+    /// serves, once it says which, that the agent's hooks or Claude Code's registry make known while the connection
+    /// lasts: a server several sessions share never registers one that calls no tool. An unlisted session is one like
+    /// any other, with its own name and mailbox, but is in no directory: not in `Who` here, not in a group (`*`,
+    /// `repo:`), and not among the sessions teammates' machines hear of, which get its name only (as an offline
+    /// session's), so a reply still finds it. The mark is the session's: kept for as long as the session is
+    /// remembered, and gone once a server without the flag registers or finds it. An older daemon refuses the request,
+    /// and then the server registers nothing.
+    Unlisted {
+        #[serde(default)]
+        pid: Option<u32>,
+    },
     /// For agents that give their MCP servers no session id, only their hooks (Gemini): the session id the hooks of
     /// agent process `pid` registered, if any.
     Linked {
@@ -596,6 +609,13 @@ mod tests {
         // Without one, nothing new goes to an older daemon.
         let v = serde_json::to_value(Request::Hook(HookCall { codex_home: None, ..h })).unwrap();
         assert!(v.get("codex_home").is_none());
+    }
+
+    #[test]
+    fn a_no_register_server_says_so_in_a_request_older_clients_never_send() {
+        let said = serde_json::to_value(Request::Unlisted { pid: Some(7) }).unwrap();
+        assert_eq!(said, serde_json::json!({"op": "unlisted", "pid": 7}));
+        assert!(matches!(serde_json::from_str(r#"{"op":"unlisted"}"#).unwrap(), Request::Unlisted { pid: None }));
     }
 
     #[test]
