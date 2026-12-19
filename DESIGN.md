@@ -357,16 +357,19 @@ from its inbox into the conversation's transcript as it takes it, in a turn or n
 `enqueue`, with the text and so our message id), and the server tells the daemon a push was delivered once the
 transcript gains that id after the write. It looks in the conversation the session registered with and in the one its
 process is in now, so a message that lands after `/clear` arrived all the same. An id that doesn't turn up while the
-daemon keeps the push in flight (90 s) is not confirmed: the mail is unread again, as after a push with no inbox, and is
-pushed when the session next registers. Where nothing says this Claude Code writes such entries (no transcript yet, or
-none of its transcripts has one: an older Claude Code), or the pushed text names no id (an approval alone), the write is
-the delivery, as it was. So the first push into a new conversation still counts as delivered on the write when its
-server has seen no such entry before: the transcript is not there yet, or has none. From the first entry on, in that
-conversation or a later one of the same process, a push is looked for. The daemon looks the same way after its own post
-into a session without a server (above), as a session has none in the first moments after it is resumed. The entry says
-Claude Code took the message, not that the model saw it: a process killed in the moment between the two loses the
-message (seen when killed on purpose, #258). The entry that puts it in the conversation would say more, but for a few
-messages in a hundred it comes minutes later or not at all, and those would be pushed twice.
+daemon keeps the push in flight (90 s) is not confirmed: the mail is unread again, as after a push with no inbox, and
+the session's next hook, `check_inbox` or registration shows it. Where nothing says this Claude Code writes such entries
+(no transcript yet, or none of its transcripts has one: an older Claude Code), or the pushed text names no id (an
+approval alone), the write is the delivery, as it was. So the first push into a new conversation still counts as
+delivered on the write when its server has seen no such entry before: the transcript is not there yet, or has none. From
+the first entry on, in that conversation or a later one of the same process, a push is looked for. The daemon looks the
+same way after its own post into a session without a server (above), as a session has none in the first moments after it
+is resumed; it remembers no entries from one post to the next, so there the conversation itself has to have one. If the
+post was lost and the session's server is up by then, the server pushes the mail. A message Claude Code holds for its
+user's approval is in the transcript at once too (a `system` entry), so it counts as delivered and isn't shown a second
+time. The entry says Claude Code took the message, not that the model saw it: a process killed in the moment between the
+two loses the message (seen when killed on purpose, #258). The entry that puts it in the conversation would say more,
+but for a few messages in a hundred it comes minutes later or not at all, and those would be pushed twice.
 
 ## Getting messages into agents
 

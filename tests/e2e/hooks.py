@@ -529,9 +529,6 @@ def push_case(name, when):
     p.kill()
     proc.kill()
 
-for name, when in [("b", "before"), ("c", "after-call"), ("n", "after-list-now"), ("l", "after-list-later")]:
-    push_case(name, when)
-
 # A write into the inbox is not the delivery where Claude Code writes down what it takes from it (a `queue-operation`
 # entry in the conversation's transcript): the server confirms a push once the transcript shows its id. One the inbox
 # takes and Claude Code never writes down stays unread, and its receipt never says it was handed to the agent. So too for
@@ -563,7 +560,7 @@ def recorded_case(sid, server):
     proc = subprocess.Popen(["sleep", "300"])
     with open(os.path.join(CLAUDE, "sessions", f"{proc.pid}.json"), "w") as f:
         json.dump({"pid": proc.pid, "sessionId": sid, "cwd": proj, "kind": "interactive", "messagingSocketPath": sock}, f)
-    if server:
+    def start_server():
         p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              env=dict(env, CLAUDE_PID=str(proc.pid), CLAUDE_CODE_SESSION_ID=sid), cwd=proj, text=True)
         rpc(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}}})
@@ -571,6 +568,9 @@ def recorded_case(sid, server):
         rpc(p, {"jsonrpc": "2.0", "method": "notifications/initialized"})
         rpc(p, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}}})
         reply(p, 2)
+        return p
+    if server:
+        p = start_server()
     else:
         # The daemon finds it in the registry.
         end = time.time() + 15
@@ -592,10 +592,26 @@ def recorded_case(sid, server):
           (PENDING in out or not server) and "never taken" in "".join(frames) and not read(out) and not handed_off(out), out)
     if server:
         p.kill()
-    proc.kill()
+        proc.kill()
+        return
+    # Its server comes up while the lost one is still looked for, and pushes it once that is given up (90 s).
+    records[0] = True
+    p = start_server()
+    sent = time.time()
+    def later():
+        while not read(out) and time.time() < sent + 110:
+            time.sleep(0.5)
+        check("direct: one that was lost is pushed by the server the session has by then, and read",
+              read(out) and "".join(frames).count("never taken") == 2, "".join(frames))
+        p.kill()
+        proc.kill()
+    return later
 
+lost_then_pushed = recorded_case("push-dir", False)
+for name, when in [("b", "before"), ("c", "after-call"), ("n", "after-list-now"), ("l", "after-list-later")]:
+    push_case(name, when)
 recorded_case("push-rec", True)
-recorded_case("push-dir", False)
+lost_then_pushed()
 
 # An uninstall stops the daemon also where no service runs it (a container, WSL): no service manager is on this PATH.
 # Only these variables, and no `claude` (setup looks for one in /opt/homebrew/bin and the like too), so nothing of
