@@ -548,7 +548,7 @@ impl Daemon {
             Request::Hook(h) => json!(self.hook(h).await?),
             Request::Attach { agent, cwd } => {
                 let key = self.attach(&agent, &cwd)?;
-                self.unlist_found(conn, key.as_deref())?;
+                self.mark_found(conn, key.as_deref())?;
                 json!(key)
             }
             Request::Unlisted { pid } => {
@@ -581,7 +581,7 @@ impl Daemon {
                 let key = format!("antigravity:{conversation_id}");
                 let key = g.live.get(&key).filter(|l| l.last_hook.is_some()).map(|_| key);
                 drop(g);
-                self.unlist_found(conn, key.as_deref())?;
+                self.mark_found(conn, key.as_deref())?;
                 json!(key)
             }
             Request::Link { new } => json!(self.link(new).await?),

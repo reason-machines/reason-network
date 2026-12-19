@@ -775,26 +775,30 @@ impl Daemon {
     /// the sessions it registers from now on are unlisted, and so are that process's, those here already too.
     pub(super) fn unlist(&self, conn: u64, pid: Option<u32>) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
+        // Gone already (as in `register`): nothing would ever take it out again.
+        if conn <= g.next_conn && !g.conns.contains_key(&conn) {
+            return Ok(());
+        }
         let served = g.unlisted_conns.entry(conn).or_default();
         *served = pid.or(*served);
         let theirs = |l: &Live| pid.is_some() && l.reg.pid == pid && l.conn.is_none();
         let keys: Vec<String> = g.live.iter().filter(|(_, l)| theirs(l)).map(|(k, _)| k.clone()).collect();
         drop(g);
-        keys.iter().try_for_each(|key| self.unlist_found(conn, Some(key)))
+        keys.iter().try_for_each(|key| self.mark_found(conn, Some(key)))
     }
 
-    /// A session that a `mcp --no-register` server found without registering it (`Attach`, Antigravity's
-    /// conversation, one of its agent's process): unlisted from now on, as one it registers is.
-    pub(super) fn unlist_found(&self, conn: u64, key: Option<&str>) -> Result<()> {
+    /// A session that the MCP server on `conn` found without registering it (`Attach`, Antigravity's conversation, one
+    /// of its agent's process): unlisted or listed from now on as that server says, like one it registers.
+    pub(super) fn mark_found(&self, conn: u64, key: Option<&str>) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         let g = &mut *g;
+        let unlisted = g.unlisted_conns.contains_key(&conn);
         if let Some(key) = key
-            && g.unlisted_conns.contains_key(&conn)
             && let Some(l) = g.live.get_mut(key)
-            && !l.unlisted
+            && l.unlisted != unlisted
         {
-            l.unlisted = true;
-            g.store.set_unlisted(key, true)?;
+            l.unlisted = unlisted;
+            g.store.set_unlisted(key, unlisted)?;
             self.presence_changed();
         }
         Ok(())
