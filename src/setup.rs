@@ -1091,6 +1091,8 @@ async fn install_service(exe: &Path, remove: bool, dry: bool, stop: bool) -> Res
                 let _ =
                     Command::new("launchctl").args(["bootout", &target]).stdin(std::process::Stdio::null()).output();
                 let _ = std::fs::remove_file(&path);
+                // A daemon that no service runs would go on after everything else is gone.
+                crate::stop_daemon().await;
             }
             return Ok("removed the login service".into());
         }
@@ -1156,6 +1158,8 @@ async fn install_service(exe: &Path, remove: bool, dry: bool, stop: bool) -> Res
                     .stdin(std::process::Stdio::null())
                     .output();
                 let _ = std::fs::remove_file(&path);
+                // Containers and WSL often have no service to stop: the daemon would go on after everything else is gone.
+                crate::stop_daemon().await;
             }
             return Ok("removed the login service".into());
         }

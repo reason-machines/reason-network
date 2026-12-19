@@ -524,6 +524,22 @@ def push_case(name, when):
 for name, when in [("b", "before"), ("c", "after-call"), ("n", "after-list-now"), ("l", "after-list-later")]:
     push_case(name, when)
 
+# An uninstall stops the daemon also where no service runs it (a container, WSL): no service manager is on this PATH.
+# Only these variables, so setup finds none of the agents of whoever runs the test.
+lone_home = os.path.join(D, "lone-home")
+os.makedirs(lone_home)
+lone_env = dict(HOME=lone_home, USERPROFILE=lone_home, PATH=os.path.join(D, "no-commands"), REASON_NETWORK_HOME=os.path.join(D, "lone-network"),
+                REASON_NETWORK_MACHINE="lone", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+def lone(*args):
+    return subprocess.run([BIN, *args], env=lone_env, capture_output=True, text=True, timeout=30)
+def lone_up():
+    with socket.socket(socket.AF_UNIX) as s:
+        return s.connect_ex(os.path.join(D, "lone-network", "network.sock")) == 0
+lone("init", "lone", "--as", "lee", "--no-setup")
+was_up = lone_up()
+r = lone("setup", "--remove")
+check("setup --remove stops a daemon that no service runs", was_up and r.returncode == 0 and not lone_up(), f"up before: {was_up} {r.stdout}{r.stderr}")
+
 # An agent's MCP server outlives daemon restarts without collecting zombies or storming restarts.
 mcp = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
 time.sleep(4)
