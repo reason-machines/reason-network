@@ -85,9 +85,23 @@ impl Daemon {
     fn register_among(
         &self,
         conn: Option<u64>,
+        reg: SessionReg,
+        git: GitInfo,
+        others: Elsewhere,
+    ) -> Result<(Registered, (String, Vec<Message>))> {
+        self.register_seen(conn, reg, git, others, None)
+    }
+
+    /// `register_among`, for a session a hook makes known: `hooked`, when that hook fired, is its first sign of life
+    /// from the moment it is a session. Noted only once the hook is done with it, a session known by its hooks alone
+    /// would be gone again if another request pruned in between (see [`Live::expired`]), and its hook would say nothing.
+    fn register_seen(
+        &self,
+        conn: Option<u64>,
         mut reg: SessionReg,
         git: GitInfo,
         others: Elsewhere,
+        hooked: Option<i64>,
     ) -> Result<(Registered, (String, Vec<Message>))> {
         // Every session comes in here: one in a folder that is off never does.
         if self.cfg.off_in(&reg.cwd) {
@@ -206,7 +220,7 @@ impl Daemon {
                     doing: None,
                     since: now,
                     status: None,
-                    last_hook: None,
+                    last_hook: hooked,
                     busy_turns: Vec::new(),
                     push_failed: false,
                     transcript: None,
@@ -573,7 +587,9 @@ impl Daemon {
                 name,
                 claude_dir: None,
             };
-            self.register_quiet(None, reg, git)?;
+            // A report of what it is doing says nothing about its activity: that one leaves it as it was.
+            let hooked = (event != "doing").then_some(now);
+            self.register_seen(None, reg, git, self.my_names_elsewhere(now), hooked)?;
         }
         // A name the person gave with `listen --as`: one of their own mailboxes from now on.
         if keep && agent == "cli" {
@@ -2827,6 +2843,21 @@ mod tests {
         assert!(d.hook(codex("brief", None)).await.unwrap().address.is_some());
         d.prune(&mut d.inner.lock().unwrap());
         assert_eq!(d.inner.lock().unwrap().unlisted.keys().copied().collect::<Vec<_>>(), [7]);
+    }
+
+    /// A hook makes a session known, and another request prunes before the hook is done with it (two `mcp
+    /// --no-register` servers starting at once did): the session is still there for the hook to finish with.
+    #[tokio::test]
+    async fn a_session_a_hook_makes_known_outlasts_a_prune_before_the_hook_is_done() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let (now, none) = (util::now_ms(), Elsewhere::default);
+        let tasks = named("cli:tasks", "cli", Some("tasks"));
+        d.register_seen(None, tasks, GitInfo::default(), none(), Some(now)).unwrap();
+        // Registered with no sign of life (and no connection), it is gone at the next prune.
+        d.register_seen(None, named("codex:quiet", "codex", None), GitInfo::default(), none(), None).unwrap();
+        d.prune(&mut d.inner.lock().unwrap());
+        let g = d.inner.lock().unwrap();
+        assert!(g.live.contains_key("cli:tasks") && !g.live.contains_key("codex:quiet"));
     }
 
     /// A session that ends because its `mcp --no-register` server keeps it out stays remembered while mail waits for it.
