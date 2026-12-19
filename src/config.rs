@@ -64,7 +64,8 @@ pub struct Inbound {
     pub people: BTreeMap<String, Policy>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// In order of how much they hold back, so the larger of two is the stricter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Policy {
     #[default]
@@ -176,6 +177,7 @@ impl Config {
             };
         }
         key!(person, None);
+        key!(machine, None);
         key!(share_paths, false);
         key!(share_unmanaged, false);
         key!(lan, false);
@@ -187,12 +189,15 @@ impl Config {
         if let Some(value) = table.get("folders") {
             if let Some(folders) = value.as_table() {
                 for (folder, value) in folders {
-                    let rule = if value.as_str() == Some("off") {
-                        "off"
-                    } else {
-                        errors.push(format!("folders.{folder}: expected \"off\""));
-                        cfg.unreadable_folders.push(folder.clone());
-                        "off"
+                    // `on` loads as written, as it does when the rest of the file parses (it is ignored, see
+                    // `rule_holds`). Anything else that isn't `off` may be a misspelled one, so the folder stays off.
+                    let rule = match value.as_str() {
+                        Some(rule @ ("off" | "on")) => rule,
+                        _ => {
+                            errors.push(format!("folders.{folder}: expected \"off\""));
+                            cfg.unreadable_folders.push(folder.clone());
+                            "off"
+                        }
                     };
                     cfg.folders.insert(folder.clone(), rule.into());
                 }
@@ -264,8 +269,20 @@ impl Config {
             .unwrap_or_else(|| "me".into())
     }
 
+    /// What to do with a message from `person`, a name as the team has it. An entry under `[inbound.people]` that
+    /// could be a team name (lowercase letters, digits, dashes) names that person and nobody else: team names aren't
+    /// always what `slug` gives back (`a--b`, `alex-`, one over 40 characters). Any other entry counts as the name
+    /// `slug` makes of it (`Alice` is `alice`, `Alice Smith` is `alice-smith`), so it isn't passed over for its
+    /// capitals. Entries that come to the same name: the strictest holds.
     pub fn policy_for(&self, person: &str) -> Policy {
-        self.inbound.people.get(person).copied().unwrap_or(self.inbound.default)
+        let plain = |s: &str| s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        let mut named = self
+            .inbound
+            .people
+            .iter()
+            .filter(|(name, _)| name.as_str() == person || (!plain(name) && util::slug(name) == person))
+            .map(|(_, p)| *p);
+        named.next().map_or(self.inbound.default, |first| named.fold(first, Policy::max))
     }
 
     pub fn lan(&self) -> bool {
@@ -508,6 +525,47 @@ mod tests {
     }
 
     #[test]
+    fn the_machine_name_is_read_when_another_setting_is_not() {
+        // `port` can't be read, so the file is read key by key, and `machine` has to come through too.
+        let cfg = Config::read_private("machine = \"studio\"\nport = \"41641\"\n");
+        assert_eq!(cfg.machine.as_deref(), Some("studio"));
+        assert!(cfg.warning().is_some_and(|w| w.contains("port")));
+        // And a machine name that can't be read is reported like any other setting.
+        assert!(Config::read_private("machine = 5\n").warning().is_some_and(|w| w.contains("machine")));
+    }
+
+    #[test]
+    fn a_person_is_found_under_the_name_the_team_has_for_them() {
+        // The team's names are lowercase and plain; an entry written with capitals or spaces is still that person's.
+        let cfg =
+            Config::read_private("[inbound.people]\nAlice = \"refuse\"\n\"Bob Smith\" = \"hold\"\ncarol = \"hold\"\n");
+        assert_eq!(cfg.policy_for("alice"), Policy::Refuse);
+        assert_eq!(cfg.policy_for("bob-smith"), Policy::Hold);
+        assert_eq!(cfg.policy_for("carol"), Policy::Hold);
+        assert_eq!(cfg.policy_for("dave"), Policy::Accept, "nobody else is affected");
+        // Entries that come to one name: the strictest holds, whatever their order.
+        for text in ["alice = \"accept\"\nALICE = \"refuse\"\n", "ALICE = \"refuse\"\nalice = \"accept\"\n"] {
+            let cfg = Config::read_private(&format!("[inbound.people]\n{text}"));
+            assert_eq!(cfg.policy_for("alice"), Policy::Refuse, "{text}");
+        }
+        // A team name `slug` would change (`plain_names` lets these through) is still found by its exact spelling.
+        let long = "a".repeat(41);
+        let cfg = Config::read_private(&format!(
+            "[inbound.people]\na--b = \"refuse\"\nalex- = \"hold\"\n{long} = \"refuse\"\n"
+        ));
+        assert_eq!(cfg.policy_for("a--b"), Policy::Refuse);
+        assert_eq!(cfg.policy_for("alex-"), Policy::Hold);
+        assert_eq!(cfg.policy_for(&long), Policy::Refuse);
+        // Such an entry names only that person, not the one `slug` would turn its name into.
+        for other in ["a-b", "alex", &long[..40], "dave"] {
+            assert_eq!(cfg.policy_for(other), Policy::Accept, "{other}");
+        }
+        let cfg = Config::read_private("[inbound]\ndefault = \"refuse\"\n[inbound.people]\nalex- = \"accept\"\n");
+        assert_eq!(cfg.policy_for("alex-"), Policy::Accept);
+        assert_eq!(cfg.policy_for("alex"), Policy::Refuse, "an entry lets in only the name it says");
+    }
+
+    #[test]
     fn a_setting_that_cannot_be_read_turns_lan_off() {
         // `lan = false` added at the end of the file lands in `[folders]`, so the real `lan` is still on.
         assert!(!Config::read_private("[folders]\nlan = false\n").lan);
@@ -521,6 +579,21 @@ mod tests {
         assert!(cfg.warning().is_none() && cfg.lan);
         assert!(!cfg.off_in("/work/api"));
         assert_eq!(cfg.odd_folders().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_value_that_reads_is_kept_when_another_setting_does_not() {
+        // The same `on`, with a `port` that can't be read: the folder is still ignored, not turned off.
+        let cfg = Config::read_private("port = \"41641\"\n[folders]\n\"/work\" = \"on\"\n");
+        assert!(cfg.warning().is_some_and(|w| w.contains("port") && !w.contains("folders")));
+        assert!(!cfg.off_in("/work/api"));
+        assert_eq!(cfg.odd_folders().len(), 1);
+        // What may be a misspelled `off` keeps the folder off, and the warning names it.
+        let cfg = Config::read_private("port = \"41641\"\n[folders]\n\"/work\" = \"OFF\"\n");
+        assert!(cfg.off_in("/work/api"));
+        assert!(cfg.warning().is_some_and(|w| w.contains("folders./work")));
+        // So does a value that isn't a string.
+        assert!(Config::read_private("[folders]\n\"/work\" = 1\n").off_in("/work/api"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
-use iroh::{EndpointAddr, EndpointId, SecretKey, Signature};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -250,6 +250,13 @@ impl TeamState {
         &self.meta.body.name
     }
 
+    /// The team's own relay, if it has one. Any member's machine can sign any text there, and it is kept as signed so
+    /// that every build has the same state: text that is no relay address (`relay_url`) counts as none here, where it
+    /// is used, and the team is on the default relays.
+    pub fn relay(&self) -> Option<&str> {
+        self.meta.body.relay.as_deref().filter(|r| relay_url(r).is_some())
+    }
+
     /// The name as it is shown: see `shown_name`.
     pub fn shown_name(&self) -> String {
         shown_name(self.name())
@@ -367,7 +374,10 @@ impl TeamState {
             Some(_) => bail!("this invite was already used; ask for a new one"),
             None => {}
         }
-        if inv.expires <= util::now_ms() {
+        // The team's link is the one the state names. Its invite entry doesn't decide it: a machine that was away, or
+        // that replaced the link at the same moment as another, still carries the entry of a link that was replaced.
+        let replaced = inv.reusable && self.link_secret() != Some(secret);
+        if replaced || inv.expires <= util::now_ms() {
             bail!(if inv.reusable {
                 "this team link was replaced; ask for the new one"
             } else {
@@ -527,11 +537,24 @@ impl TeamState {
         Ok(s)
     }
 
-    /// Drops invites that expired more than a week ago.
+    /// Drops invites that expired more than a week ago. A replaced team link's expired entry stays: it is all that
+    /// keeps a build from before `redeem` asked which link is the team's from taking the link back from a machine
+    /// that was away when it was replaced.
     pub fn prune_invites(&mut self) {
         let cutoff = util::now_ms() - 7 * 86_400_000;
-        self.invites.retain(|_, i| i.body.expires > cutoff);
+        self.invites.retain(|_, i| i.body.reusable || i.body.expires > cutoff);
     }
+}
+
+/// `url` as a relay's address, if it is one: what `relay` takes.
+pub fn relay_url(url: &str) -> Option<RelayUrl> {
+    url.parse::<RelayUrl>().ok()
+}
+
+/// Whether `secret` can go in a link (see `Ticket::encode`): 16 bytes, in hex. The team link's is signed by a
+/// member's machine, like the relay.
+pub fn fits_a_link(secret: &str) -> bool {
+    HEXLOWER.decode(secret.as_bytes()).is_ok_and(|b| b.len() == 16)
 }
 
 pub fn hash(secret: &str) -> String {
@@ -631,12 +654,12 @@ fn holds_ticket(word: &str) -> bool {
 }
 
 /// Characters that show as nothing (Unicode's default-ignorable ones, a zero-width space or a direction mark among
-/// them), and a Markdown escape's `\`.
+/// them), and a Markdown escape's `\`: what a message drops (`util::hidden`), and the joiners and selectors it keeps
+/// for emoji and scripts, which a link has none of.
 fn unseen(c: char) -> bool {
-    matches!(c, '\\' | '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
-        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
-        | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{1BCA0}'..='\u{1BCA3}'
-        | '\u{E0000}'..='\u{E0FFF}')
+    util::hidden(c)
+        || matches!(c, '\\' | '\u{034F}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}')
+        || matches!(c, '\u{200C}'..='\u{200D}' | '\u{FE00}'..='\u{FE0F}')
 }
 
 /// What a ticket starts with. The payload after it is shared with every peer (and earlier builds): never change it.
@@ -1299,6 +1322,57 @@ mod tests {
         assert!(s.redeem(&a, &link, "dee", d.public(), None, false).is_err(), "the old link stops working");
         let fresh = s.link_secret().unwrap().to_string();
         s.redeem(&a, &fresh, "dee", d.public(), None, false).unwrap();
+    }
+
+    #[test]
+    fn a_replaced_team_link_stays_replaced_when_its_expired_entry_is_gone() {
+        let (a, b, d) = (key(), key(), key());
+        let mut s = TeamState::found("vibes", "alex", "mbp", &a);
+        let link = s.link_secret().unwrap().to_string();
+        s.redeem(&a, &link, "alice", b.public(), None, false).unwrap();
+        s.put_member(&a, b.public(), "alice", "xps", true);
+        // b's copy: b was offline when the link was replaced.
+        let stale = s.clone();
+        s.new_link(&a);
+        // Eight days on, the replaced link's expired entry is as old as the invites that are dropped.
+        let h = hash(&link);
+        let old = s.invites[&h].body.clone();
+        let aged = Invite { expires: util::now_ms() - 8 * 86_400_000, ts: next_ts(old.ts), ..old };
+        s.invites.insert(h.clone(), Signed::new(aged, &a, &s.id, "invite"));
+        s.prune_invites();
+        assert!(s.invites[&h].body.expires <= util::now_ms(), "kept: it is all an earlier build goes by");
+        // An earlier build dropped it, and b comes back with the link's first entry.
+        s.invites.remove(&h);
+        assert!(s.merge(&stale).unwrap());
+        assert!(s.invites[&h].body.expires > util::now_ms());
+        let err = s.redeem(&a, &link, "dee", d.public(), None, false).unwrap_err().to_string();
+        assert_eq!(err, "this team link was replaced; ask for the new one");
+        let fresh = s.link_secret().unwrap().to_string();
+        s.redeem(&a, &fresh, "dee", d.public(), None, false).unwrap();
+    }
+
+    #[test]
+    fn two_machines_replacing_the_team_link_at_once_leave_one_link() {
+        let (a, b, d) = (key(), key(), key());
+        let mut on_a = TeamState::found("vibes", "alex", "mbp", &a);
+        let first = on_a.link_secret().unwrap().to_string();
+        on_a.put_member(&a, b.public(), "alice", "xps", true);
+        let mut on_b = on_a.clone();
+        on_a.new_link(&a);
+        on_b.new_link(&b);
+        let made: Vec<String> = [&on_a, &on_b].iter().map(|s| s.link_secret().unwrap().to_string()).collect();
+        on_a.merge(&on_b.clone()).unwrap();
+        on_b.merge(&on_a.clone()).unwrap();
+        let link = on_a.link_secret().unwrap().to_string();
+        assert_eq!(on_b.link_secret(), Some(link.as_str()));
+        let lost = made.iter().find(|s| **s != link).expect("two links were made");
+        for s in [&mut on_a, &mut on_b] {
+            for gone in [&first, lost] {
+                let err = s.redeem(&a, gone, "dee", d.public(), None, false).unwrap_err().to_string();
+                assert_eq!(err, "this team link was replaced; ask for the new one");
+            }
+            s.redeem(&a, &link, "dee", d.public(), None, false).unwrap();
+        }
     }
 
     #[test]
