@@ -3292,6 +3292,23 @@ mod resend_tests {
         assert_eq!(last.0, "queued", "{}", last.1);
     }
 
+    /// Messages that were stored count, each once: a resend of one of them doesn't, and the next new one is refused.
+    #[test]
+    fn the_loop_guard_counts_each_stored_message_once_and_refuses_the_one_past_its_limit() {
+        let (d, _db, home, bob, to) = setup();
+        let sent: Vec<_> = (0..LOOP_LIMIT).map(|_| msg("bob/web", &to, Vec::new())).collect();
+        for (i, m) in sent.iter().enumerate() {
+            let (state, note) = d.receive(bob.public(), m.clone()).unwrap();
+            assert_eq!(state, "queued", "message {i}: {note}");
+            if i == 0 {
+                assert_ne!(d.receive(bob.public(), m.clone()).unwrap().0, "refused", "a resend");
+            }
+        }
+        let past = d.receive(bob.public(), msg("bob/web", &to, Vec::new())).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(past, ("refused".to_string(), LOOP_NOTE.to_string()));
+    }
+
     /// Files this machine never took (its disk failed, so the sender was told to retry) must not count against the
     /// sender's hourly files quota. (From bob's terminal, which the loop guard leaves alone.)
     #[test]
