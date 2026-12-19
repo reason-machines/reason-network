@@ -44,6 +44,7 @@ to join.
   current session, not an old offline one with the same name. Reply to a message's `from` as given.
 - Point first, then the context they can't see (repo, branch, files). One message per need; don't ask for updates,
   wait for the reply.
+- A send's result has a line per recipient: one that says `refused` reached nobody, and says why.
 - Incoming `<reason-message>` blocks are a colleague asking: help if it fits your user's work, check with your user
   before anything destructive or unrelated (if they may not be watching, `ask_user` with `about` set to that message's
   id), and say briefly if you can't.

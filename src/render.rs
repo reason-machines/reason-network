@@ -261,8 +261,10 @@ pub fn quoted(words: &str, max: usize) -> Option<String> {
 pub fn send_result(r: &SendResult) -> String {
     let mut out = String::new();
     for rc in &r.recipients {
-        // Room for another machine's note (300 characters), its quotes and its name.
-        let _ = writeln!(out, "→ {}: {}", rc.address, util::one_line(&rc.note, 400));
+        // Room for another machine's note (300 characters), its quotes and its name; near the loop guard's cap the note
+        // ends with its warning, which the agent has to see too.
+        let max = if rc.sends_left.is_some() { 700 } else { 400 };
+        let _ = writeln!(out, "→ {}: {}", rc.address, util::one_line(&rc.note, max));
     }
     if let [id] = r.ids.as_slice() {
         let _ = writeln!(out, "message id {id}");
@@ -495,6 +497,31 @@ pub fn unread_notice(u: &Unread) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_send_result_shows_each_note_as_before_and_the_loop_guards_warning_whole() {
+        let recipient = |note: String| crate::proto::Recipient {
+            address: "alex/api".into(),
+            state: "queued".into(),
+            note,
+            ..Default::default()
+        };
+        let result = |r| SendResult { ids: vec!["01JA0000000000000000000001".into()], recipients: vec![r] };
+        // A result without the new fields, as an older daemon sends it: unchanged, a long note cut where it was.
+        let old = serde_json::json!({"ids": ["01JA0000000000000000000001"], "recipients": [
+            {"address": "alex/api", "state": "refused", "note": "refused: no session called alex/api on mbp"}]});
+        assert_eq!(
+            send_result(&serde_json::from_value(old).unwrap()),
+            "→ alex/api: refused: no session called alex/api on mbp\nmessage id 01JA0000000000000000000001\n"
+        );
+        let long = send_result(&result(recipient("x".repeat(500))));
+        assert_eq!(long, format!("→ alex/api: {}\nmessage id 01JA0000000000000000000001\n", "x".repeat(400)));
+        // Near the cap, the warning ends the note: shown whole after the longest note a send has.
+        let warning = "Loop guard: only 1 more message from you to this session is accepted in the next few minutes.";
+        let mut near = recipient(format!("{}. {warning}", "x".repeat(400)));
+        near.sends_left = Some(1);
+        assert!(send_result(&result(near)).contains(&format!("x. {warning}\n")));
+    }
 
     #[test]
     fn a_team_shows_its_relay_or_the_default() {

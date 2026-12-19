@@ -32,6 +32,8 @@ const RATE_LIMIT: usize = 60;
 /// Agent-to-agent messages allowed between one pair in `LOOP_WINDOW`; past that it is probably a loop.
 const LOOP_LIMIT: usize = 12;
 const LOOP_WINDOW: Duration = Duration::from_secs(600);
+/// With this many or fewer left of them, an accepted message says so.
+const LOOP_WARN: usize = 2;
 /// A push or hook not confirmed within this long is shown through the inbox and hooks again.
 const IN_FLIGHT_TTL: Duration = Duration::from_secs(90);
 /// How often a Codex session's rollout is checked while mail waits for a hook of its turn.
@@ -73,23 +75,68 @@ impl Inner {
         Some((thread.to_string(), self.store.codex_home(&r.key).ok().flatten()))
     }
 
-    /// Records an agent-to-agent message; false if this pair has been talking suspiciously much.
-    fn loop_ok(&mut self, from: &str, to: &str) -> bool {
+    /// Records an agent-to-agent message sent at `now`, unless this pair has been talking suspiciously much.
+    fn loop_check(&mut self, from: &str, to: &str, now: Instant) -> Loop {
+        match self.loop_left(from, to, now) {
+            Loop::Left(left) => {
+                self.loop_record(from, to, now);
+                Loop::Left(left - 1)
+            }
+            other => other,
+        }
+    }
+
+    /// What the guard makes of one more message at `now`, without recording it (`loop_record`, once it is stored).
+    fn loop_left(&mut self, from: &str, to: &str, now: Instant) -> Loop {
         // A person typing in a terminal (`<person>/terminal`) isn't an agent loop (as before, when such messages came
         // from the person).
         if from.ends_with("/terminal") {
-            return true;
+            return Loop::Exempt;
         }
         let q = self.pairs.entry((from.to_string(), to.to_string())).or_default();
-        while q.front().is_some_and(|t| t.elapsed() > LOOP_WINDOW) {
+        while q.front().is_some_and(|t| now.duration_since(*t) > LOOP_WINDOW) {
             q.pop_front();
         }
         if q.len() >= LOOP_LIMIT {
-            return false;
+            // The oldest leaves once it is older than the window: the whole second after that.
+            let oldest = q.front().map_or(Duration::ZERO, |t| now.duration_since(*t));
+            return Loop::Refused(LOOP_WINDOW.saturating_sub(oldest).as_secs() + 1);
         }
-        q.push_back(Instant::now());
-        true
+        Loop::Left(LOOP_LIMIT - q.len())
     }
+
+    fn loop_record(&mut self, from: &str, to: &str, now: Instant) {
+        if !from.ends_with("/terminal") {
+            self.pairs.entry((from.to_string(), to.to_string())).or_default().push_back(now);
+        }
+    }
+}
+
+/// What the loop guard makes of an agent-to-agent message.
+#[derive(Debug, PartialEq)]
+enum Loop {
+    /// From a person's terminal: never counted.
+    Exempt,
+    /// Counted: the pair has this many more in the window.
+    Left(usize),
+    /// Refused, and not counted: one more is accepted in this many seconds.
+    Refused(u64),
+}
+
+/// The sentence that ends the note of an accepted message with `left` more before the guard refuses one: an agent is
+/// shown only the note (see `render::send_result`).
+fn loop_warning(left: usize) -> String {
+    let (more, keep) = match left {
+        0 => {
+            ("no more messages from you to this session are".into(), "send only the result once one is accepted again")
+        }
+        1 => ("only 1 more message from you to this session is".into(), "keep it for the result"),
+        n => (format!("only {n} more messages from you to this session are"), "keep them for the result"),
+    };
+    format!(
+        "Loop guard: {more} accepted in the next few minutes, and questions asking for status count, so stop asking \
+         and {keep}."
+    )
 }
 
 /// The command that hands `text` to `program` (`args` end with its message flag). With `codex_home`, it talks to that
@@ -363,7 +410,12 @@ impl Daemon {
                 *may_have_dispatched = true;
                 let (sent, note) = self.notify(&msg);
                 let state = if sent { "notified" } else { "not notified" };
-                res.recipients.push(Recipient { address: format!("{to}@{}", self.machine), state: state.into(), note });
+                res.recipients.push(Recipient {
+                    address: format!("{to}@{}", self.machine),
+                    state: state.into(),
+                    note,
+                    ..Default::default()
+                });
                 for m in g.team.iter().flat_map(|t| t.active()).filter(|m| m.person == to) {
                     // Machines we've never heard from (and this one) aren't in `remotes`.
                     let Some(online) = remotes.get(&m.endpoint).map(|r| r.online) else { continue };
@@ -376,7 +428,12 @@ impl Daemon {
                     if online {
                         remote_jobs.push((res.recipients.len(), m.endpoint, m.machine.clone(), true, msg.clone()));
                     }
-                    res.recipients.push(Recipient { address, state: "not notified".into(), note });
+                    res.recipients.push(Recipient {
+                        address,
+                        state: "not notified".into(),
+                        note,
+                        ..Default::default()
+                    });
                 }
             }
             let targets = if own { Vec::new() } else { self.resolve(&g, &remotes, to, Some(&exclude))? };
@@ -399,6 +456,7 @@ impl Daemon {
                             "already accepted for {}; the original message is retained without resending",
                             old.to
                         ),
+                        ..Default::default()
                     });
                     continue;
                 }
@@ -470,10 +528,10 @@ impl Daemon {
                 // Set before the first durable write: any later failure must not authorize a reroute.
                 *may_have_dispatched = true;
                 g.store.record_sent(&exclude, &msg, &shown, "queued")?;
+                // A teammate's machine runs its own guard when it takes the message.
+                let guard = if here { g.loop_check(&msg.from, &msg.to, Instant::now()) } else { Loop::Exempt };
                 let (state, mut note): (String, String) = match t {
-                    _ if !matches!(t, Target::Remote { .. }) && !g.loop_ok(&msg.from, &msg.to) => {
-                        ("refused".into(), LOOP_NOTE.into())
-                    }
+                    _ if matches!(guard, Loop::Refused(_)) => ("refused".into(), LOOP_NOTE.into()),
                     Target::Session { key: Some(key), .. } => {
                         g.store.insert_sent(&mut msg, &exclude)?;
                         self.deliver(&mut g, &key, vec![msg.clone()], wake)
@@ -517,7 +575,19 @@ impl Daemon {
                 if notify && here && state != "refused" {
                     note = format!("{note}; {}", self.notify(&msg).1);
                 }
-                res.recipients.push(Recipient { address: shown, state, note });
+                let mut recipient = Recipient { address: shown, state, note, ..Default::default() };
+                match guard {
+                    Loop::Refused(secs) => {
+                        recipient.reason = Some(crate::proto::LOOP_GUARD.into());
+                        recipient.retry_after_secs = Some(secs);
+                    }
+                    Loop::Left(left) if left <= LOOP_WARN && recipient.state != "refused" => {
+                        recipient.sends_left = Some(left as u32);
+                        recipient.note = format!("{}. {}", recipient.note.trim_end_matches('.'), loop_warning(left));
+                    }
+                    _ => {}
+                }
+                res.recipients.push(recipient);
                 let _ = g.store.send_outcome(&msg.id, &res.recipients.last().expect("just added").state);
             }
             // The durable outbox now owns remote retries. A lost API response returns this same receipt.
@@ -1042,21 +1112,25 @@ impl Daemon {
             // Text and files take room here: past the quota, the sender's machine keeps the message and tries again
             // later.
             let bytes = files::size(&msg.files);
+            let arrived = Instant::now();
             let (mut kept, mut from_sender) = (0, 0);
             if bytes > 0 {
                 kept = g.store.files_kept().context(Unavailable)?;
                 from_sender = g.store.files_kept_from(&sender).context(Unavailable)?;
             }
-            if let Err(why) = g.quota.admit(&sender, msg.body.len(), bytes, kept, from_sender, Instant::now()) {
+            if let Err(why) = g.quota.check(&sender, msg.body.len(), bytes, kept, from_sender, arrived) {
                 let what = if bytes > 0 { "these files" } else { "this message" };
                 return Ok((
                     "retry".into(),
                     format!("queued: {} can't take {what} now ({why}); retrying later", self.machine),
                 ));
             }
-            if !g.loop_ok(&msg.from, &msg.to) {
+            if matches!(g.loop_left(&msg.from, &msg.to, arrived), Loop::Refused(_)) {
                 return Ok(("refused".into(), LOOP_NOTE.into()));
             }
+            // Counted once the message is stored (below, where `msg.from` is rewritten and `sender` shadowed).
+            let counted = (sender.clone(), msg.from.clone(), msg.to.clone());
+            let size = msg.body.len() + bytes;
             // Only an older Reason Network still sends an agent's group message; a teammate's isn't taken.
             let sender = msg.from.split_once('/').map_or(msg.from.as_str(), |(p, _)| p);
             if msg.via.is_some() && !msg.from.ends_with("/terminal") && sender != self.person {
@@ -1070,10 +1144,16 @@ impl Daemon {
             let held = policy == Policy::Hold;
             // Held for a session whose name is kept, it is that session's: it goes when the session does.
             let kept = held && g.store.session_by_name(name).context(Unavailable)?.is_some_and(|r| r.kept());
-            // Counted once, when it is new here; a held one once approved.
-            if g.store.insert_from(&mut msg, held, Some(&peer.to_string())).context(Unavailable)? && !held {
-                self.record_remote_received(&msg);
-                let _ = g.store.count(util::now_ms(), Counted::Received);
+            if g.store.insert_from(&mut msg, held, Some(&peer.to_string())).context(Unavailable)? {
+                // Only now, so a resend after a write that failed is neither another message for the loop guard nor
+                // more text and files for the quota.
+                g.loop_record(&counted.1, &counted.2, arrived);
+                g.quota.record(&counted.0, size, arrived);
+                // Counted once, when it is new here; a held one once approved.
+                if !held {
+                    self.record_remote_received(&msg);
+                    let _ = g.store.count(util::now_ms(), Counted::Received);
+                }
             }
             let (state, note) = match key {
                 _ if kept => (
@@ -1443,6 +1523,116 @@ mod tests {
         assert_eq!(days.iter().map(|d| (d.sent, d.received)).collect::<Vec<_>>(), [(1, 1)]);
     }
 
+    /// What one send from the session `key` to `to` says of its one recipient.
+    async fn one_send(d: &Arc<Daemon>, key: &str, to: &str, body: &str) -> Recipient {
+        let sent = d.send(key.into(), to, body, None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!((sent.ids.len(), sent.recipients.len()), (1, 1));
+        sent.recipients.into_iter().next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_loop_guard_warns_the_last_sends_before_its_cap_and_refuses_the_next_with_a_code() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let worker = d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap().address;
+        let asker = d.register(Some(2), codex("codex:2"), crate::git::GitInfo::default()).unwrap().address;
+        let mut sent = Vec::new();
+        for _ in 0..LOOP_LIMIT + 1 {
+            sent.push(one_send(&d, "codex:2", &worker, "status?").await);
+        }
+        let fields = |r: &Recipient| (r.reason.clone(), r.retry_after_secs, r.sends_left);
+        // Far from the cap, a result is what it was: the same state and note, none of the new fields.
+        let plain = "queued: this agent only sees it when it checks its inbox";
+        for r in &sent[..9] {
+            assert_eq!((r.state.as_str(), r.note.as_str(), fields(r)), ("queued", plain, (None, None, None)));
+            assert!(serde_json::to_value(r).unwrap().as_object().unwrap().keys().eq(["address", "state", "note"]));
+        }
+        // The 10th, 11th and 12th are accepted as before, and say how many are left: in a field, and in a sentence
+        // that ends the note.
+        for (r, left) in sent[9..LOOP_LIMIT].iter().zip([2, 1, 0]) {
+            assert_eq!((r.state.as_str(), fields(r)), ("queued", (None, None, Some(left))), "{}", r.note);
+            assert_eq!(r.note, format!("{plain}. {}", loop_warning(left as usize)));
+            assert!(r.note.contains("questions asking for status count, so stop asking"), "{}", r.note);
+            assert!(
+                crate::render::send_result(&SendResult { ids: vec![], recipients: vec![r.clone()] }).contains(&r.note)
+            );
+        }
+        assert!(sent[10].note.ends_with("keep it for the result."), "{}", sent[10].note);
+        assert!(sent[11].note.contains("no more messages from you to this session"), "{}", sent[11].note);
+        // The 13th is refused as it always was, word for word, now with a code and when one more is accepted.
+        let refused = &sent[LOOP_LIMIT];
+        assert_eq!((refused.state.as_str(), refused.note.as_str()), ("refused", LOOP_NOTE));
+        assert_eq!(
+            LOOP_NOTE,
+            "refused: these two agents have exchanged a lot of messages in the last few minutes, which looks like a \
+             loop. Check with your user before continuing."
+        );
+        assert_eq!((refused.reason.as_deref(), refused.sends_left), (Some("loop_guard"), None));
+        let secs = refused.retry_after_secs.unwrap();
+        assert!((LOOP_WINDOW.as_secs() - 30..=LOOP_WINDOW.as_secs() + 1).contains(&secs), "{secs}");
+        // It reached nobody and wasn't counted; the twelve before it did.
+        assert_eq!(d.inner.lock().unwrap().store.unread(&worker).unwrap().len(), LOOP_LIMIT);
+        assert_eq!(d.inner.lock().unwrap().pairs[&(asker.clone(), worker.clone())].len(), LOOP_LIMIT);
+        // Each direction has its own count: twelve questions leave the worker its twelve, the last of them warned.
+        for i in 0..LOOP_LIMIT {
+            let r = one_send(&d, "codex:1", &asker, "still running").await;
+            assert_eq!((r.state.as_str(), r.sends_left), ("queued", (i >= 9).then(|| (LOOP_LIMIT - 1 - i) as u32)));
+        }
+        // Its result, the 13th in ten minutes, is still refused: the guard is as strong as it was.
+        let result = one_send(&d, "codex:1", &asker, "done: all tests pass").await;
+        assert_eq!((result.state.as_str(), result.note.as_str()), ("refused", LOOP_NOTE));
+        assert_eq!(result.reason.as_deref(), Some(crate::proto::LOOP_GUARD));
+    }
+
+    #[tokio::test]
+    async fn a_persons_terminal_is_never_warned_or_refused_by_the_loop_guard() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let terminal = SessionReg { agent: "cli".into(), name: Some("terminal".into()), ..codex("cli:terminal") };
+        let from = d.register(Some(1), terminal, crate::git::GitInfo::default()).unwrap().address;
+        assert!(from.ends_with("/terminal"), "{from}");
+        let to = d.register(Some(2), codex("codex:2"), crate::git::GitInfo::default()).unwrap().address;
+        for _ in 0..LOOP_LIMIT * 2 {
+            let r = one_send(&d, "cli:terminal", &to, "status?").await;
+            assert_eq!(r.state, "queued");
+            assert_eq!(r.note, "queued: this agent only sees it when it checks its inbox");
+            assert_eq!((r.reason, r.retry_after_secs, r.sends_left), (None, None, None));
+        }
+        assert!(d.inner.lock().unwrap().pairs.is_empty());
+    }
+
+    #[test]
+    fn the_loop_guards_count_comes_back_as_the_window_passes() {
+        let d = super::super::test_daemon(crate::config::Config::default());
+        let mut g = d.inner.lock().unwrap();
+        let start = Instant::now();
+        let mut at = |secs: u64| g.loop_check("alex/api", "alex/web", start + Duration::from_secs(secs));
+        // Twelve in two minutes, one every ten seconds, each leaving one fewer.
+        for i in 0..LOOP_LIMIT {
+            assert_eq!(at(10 * i as u64), Loop::Left(LOOP_LIMIT - 1 - i));
+        }
+        // The 13th is refused until the first is older than the window: 600 s after it, and the whole second past that.
+        assert_eq!(at(120), Loop::Refused(481));
+        // A refused one isn't counted, so asking again changes nothing but the time left.
+        assert_eq!(at(300), Loop::Refused(301));
+        assert_eq!(at(600), Loop::Refused(1));
+        // After the seconds it was told, one more is accepted, and takes the place the first left.
+        assert_eq!(at(120 + 481), Loop::Left(0));
+        assert_eq!(at(601), Loop::Refused(10));
+        assert_eq!(at(611), Loop::Left(0));
+        // Once the last of the first twelve has left, only those two and this one are counted.
+        assert_eq!(at(711), Loop::Left(9));
+        // And a window after the last of them, all of them again.
+        assert_eq!(at(711 + 601), Loop::Left(LOOP_LIMIT - 1));
+        // Counted per pair and direction; a person's terminal never.
+        let now = start + Duration::from_secs(120);
+        assert_eq!(g.loop_check("alex/web", "alex/api", now), Loop::Left(LOOP_LIMIT - 1));
+        assert_eq!(g.loop_check("alex/api", "alex/docs", now), Loop::Left(LOOP_LIMIT - 1));
+        for _ in 0..LOOP_LIMIT * 2 {
+            assert_eq!(g.loop_check("alex/terminal", "alex/web", now), Loop::Exempt);
+        }
+        // The limits themselves are what they were.
+        assert_eq!((LOOP_LIMIT, LOOP_WINDOW, LOOP_WARN), (12, Duration::from_secs(600), 2));
+    }
+
     const HOUR: i64 = 3_600_000;
 
     fn codex(key: &str) -> SessionReg {
@@ -1673,7 +1863,7 @@ mod tests {
     #[test]
     fn what_another_machine_says_of_a_message_is_shown_as_its_words() {
         let line = |note: &str| {
-            let mut r = Recipient { address: "bob/web@box".into(), state: "queued".into(), note: String::new() };
+            let mut r = Recipient { address: "bob/web@box".into(), state: "queued".into(), ..Default::default() };
             answered(&mut r, "box", Some(("queued".into(), note.into())));
             let sent = SendResult { ids: vec!["01SENT".into()], recipients: vec![r] };
             render::send_result(&sent)
@@ -1694,7 +1884,7 @@ mod tests {
         }
         assert_eq!(line(" "), "→ bob/web@box: \nmessage id 01SENT\n");
         // What this machine says itself stays its own words.
-        let mut r = Recipient { address: "bob/web@box".into(), state: "queued".into(), note: String::new() };
+        let mut r = Recipient { address: "bob/web@box".into(), state: "queued".into(), ..Default::default() };
         answered(&mut r, "box", None);
         assert_eq!(r.note, "queued: no answer from box yet; it will be retried");
     }
@@ -3193,5 +3383,120 @@ mod tests {
         assert_eq!(unread(), 2);
         drop(db);
         let _ = std::fs::remove_dir_all(home);
+    }
+}
+
+#[cfg(test)]
+mod resend_tests {
+    use super::*;
+    use crate::team::TeamState;
+    use iroh::SecretKey;
+
+    fn codex(key: &str) -> SessionReg {
+        SessionReg {
+            key: key.into(),
+            agent: "codex".into(),
+            cwd: "/work/api".into(),
+            agent_session_id: None,
+            pid: None,
+            tier: Tier::Pull,
+            name: None,
+            claude_dir: None,
+        }
+    }
+
+    fn setup() -> (Arc<Daemon>, rusqlite::Connection, std::path::PathBuf, SecretKey, String) {
+        let home = std::env::temp_dir().join(format!("reason-network-resend-{}", Ulid::generate()));
+        std::fs::create_dir_all(&home).unwrap();
+        let store = crate::store::Store::open(&home.join("network.db"), home.join("inbox")).unwrap();
+        let d = Arc::new(Daemon::with(crate::config::Config::default(), store, SecretKey::generate()).unwrap());
+        let bob = SecretKey::generate();
+        let mut team = TeamState::found("acme", &d.person, &d.machine, &d.key);
+        team.put_member(&d.key, bob.public(), "bob", "xps", true);
+        d.inner.lock().unwrap().team = Some(team);
+        let to = d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap().address;
+        let db = rusqlite::Connection::open(home.join("network.db")).unwrap();
+        (d, db, home, bob, to)
+    }
+
+    fn msg(from: &str, to: &str, files: Vec<Attachment>) -> Message {
+        Message {
+            id: Ulid::generate().to_string(),
+            from: from.into(),
+            from_agent: None,
+            from_repo: None,
+            to: to.into(),
+            via: None,
+            reply_to: None,
+            body: "the logs".into(),
+            wake: false,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files,
+        }
+    }
+
+    /// One message its machine resends while this one's database is failing: each "retry" is the same message, not a
+    /// new agent-to-agent message, so it must never end up refused as a loop.
+    #[test]
+    fn resending_one_message_while_the_store_fails_is_never_refused_as_a_loop() {
+        let (d, db, home, bob, to) = setup();
+        let m = msg("bob/web", &to, Vec::new());
+        // Writes fail, reads work: a full disk (SQLITE_FULL).
+        db.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON messages BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END;",
+        )
+        .unwrap();
+        let mut states = Vec::new();
+        for _ in 0..13 {
+            states.push(d.receive(bob.public(), m.clone()).unwrap());
+        }
+        db.execute_batch("DROP TRIGGER full").unwrap();
+        let last = d.receive(bob.public(), m).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        for (i, (state, note)) in states.iter().enumerate() {
+            assert_eq!(state, "retry", "attempt {i}: {note}");
+        }
+        assert_eq!(last.0, "queued", "{}", last.1);
+    }
+
+    /// Messages that were stored count, each once: a resend of one of them doesn't, and the next new one is refused.
+    #[test]
+    fn the_loop_guard_counts_each_stored_message_once_and_refuses_the_one_past_its_limit() {
+        let (d, _db, home, bob, to) = setup();
+        let sent: Vec<_> = (0..LOOP_LIMIT).map(|_| msg("bob/web", &to, Vec::new())).collect();
+        for (i, m) in sent.iter().enumerate() {
+            let (state, note) = d.receive(bob.public(), m.clone()).unwrap();
+            assert_eq!(state, "queued", "message {i}: {note}");
+            if i == 0 {
+                assert_ne!(d.receive(bob.public(), m.clone()).unwrap().0, "refused", "a resend");
+            }
+        }
+        let past = d.receive(bob.public(), msg("bob/web", &to, Vec::new())).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(past, ("refused".to_string(), LOOP_NOTE.to_string()));
+    }
+
+    /// Files this machine never took (its disk failed, so the sender was told to retry) must not count against the
+    /// sender's hourly files quota. (From bob's terminal, which the loop guard leaves alone.)
+    #[test]
+    fn files_this_machine_could_not_store_do_not_use_up_the_senders_hourly_quota() {
+        let (d, _db, home, bob, to) = setup();
+        let files = vec![
+            Attachment { name: "a.txt".into(), content: "x".repeat(files::MAX_FILE), path: None },
+            Attachment { name: "b.txt".into(), content: "y".repeat(files::MAX_TOTAL - files::MAX_FILE), path: None },
+        ];
+        let m = msg("bob/terminal", &to, files);
+        std::fs::write(home.join("inbox"), "").unwrap();
+        for i in 0..40 {
+            let (state, note) = d.receive(bob.public(), m.clone()).unwrap();
+            assert_eq!(state, "retry", "attempt {i}: {note}");
+        }
+        assert_eq!(d.inner.lock().unwrap().store.files_kept().unwrap(), 0);
+        std::fs::remove_file(home.join("inbox")).unwrap();
+        let (state, note) = d.receive(bob.public(), m).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(state, "queued", "{note}");
     }
 }

@@ -480,8 +480,21 @@ not approve. Nothing changes how an agent works when it isn't messaging.
   its user unless the setting is `accept`. A session without a `reason-network mcp` of its own (open before setup, or
   its server turned off or crashed) gets the daemon's post directly, as a stranger; `send` says so when the transcript
   shows that mode (state `pushed`, note `held by Claude Code…`).
-- Loop guard: rate limit per sender, and a cap on consecutive agent↔agent messages in a thread without
-  any human input.
+- Loop guard: a rate limit per sending machine (60 messages a minute; more are deferred, not dropped), and a cap on
+  agent-to-agent messages: 12 in any 10 minutes from one session to another. It is counted per pair and direction (A→B
+  and B→A have 12 each) by the machine the recipient is on, whatever the message is: a question, an answer with
+  `reply_to`, a status update. The 13th is refused (state `refused`, with a note telling the agent to check with its
+  user) and not counted, so the count comes back as the oldest messages pass the 10 minutes. A sender that is a
+  person's terminal (`<person>/terminal`) is exempt. Between sessions on one machine the send result says it for
+  programs too, in optional fields of the recipient's entry (left out when unset, and by a daemon from before them):
+  - `reason: "loop_guard"` and `retry_after_secs` on that refusal: the seconds until the oldest counted message leaves
+    the window, which is when one more is accepted. A retry under the same idempotency key returns the saved result,
+    so the next attempt needs a new key.
+  - `sends_left` (2, 1 or 0) on an accepted message that leaves that many before a refusal. Its note then ends with a
+    sentence for the agent, which sees only the note: questions asking for status count, so stop asking and keep what
+    is left for the result.
+
+  A refusal by a teammate's machine has the state and the note only: its answer carries nothing else.
 - Group guard: an agent's `*`, `person/*` or `repo:` message is refused before it goes anywhere, so it picks one
   session. Only a sender that is `<person>/terminal` may use them: the CLI without `--from` when someone sits at the
   terminal, or `--from <you>/terminal` from a script. A machine also refuses a group message from a teammate's agent
