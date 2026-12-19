@@ -25,7 +25,7 @@ pub const FEATURE: &str = "files";
 pub const KEEP_MS: i64 = 86_400_000;
 pub const KEEP_UNREAD_MS: i64 = 7 * 86_400_000;
 /// The most this machine keeps of teammates' files (saved, and held for approval), and takes from one person in an
-/// hour. Past either, a teammate's machine is asked to retry later.
+/// hour, their messages' text counted too. Past either, a teammate's machine is asked to retry later.
 pub const QUOTA_TOTAL: usize = 100 * 1024 * 1024;
 pub const QUOTA_SENDER_HOUR: usize = 20 * 1024 * 1024;
 /// And keeps at most this much from one person, so no teammate can take all of it.
@@ -260,29 +260,28 @@ fn reserved(name: &str) -> bool {
 /// Zero-width, direction, tag and other invisible characters (and line separators), which could make a name read as
 /// another.
 fn invisible(c: char) -> bool {
-    matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{3164}' | '\u{FEFF}')
-        || matches!(c, '\u{FFA0}' | '\u{2028}' | '\u{2029}')
-        || ('\u{200B}'..='\u{200F}').contains(&c)
-        || ('\u{202A}'..='\u{202E}').contains(&c)
-        || ('\u{2060}'..='\u{206F}').contains(&c)
+    crate::util::hidden(c)
+        || matches!(c, '\u{34F}' | '\u{180E}' | '\u{2028}' | '\u{2029}' | '\u{200C}' | '\u{200D}')
         || ('\u{FE00}'..='\u{FE0F}').contains(&c)
-        || ('\u{E0000}'..='\u{E007F}').contains(&c)
 }
 
 /// `name` with `suffix` (such as `-2`) before its extension, cut to [`MAX_NAME`] characters and [`MAX_NAME_BYTES`]
 /// bytes, keeping the extension.
 fn shorten(name: &str, suffix: &str) -> String {
     let (stem, ext) = split_ext(name);
-    let fits = |s: &str| {
-        let all = format!("{s}{suffix}{ext}");
-        all.chars().count() <= MAX_NAME && all.len() <= MAX_NAME_BYTES
-    };
-    let mut stem = stem.to_string();
-    let cut = !fits(&stem);
-    while !fits(&stem) && stem.pop().is_some() {}
-    if cut {
-        stem.truncate(stem.trim_end_matches(['.', ' ']).len());
+    // What the stem may take of each limit once the suffix and extension are in, counted from its front: a peer's name
+    // can be as long as a frame, and cutting it back from the end a character at a time is quadratic.
+    let chars = MAX_NAME.saturating_sub(suffix.chars().count() + ext.chars().count());
+    let bytes = MAX_NAME_BYTES.saturating_sub(suffix.len() + ext.len());
+    let mut end = 0;
+    for (n, (at, c)) in stem.char_indices().enumerate() {
+        if n == chars || at + c.len_utf8() > bytes {
+            break;
+        }
+        end = at + c.len_utf8();
     }
+    let cut = end < stem.len();
+    let stem = if cut { stem[..end].trim_end_matches(['.', ' ']) } else { stem };
     format!("{stem}{suffix}{ext}")
 }
 
@@ -393,18 +392,20 @@ pub fn located(dir: &Path, files: &[Attachment]) -> Vec<Attachment> {
         .collect()
 }
 
-/// What each teammate sent in files in the last hour, against [`QUOTA_SENDER_HOUR`] and [`QUOTA_TOTAL`].
+/// What each teammate sent in text and files in the last hour, against [`QUOTA_SENDER_HOUR`] and [`QUOTA_TOTAL`].
 #[derive(Default)]
 pub struct Quota {
     recent: HashMap<String, VecDeque<(Instant, usize)>>,
 }
 
 impl Quota {
-    /// Takes `bytes` of files from `sender`, with `kept` bytes of teammates' files on this machine already (`from_sender`
-    /// of them that person's), or says why not (a teammate's machine retries later).
+    /// Takes a message of `text` bytes with `bytes` of files from `sender`, with `kept` bytes of teammates' files on this
+    /// machine already (`from_sender` of them that person's), or says why not (a teammate's machine retries later).
+    /// Text counts toward the hour only: files that wait to be read here don't hold up a message without any.
     pub fn admit(
         &mut self,
         sender: &str,
+        text: usize,
         bytes: usize,
         kept: usize,
         from_sender: usize,
@@ -426,10 +427,11 @@ impl Quota {
         while q.front().is_some_and(|(at, _)| now.duration_since(*at) > Duration::from_secs(3600)) {
             q.pop_front();
         }
-        if q.iter().map(|(_, b)| b).sum::<usize>() + bytes > QUOTA_SENDER_HOUR {
-            return Err(format!("it takes {} MB of files an hour from {sender} at most", QUOTA_SENDER_HOUR >> 20));
+        if q.iter().map(|(_, b)| b).sum::<usize>() + text + bytes > QUOTA_SENDER_HOUR {
+            let of_files = if bytes > 0 { " of files" } else { "" };
+            return Err(format!("it takes {} MB{of_files} an hour from {sender} at most", QUOTA_SENDER_HOUR >> 20));
         }
-        q.push_back((now, bytes));
+        q.push_back((now, text + bytes));
         Ok(())
     }
 }
@@ -517,6 +519,65 @@ mod tests {
         let wide = format!("{}.md", "代".repeat(300));
         let files = check(vec![file(&wide, ""), file(&wide, "")]).unwrap();
         assert!(files[1].name.ends_with("-2.md") && files[1].name.len() <= MAX_NAME_BYTES, "{}", files[1].name);
+    }
+
+    /// A peer's file name can be as long as a frame: cutting it takes one pass, not minutes.
+    #[test]
+    fn a_name_as_long_as_a_frame_is_cut_at_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (plain, wide) = ("x".repeat(2 << 20), "代".repeat(1 << 20));
+            let _ = tx.send((safe_name(&format!("{plain}.md")), safe_name(&wide)));
+        });
+        let (plain, wide) = rx.recv_timeout(Duration::from_secs(10)).expect("a long name is cut in a moment");
+        assert_eq!(plain.chars().count(), MAX_NAME);
+        assert!(plain.ends_with(".md"));
+        assert_eq!(wide.chars().count(), MAX_NAME_BYTES / 3);
+    }
+
+    /// The cut keeps the longest front of the stem that fits both limits, as cutting it back a character at a time does.
+    #[test]
+    fn the_cut_keeps_what_fits_from_the_front() {
+        let by_pop = |name: &str, suffix: &str| {
+            let (stem, ext) = split_ext(name);
+            let fits = |s: &str| {
+                let all = format!("{s}{suffix}{ext}");
+                all.chars().count() <= MAX_NAME && all.len() <= MAX_NAME_BYTES
+            };
+            let mut stem = stem.to_string();
+            let cut = !fits(&stem);
+            while !fits(&stem) && stem.pop().is_some() {}
+            if cut {
+                stem.truncate(stem.trim_end_matches(['.', ' ']).len());
+            }
+            format!("{stem}{suffix}{ext}")
+        };
+        let mut names = Vec::new();
+        // Names right at each limit, in one-, two-, three- and four-byte characters, with a dot or a space where the cut
+        // falls and an extension that is too long to be one.
+        for len in 90..=110 {
+            for c in ["x", "é", "代", "😀"] {
+                for tail in ["", ".", " ", ".md", ".an-extension-too-long"] {
+                    let front = c.repeat(len);
+                    names.extend([format!("{front}{tail}"), format!("{front}.{tail}"), format!("{front} {tail}")]);
+                }
+            }
+        }
+        // And a spread of others.
+        let pieces = ["x", "é", "代", "😀", ".", " ", ".md", "a.b"];
+        let mut seed = 7u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..2000 {
+            names.push((0..1 + next(12)).map(|_| pieces[next(pieces.len())].repeat(1 + next(40))).collect::<String>());
+        }
+        for name in &names {
+            for suffix in ["", "-2", "-10", "-12345"] {
+                assert_eq!(shorten(name, suffix), by_pop(name, suffix), "{name:?} + {suffix:?}");
+            }
+        }
     }
 
     #[test]
@@ -790,18 +851,22 @@ mod tests {
         let mut q = Quota::default();
         let t = Instant::now();
         let mb = 1 << 20;
-        assert!(q.admit("bob", 15 * mb, 0, 0, t).is_ok());
-        let e = q.admit("bob", 6 * mb, 15 * mb, 15 * mb, t).unwrap_err();
+        assert!(q.admit("bob", 0, 15 * mb, 0, 0, t).is_ok());
+        let e = q.admit("bob", 0, 6 * mb, 15 * mb, 15 * mb, t).unwrap_err();
         assert!(e.contains("20 MB of files an hour from bob"), "{e}");
         // Another teammate has their own hour; an hour later bob has his again.
-        assert!(q.admit("alice", 6 * mb, 15 * mb, 0, t).is_ok());
-        assert!(q.admit("bob", 6 * mb, 21 * mb, 15 * mb, t + Duration::from_secs(3601)).is_ok());
-        let e = q.admit("carol", mb, QUOTA_TOTAL, 0, t).unwrap_err();
+        assert!(q.admit("alice", 0, 6 * mb, 15 * mb, 0, t).is_ok());
+        assert!(q.admit("bob", 0, 6 * mb, 21 * mb, 15 * mb, t + Duration::from_secs(3601)).is_ok());
+        let e = q.admit("carol", 0, mb, QUOTA_TOTAL, 0, t).unwrap_err();
         assert!(e.contains("100 MB of teammates' files at most"), "{e}");
         // Nor does one teammate keep more than 25 MB of it, however slowly sent.
-        let e = q.admit("bob", 5 * mb, 21 * mb, 21 * mb, t + Duration::from_secs(7300)).unwrap_err();
+        let e = q.admit("bob", 0, 5 * mb, 21 * mb, 21 * mb, t + Duration::from_secs(7300)).unwrap_err();
         assert!(e.contains("25 MB of files from bob at most"), "{e}");
-        assert!(q.admit("dave", 5 * mb, 21 * mb, 0, t + Duration::from_secs(7300)).is_ok());
+        assert!(q.admit("dave", 0, 5 * mb, 21 * mb, 0, t + Duration::from_secs(7300)).is_ok());
+        // A message's text counts toward its sender's hour, and is taken however many files wait to be read here.
+        assert!(q.admit("erin", 15 * mb, 5 * mb, 0, 0, t).is_ok());
+        assert!(q.admit("erin", 1, 0, 0, 0, t).unwrap_err().contains("20 MB an hour from erin"));
+        assert!(q.admit("frank", mb, 0, QUOTA_TOTAL, QUOTA_SENDER_KEPT, t).is_ok());
     }
 
     #[test]
