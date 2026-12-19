@@ -275,7 +275,10 @@ impl Daemon {
                 name: if named { c.label() } else { None },
                 claude_dir: None,
             };
-            if let Err(e) = self.register(None, reg, git) {
+            // Not one its `mcp --no-register` server keeps out, which may have said so since the scan began.
+            if let Err(e) = self.register(None, reg, git)
+                && e.to_string() != super::sessions::KEPT_OUT
+            {
                 super::log(&format!("adding the Claude session of process {}: {e:#}", c.pid));
             }
         }

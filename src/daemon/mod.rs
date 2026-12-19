@@ -197,11 +197,17 @@ struct Inner {
 
 /// A session running on this machine.
 /// The sessions one `mcp --no-register` server keeps out of the directory: those it named, and every one of the agent
-/// processes it serves (agent and pid).
+/// processes it serves.
 #[derive(Default)]
 struct Unlisted {
     keys: HashSet<String>,
-    procs: HashSet<(String, u32)>,
+    /// Agent, pid, and when that process started (`util::process_started`): a later process given the same number is
+    /// another agent, which this keeps nothing out for.
+    procs: HashSet<(String, u32, u64)>,
+    /// The folder each session it keeps out works in, by its key, as that session's hooks (or Claude Code's registry)
+    /// said: no session keeps it, and a server several sessions share is started in only one of their folders. What a
+    /// send from the shared mailbox names its repository by (see [`Daemon::sender_repo`]).
+    folders: HashMap<String, String>,
     /// When its connection closed. It holds a little longer (`sessions::UNLISTED_LINGER_MS`), and for as long as an
     /// agent process it served runs: an agent's hooks can run after its MCP server has gone.
     closed: Option<i64>,
@@ -509,18 +515,13 @@ impl Daemon {
                 json!(r)
             }
             Request::Who { me, filter, all } => json!(self.who(me, filter, all).await?),
-            Request::Send { from, to, body, reply_to, wake, notify, files, purpose, idempotency_key, cwd } => {
+            Request::Send { from, to, body, reply_to, wake, notify, files, purpose, idempotency_key, cwd, caller } => {
                 let dims = crate::usage::Dimensions {
                     bucket: purpose.unwrap_or_else(|| "unknown".into()),
                     ..Default::default()
                 };
                 self.usage.count("purpose", dims, 1);
-                // The repository of the folder the sender says it works in: none, in one that is off.
-                let repo = match cwd {
-                    Some(dir) if self.cfg.off_in(&dir) => Some(None),
-                    Some(dir) => Some(self.git(&dir).await.repo),
-                    None => None,
-                };
+                let repo = self.sender_repo(caller.as_deref(), cwd).await;
                 json!(
                     self.send_from(from, &to, &body, reply_to, wake, notify, None, files, idempotency_key, repo)
                         .await?
@@ -634,6 +635,24 @@ impl Daemon {
             crate::debuglog::flush();
             std::process::exit(0);
         });
+    }
+
+    /// The repository a send from one of the person's mailboxes names (see [`Request::Send`]): that of the folder
+    /// the calling session `caller` works in, as its hooks said (or, for one that is a session here, Antigravity's,
+    /// as it is registered); else of `cwd`, the folder the sender says is its own. With a caller and neither folder,
+    /// no repository rather than a guess (`Some(None)`), as in a folder that is off. `None` when the send says
+    /// neither a caller nor a folder: the sending session's own repository, as ever.
+    async fn sender_repo(&self, caller: Option<&str>, cwd: Option<String>) -> Option<Option<String>> {
+        let said = caller.and_then(|k| {
+            let g = self.inner.lock().unwrap();
+            let hooked = sessions::folder_kept(&g, k, util::now_ms());
+            hooked.or_else(|| g.live.get(k).map(|l| l.reg.cwd.clone())).filter(|dir| dir != "/")
+        });
+        match said.or(cwd) {
+            Some(dir) if self.cfg.off_in(&dir) => Some(None),
+            Some(dir) => Some(self.git(&dir).await.repo),
+            None => caller.map(|_| None),
+        }
     }
 
     async fn git(&self, cwd: &str) -> GitInfo {

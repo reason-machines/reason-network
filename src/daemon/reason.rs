@@ -143,7 +143,11 @@ impl Daemon {
                     name,
                     claude_dir: None,
                 };
-                self.register(None, reg, git)?;
+                match self.register(None, reg, git) {
+                    // Its `mcp --no-register` server keeps it out of the directory: the others are still listed.
+                    Err(e) if e.to_string() == super::sessions::KEPT_OUT => continue,
+                    registered => drop(registered?),
+                }
             }
             let mut g = self.inner.lock().unwrap();
             if let Some(l) = g.live.get_mut(&key) {

@@ -55,6 +55,55 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// When process `pid` started, as its system counts it: what tells a process from a later one that was given its
+/// number. Only good for comparing with another answer for the same number. None when no such process runs; 0 when
+/// one does and the system doesn't say when it started.
+pub fn process_started(pid: u32) -> Option<u64> {
+    pid_alive(pid).then(|| started(pid).unwrap_or(0))
+}
+
+/// Clock ticks since boot, from `/proc/<pid>/stat`: the 22nd field, counted past the name (which may hold spaces).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn started(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Microseconds since 1970.
+#[cfg(target_os = "macos")]
+fn started(pid: u32) -> Option<u64> {
+    // SAFETY: a buffer of the size we say, which the call fills or leaves.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let got = libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+        (got == size).then(|| info.pbi_start_tvsec.wrapping_mul(1_000_000).wrapping_add(info.pbi_start_tvusec))
+    }
+}
+
+/// 100-nanosecond steps since 1601.
+#[cfg(windows)]
+fn started(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::{Foundation::*, System::Threading::*};
+    // SAFETY: a handle we open, read the times of, and close.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut times: [FILETIME; 4] = std::mem::zeroed();
+        let [created, exited, kernel, user] = &mut times;
+        let ok = GetProcessTimes(h, created, exited, kernel, user) != 0;
+        CloseHandle(h);
+        ok.then(|| (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
+fn started(_pid: u32) -> Option<u64> {
+    None
+}
+
 #[cfg(unix)]
 pub fn parent_pid() -> u32 {
     unsafe { libc::getppid() as u32 }
@@ -377,6 +426,25 @@ impl NoWindow for tokio::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_told_from_another_by_when_it_started() {
+        let me = std::process::id();
+        let started = process_started(me).expect("this process runs");
+        assert_eq!(process_started(me), Some(started), "the same, however often it is asked");
+        // One that has gone is none, whatever process is given its number later.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let other = child.id();
+        child.wait().unwrap();
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            assert!(started != 0, "the system says when this process started");
+        }
+        assert_eq!(process_started(other), None, "one that has gone runs no more");
+    }
 
     /// An empty folder of its own, and the names in it, for the tests of `write_atomic`.
     fn folder() -> std::path::PathBuf {

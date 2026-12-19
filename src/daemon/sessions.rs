@@ -41,6 +41,9 @@ const OFF_TURN_MS: i64 = 10 * 60_000;
 /// directory: its last hooks can run a moment after the server has gone. (An agent process it served is kept out for
 /// as long as that process runs.)
 pub(super) const UNLISTED_LINGER_MS: i64 = 2 * 60_000;
+/// Why a hook, or the scan of Claude Code's registry, registers no session: its `mcp --no-register` server keeps it
+/// out of the directory (see [`kept_out`]). Not said to anyone: a hook answers with nothing, the scan moves on.
+pub(super) const KEPT_OUT: &str = "this session's agent runs with --no-register: it is no session here";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rename {
@@ -130,6 +133,13 @@ impl Daemon {
         // Its hooks said its folder is off (an MCP server several sessions share can't know its folder).
         if g.off.contains_key(&key) {
             bail!(OFF_HERE);
+        }
+        // Its `mcp --no-register` server keeps it out of the directory. Asked here, with the lock that makes it a
+        // session: whoever registers it (a hook, the scan of Claude Code's registry) asked before looking up its
+        // folder's git, and the server may have said so since.
+        if conn.is_none() && kept_out(g, &key, &reg.agent, reg.pid, now) {
+            note_folder(g, &key, &reg.agent, reg.pid, &reg.cwd, now);
+            bail!(KEPT_OUT);
         }
         // An agent with an MCP server per session is in one conversation at a time: the one its server registers now
         // ends any other it served (Claude Code's `/clear`, which runs no new server). Also when the new one is known
@@ -547,7 +557,13 @@ impl Daemon {
                 g.off.retain(|k, (_, _, op)| *op != Some(p) || !k.starts_with(&prefix));
             }
             // Its `mcp --no-register` server keeps it out of the directory: never a session here, so no mail either.
+            // Where it works is still noted: what it sends from the shared mailbox names that folder's repository.
             if kept_out(&g, &key, agent, pid, now) {
+                if event == "end" {
+                    g.unlisted.values_mut().for_each(|u| drop(u.folders.remove(&key)));
+                } else if let Some(dir) = &cwd {
+                    note_folder(&mut g, &key, agent, pid, dir, now);
+                }
                 self.end_unlisted(&mut g, vec![key], now);
                 return Ok(HookReply::default());
             }
@@ -589,7 +605,11 @@ impl Daemon {
             };
             // A report of what it is doing says nothing about its activity: that one leaves it as it was.
             let hooked = (event != "doing").then_some(now);
-            self.register_seen(None, reg, git, self.my_names_elsewhere(now), hooked)?;
+            match self.register_seen(None, reg, git, self.my_names_elsewhere(now), hooked) {
+                // Its server said it runs with `--no-register` while git was looked up: no session after all.
+                Err(e) if e.to_string() == KEPT_OUT => return Ok(HookReply::default()),
+                registered => drop(registered?),
+            }
         }
         // A name the person gave with `listen --as`: one of their own mailboxes from now on.
         if keep && agent == "cli" {
@@ -715,17 +735,22 @@ impl Daemon {
             if let Some(k) = key.filter(|k| !k.starts_with("cli:")) {
                 u.keys.insert(k.to_string());
             }
-            if let Some(p) = pid {
-                u.procs.insert((agent.to_string(), p));
+            // The process that runs now, not a later one that is given its number.
+            if let Some((p, started)) = pid.and_then(|p| Some((p, util::process_started(p)?))) {
+                u.procs.insert((agent.to_string(), p, started));
             }
             let now = util::now_ms();
-            let listed: Vec<String> = g
+            let listed: Vec<(String, String, Option<u32>, String)> = g
                 .live
                 .iter()
                 .filter(|(k, l)| kept_out(g, k, &l.reg.agent, l.reg.pid, now))
-                .map(|(k, _)| k.clone())
+                .map(|(k, l)| (k.clone(), l.reg.agent.clone(), l.reg.pid, l.reg.cwd.clone()))
                 .collect();
-            self.end_unlisted(g, listed, now);
+            // Where each worked, as its hooks said: kept for what it sends from the shared mailbox.
+            for (k, agent, pid, dir) in &listed {
+                note_folder(g, k, agent, *pid, dir, now);
+            }
+            self.end_unlisted(g, listed.into_iter().map(|(k, ..)| k).collect(), now);
         }
         self.off_for(agent, key, pid)
     }
@@ -940,19 +965,45 @@ impl Daemon {
 /// over its own connection: that one asked to be listed.
 pub(super) fn kept_out(g: &Inner, key: &str, agent: &str, pid: Option<u32>, now: i64) -> bool {
     !g.live.get(key).is_some_and(|l| l.conn.is_some())
-        && g.unlisted
-            .values()
-            .filter(|u| u.holds(now))
-            .any(|u| u.keys.contains(key) || pid.is_some_and(|p| u.procs.iter().any(|(a, up)| a == agent && *up == p)))
+        && g.unlisted.values().any(|u| u.holds(now) && u.keeps(key, agent, pid))
+}
+
+/// Notes that session `key` of `agent`, in agent process `pid`, works in `dir`, with every `mcp --no-register` server
+/// that keeps it out of the directory (see `Unlisted::folders`). Not `/`, which stands for a folder nobody said.
+fn note_folder(g: &mut Inner, key: &str, agent: &str, pid: Option<u32>, dir: &str, now: i64) {
+    if dir == "/" {
+        return;
+    }
+    for u in g.unlisted.values_mut().filter(|u| u.holds(now) && u.keeps(key, agent, pid)) {
+        u.folders.insert(key.to_string(), dir.to_string());
+    }
+}
+
+/// The folder session `key` works in, when a `mcp --no-register` server keeps it out of the directory and its hooks
+/// said one (see [`note_folder`]).
+pub(super) fn folder_kept(g: &Inner, key: &str, now: i64) -> Option<String> {
+    g.unlisted.values().filter(|u| u.holds(now)).find_map(|u| u.folders.get(key)).cloned()
 }
 
 impl super::Unlisted {
     /// Whether it still keeps anything out: its server is connected, or closed only just now, or an agent process it
     /// served still runs (a hook of that process would otherwise list it once its server has gone).
     fn holds(&self, now: i64) -> bool {
-        self.closed.is_none_or(|at| now - at <= UNLISTED_LINGER_MS)
-            || self.procs.iter().any(|(_, pid)| util::pid_alive(*pid))
+        self.closed.is_none_or(|at| now - at <= UNLISTED_LINGER_MS) || self.procs.iter().any(served)
     }
+
+    /// Whether session `key` of `agent`, in agent process `pid`, is one it keeps out: one its server named, or one of
+    /// a process it serves.
+    fn keeps(&self, key: &str, agent: &str, pid: Option<u32>) -> bool {
+        self.keys.contains(key)
+            || pid.is_some_and(|p| self.procs.iter().any(|one| one.0 == agent && one.1 == p && served(one)))
+    }
+}
+
+/// Whether the agent process a `mcp --no-register` server served still runs: the one that started when that one did,
+/// not another that has its number now.
+fn served((_, pid, started): &(String, u32, u64)) -> bool {
+    util::process_started(*pid) == Some(*started)
 }
 
 impl Live {
@@ -2843,6 +2894,115 @@ mod tests {
         assert!(d.hook(codex("brief", None)).await.unwrap().address.is_some());
         d.prune(&mut d.inner.lock().unwrap());
         assert_eq!(d.inner.lock().unwrap().unlisted.keys().copied().collect::<Vec<_>>(), [7]);
+    }
+
+    /// A hook is under way, waiting for git in its folder, when its agent's `mcp --no-register` server says whom it
+    /// serves: the hook makes no session after all and says nothing of one, though it asked before it waited. Nor does
+    /// the scan of Claude Code's registry, which asks before it looks up git too. A session its own MCP server
+    /// registers over its connection asked to be listed, and is.
+    #[tokio::test]
+    async fn a_hook_under_way_when_its_server_says_no_register_makes_no_session() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let pid = std::process::id();
+        // Someone else has git's turn in the hook's folder: the hook waits for it, past its first look.
+        let turn = d.git_cache.lock().unwrap().entry("/work/slow".into()).or_default().turn.clone();
+        let busy = turn.lock_owned().await;
+        let slow = Some("/work/slow".to_string());
+        let call = HookCall { agent: "codex".into(), pid: Some(pid), cwd: slow, ..gemini("slow", "start") };
+        let hook = tokio::spawn({
+            let d = d.clone();
+            async move { d.hook(call).await }
+        });
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!hook.is_finished(), "the hook waits for git");
+        assert!(!d.inner.lock().unwrap().live.contains_key("codex:slow"));
+        d.unlist(7, "codex", Some("codex:slow"), Some(pid)).unwrap();
+        // Git answers, and the hook goes on.
+        d.git_cache.lock().unwrap().get_mut("/work/slow").unwrap().took(Some(GitInfo::default()));
+        drop(busy);
+        let reply = hook.await.unwrap().unwrap();
+        assert!(reply.address.is_none() && reply.ids.is_empty() && reply.text.is_none());
+        {
+            let g = d.inner.lock().unwrap();
+            assert!(!g.live.contains_key("codex:slow"));
+            assert!(g.store.session_by_key("codex:slow").unwrap().is_none(), "not remembered as offline either");
+            // Where it works is kept, for what it sends from the shared mailbox.
+            assert_eq!(g.unlisted[&7].folders.get("codex:slow").map(String::as_str), Some("/work/slow"));
+        }
+        // The scan of Claude Code's registry, which found a session before its server said so.
+        d.unlist(8, agent::CLAUDE_CODE, Some("claude-code:b"), None).unwrap();
+        let e = d.register_quiet(None, claude("b"), GitInfo::default()).unwrap_err();
+        assert_eq!(e.to_string(), KEPT_OUT);
+        assert!(!d.inner.lock().unwrap().live.contains_key("claude-code:b"));
+        d.register_quiet(Some(3), claude("b"), GitInfo::default()).unwrap();
+        assert_eq!(d.inner.lock().unwrap().live["claude-code:b"].conn, Some(3));
+        // Its last hook: nothing is kept of where it worked.
+        let end = HookCall { agent: "codex".into(), pid: Some(pid), ..gemini("slow", "end") };
+        d.hook(end).await.unwrap();
+        assert!(d.inner.lock().unwrap().unlisted[&7].folders.is_empty());
+    }
+
+    /// A process number goes to another process once the one that had it is gone. An agent given the number of one a
+    /// `mcp --no-register` server served is none of that server's: its hooks list it as ever, and it doesn't keep that
+    /// server's word alive. Told apart by when each started.
+    #[tokio::test]
+    async fn no_register_keeps_out_the_process_it_served_not_a_later_one_with_its_number() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let pid = std::process::id();
+        let codex = |id: &str| HookCall { agent: "codex".into(), pid: Some(pid), ..gemini(id, "prompt") };
+        d.unlist(7, "codex", None, Some(pid)).unwrap();
+        assert!(d.hook(codex("served")).await.unwrap().address.is_none());
+        // The process it served is gone, and the one that runs under its number started at another time.
+        {
+            let mut g = d.inner.lock().unwrap();
+            let u = g.unlisted.get_mut(&7).unwrap();
+            u.procs = std::mem::take(&mut u.procs).into_iter().map(|(a, p, started)| (a, p, started + 1)).collect();
+        }
+        assert!(d.hook(codex("another")).await.unwrap().address.is_some(), "another agent, with its number");
+        // Nor is that one a reason to keep anything out once the server has been gone a while.
+        d.drop_conn(7);
+        d.inner.lock().unwrap().unlisted.get_mut(&7).unwrap().closed = Some(util::now_ms() - UNLISTED_LINGER_MS - 1);
+        d.prune(&mut d.inner.lock().unwrap());
+        assert!(d.inner.lock().unwrap().unlisted.is_empty());
+        // A process that doesn't run is none to serve: nothing would tell it from the next one with its number.
+        let dead = {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--list")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let id = child.id();
+            child.wait().unwrap();
+            id
+        };
+        d.unlist(9, "codex", None, Some(dead)).unwrap();
+        assert!(d.inner.lock().unwrap().unlisted[&9].procs.is_empty());
+    }
+
+    /// A session that was listed when its `mcp --no-register` server said whom it serves ends, and where it worked is
+    /// kept with that server's word: no session says it any more. Never `/`, which is no folder anyone said.
+    #[tokio::test]
+    async fn no_register_keeps_the_folder_of_each_session_it_keeps_out() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let pid = std::process::id();
+        let codex = |id: &str, dir: &str| HookCall {
+            agent: "codex".into(),
+            pid: Some(pid),
+            cwd: Some(dir.into()),
+            ..gemini(id, "prompt")
+        };
+        assert!(d.hook(codex("early", "/work/web")).await.unwrap().address.is_some());
+        d.unlist(7, "codex", None, Some(pid)).unwrap();
+        d.hook(codex("late", "/work/billing")).await.unwrap();
+        d.hook(codex("nowhere", "/")).await.unwrap();
+        let g = d.inner.lock().unwrap();
+        let mut folders: Vec<(&str, &str)> =
+            g.unlisted[&7].folders.iter().map(|(k, dir)| (k.as_str(), dir.as_str())).collect();
+        folders.sort();
+        assert_eq!(folders, [("codex:early", "/work/web"), ("codex:late", "/work/billing")]);
+        assert!(g.live.is_empty());
     }
 
     /// A hook makes a session known, and another request prunes before the hook is done with it (two `mcp

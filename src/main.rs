@@ -506,6 +506,7 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 notify,
                 files: files.clone(),
                 cwd: None,
+                caller: None,
             };
             // As the terminal, a group send has to come from a person sitting at it, not an agent's shell or a script.
             let as_terminal = || {

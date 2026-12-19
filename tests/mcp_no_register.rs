@@ -516,3 +516,49 @@ fn no_register_messages_name_the_repository_of_the_agent_that_sent_them() {
     let tasks = all.iter().find(|s| s["address"] == "alice/tasks").expect("the mailbox");
     assert!(tasks["repo"].is_null(), "{tasks}");
 }
+
+/// One MCP server for all of an agent's sessions (Codex's) is started in the folder of one of them. A message names
+/// the repository of the session that sent it, the one the client says the call comes from, by the folder that
+/// session's hooks said: not the folder the server was started in. A session whose folder nobody said names none.
+#[test]
+fn no_register_names_the_repository_of_the_session_that_called_a_shared_server() {
+    let (home, _) = team("shared");
+    let checkout = |name: &str| {
+        let dir = home.0.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let url = format!("git@github.com:acme/{name}.git");
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", &url]] {
+            assert!(Command::new("git").args(args).current_dir(&dir).status().unwrap().success());
+        }
+        dir
+    };
+    let (web, accounting, billing) = (checkout("web"), checkout("accounting"), checkout("billing"));
+    // One thread's hook fires before the server starts (listed, until then), another's after: one agent process.
+    codex_hook(&home.0, &accounting, "session-start", "accounting-thread");
+    let mut mcp = Mcp::start(&home.0, &web, &["--no-register"], &[]);
+    let mut send = |id: u64, thread: Option<&str>, message: &str| {
+        let mut call = json!({"name": "send_message", "arguments": {"to": "alice/role", "message": message}});
+        if let Some(thread) = thread {
+            call["_meta"] = json!({"sessionId": thread});
+        }
+        let r = mcp.request(id, "tools/call", call);
+        assert_ne!(r["result"]["isError"], true, "{r}");
+        run(&home.0, &["listen", "--as", "role", "--wait", "0"])
+    };
+    let got = send(2, Some("accounting-thread"), "from accounting");
+    assert!(got.contains("repo=\"acme/accounting\"") && !got.contains("acme/web"), "{got}");
+    assert_eq!(codex_hook(&home.0, &billing, "user-prompt-submit", "billing-thread"), "");
+    let got = send(3, Some("billing-thread"), "from billing");
+    assert!(got.contains("repo=\"acme/billing\"") && !got.contains("acme/web"), "{got}");
+    // A thread no hook told the folder of: no repository, rather than the one the server happens to be in.
+    let got = send(4, Some("unheard-thread"), "from somewhere");
+    assert!(got.contains("from somewhere") && !got.contains("repo="), "{got}");
+    // A call that names no session is the server's own, in the folder it was started in.
+    let got = send(5, None, "from web");
+    assert!(got.contains("repo=\"acme/web\""), "{got}");
+    // A thread that moved on to another folder: its latest hook says where.
+    assert_eq!(codex_hook(&home.0, &billing, "user-prompt-submit", "accounting-thread"), "");
+    let got = send(6, Some("accounting-thread"), "from billing now");
+    assert!(got.contains("repo=\"acme/billing\"") && !got.contains("acme/accounting"), "{got}");
+    assert_eq!(directory(&home.0), ["alice/role", "alice/tasks"]);
+}

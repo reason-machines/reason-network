@@ -293,6 +293,8 @@ impl ReasonNetworkMcp {
             }
             k => k,
         };
+        // The mailbox is every such agent's: each message names the repository of the agent that sent it.
+        let (caller, cwd) = if self.no_register { self.sender(&ctx, a.session_id.as_deref()) } else { (None, None) };
         let req = Request::Send {
             idempotency_key,
             purpose: None,
@@ -303,8 +305,8 @@ impl ReasonNetworkMcp {
             wake: true,
             notify,
             files,
-            // The mailbox is every such agent's: each message names the repository of the agent that sent it.
-            cwd: self.no_register.then(agent::cwd),
+            cwd,
+            caller,
         };
         // Notes are teammates' machines' words.
         let res = self.link.call::<SendResult>(req).await.map(|r| {
@@ -553,6 +555,22 @@ impl ReasonNetworkMcp {
             agent::meta_session_id(&ctx.meta).or_else(|| agent::env_session_id(agent)).map(|id| format!("{agent}:{id}"))
         };
         self.unlisted(agent, key).await
+    }
+
+    /// `--no-register`: who sends, for the repository the message names: the calling session's key, as
+    /// [`Self::caller_on`] takes it, and this server's folder when that is the caller's too. A server several sessions
+    /// share (Codex's, for all its threads) was started in the folder of one of them: for any other the client names,
+    /// only that session's hooks know its folder, and the daemon goes by those or names no repository.
+    fn sender(&self, ctx: &RequestContext<RoleServer>, explicit: Option<&str>) -> (Option<String>, Option<String>) {
+        let agent = self.agent(&ctx.peer, Some(&ctx.meta));
+        let named = explicit
+            .filter(|_| agent == "antigravity")
+            .map(str::to_string)
+            .or_else(|| agent::meta_session_id(&ctx.meta));
+        let own = agent::env_session_id(agent);
+        let elsewhere = agent::multiplexed(agent) && named.as_ref().is_some_and(|id| own.as_ref() != Some(id));
+        let caller = named.or(own).map(|id| format!("{agent}:{id}"));
+        (caller, (!elsewhere).then(agent::cwd))
     }
 
     /// `--no-register`: tells the daemon whom this server serves, the session `key` and its agent's process, so their

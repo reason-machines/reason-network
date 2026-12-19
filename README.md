@@ -98,7 +98,8 @@ An agent that runs on a schedule, or any other one-off agent you don't want list
 start its MCP server as `reason-network mcp --no-register` (or with `REASON_NETWORK_NO_REGISTER=1` in the server's
 environment). It is then no session of its own: `list_team` still shows the team, and what it sends comes from
 `<you>/tasks`, one mailbox all such agents on that computer share, each message naming the repository of the agent
-that sent it. Its hooks from `reason-network setup` and Claude Code's own list of sessions make no session of it
+that sent it (for an agent whose sessions share one server, like Codex, the folder each session's hooks said, and no
+repository when they said none). Its hooks from `reason-network setup` and Claude Code's own list of sessions make no session of it
 either, for as long as that agent's process runs; Antigravity is the exception, whose tools go by the conversation its
 hooks register. The daemon has to be this version too: an older one refuses the flag's calls, so nothing is sent. Each
 one's `check_inbox` gives it only the replies
