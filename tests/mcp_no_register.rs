@@ -136,7 +136,7 @@ fn no_register_lists_sends_and_reads_without_a_session_of_its_own() {
         let got = run(&home.0, &["listen", "--as", "role", "--wait", "0"]);
         assert!(got.contains("from=\"alice/tasks\"") && got.contains("hello from a task"), "{case}: {got}");
         // An agent's message, not one the person typed: no group sends.
-        assert!(got.contains("From alice's agent."), "{case}: {got}");
+        assert!(got.contains("From another of your user's agents, not typed by your user: "), "{case}: {got}");
         let group = mcp.call(4, "send_message", json!({"to": "alice/*", "message": "everyone"}));
         assert!(group.contains("not a group"), "{case}: {group}");
         run(&home.0, &["send", "--from", "alice/role", "--reply-to", &sent, "alice/tasks", "the reply"]);

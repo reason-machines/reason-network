@@ -16,7 +16,7 @@ const TYPE: &str = "reason-network-proof";
 /// bytes (683 in base64url), the header with a 64-character key id about 130, and the claims (a 40-character name, an
 /// email of at most 254, the 64-digit endpoint) at most about 790. Even an 8192-bit key, the most `ring` takes, stays
 /// under 2.3 KB.
-const MAX_LEN: usize = 4096;
+pub(crate) const MAX_LEN: usize = 4096;
 /// A proof issued further ahead than this is refused (a broken clock, or worse).
 const MAX_SKEW_SECS: i64 = 86_400;
 /// The smallest RSA key trusted, in bits.
