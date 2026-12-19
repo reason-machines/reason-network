@@ -40,11 +40,6 @@ pub struct Config {
     /// (read when the daemon starts). Off by default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub debug_log: bool,
-    /// Take an idle Codex session offline this many minutes after its last turn ended, e.g. `30`: the Codex app keeps
-    /// its connection for as long as it is open, so a chat that is done for now would stay listed. Its name and mail are
-    /// kept as for any offline session, and its next prompt brings it back. None: never, as before.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub codex_idle_minutes: Option<u32>,
     pub inbound: Inbound,
     /// Folders whose sessions stay off the network, e.g. `"~/personal" = "off"` (`reason-network folder`). The deepest
     /// entry that holds a session's folder decides; `off` is the only value so far.
@@ -95,7 +90,6 @@ impl Default for Config {
             auto_update: true,
             port: None,
             debug_log: false,
-            codex_idle_minutes: None,
             inbound: Inbound::default(),
             folders: BTreeMap::new(),
         }
@@ -192,7 +186,6 @@ impl Config {
         key!(auto_update, true);
         key!(port, None);
         key!(debug_log, false);
-        key!(codex_idle_minutes, None);
         if let Some(value) = table.get("folders") {
             if let Some(folders) = value.as_table() {
                 for (folder, value) in folders {
@@ -299,11 +292,6 @@ impl Config {
     /// The fixed UDP port, if one is set; `0` (any port) is the same as none.
     pub fn port(&self) -> Option<u16> {
         self.port.filter(|&p| p != 0)
-    }
-
-    /// How long a Codex session may be idle before it goes offline (ms), if that is set; `0` is the same as none.
-    pub fn codex_idle(&self) -> Option<i64> {
-        self.codex_idle_minutes.filter(|&m| m != 0).map(|m| i64::from(m) * 60_000)
     }
 
     pub fn tray(&self) -> bool {
@@ -794,33 +782,6 @@ bob = false
         assert_eq!(parsed.port(), None, "0: random, as unset");
         for bad in ["port = 70000", "port = -1", "port = \"41641\""] {
             assert!(toml::from_str::<Config>(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn codex_idle_minutes_is_optional() {
-        // Unset, as in every config file written before the key: off, and a rewrite doesn't add it.
-        let parsed: Config = toml::from_str("lan = true\n").unwrap();
-        assert_eq!((parsed.codex_idle_minutes, parsed.codex_idle()), (None, None));
-        assert!(!toml::to_string_pretty(&parsed).unwrap().contains("codex_idle_minutes"), "unset: not written");
-        assert_eq!(Config::default().codex_idle(), None);
-        let parsed: Config = toml::from_str("codex_idle_minutes = 30\n").unwrap();
-        assert_eq!(parsed.codex_idle(), Some(30 * 60_000));
-        // Written back above the tables, where it is read (see `port`).
-        let folders = folders(&[("/private", "off")]);
-        let written = toml::to_string_pretty(&Config { folders, ..parsed }).unwrap();
-        assert_eq!(toml::from_str::<Config>(&written).unwrap().codex_idle_minutes, Some(30), "{written}");
-        let parsed: Config = toml::from_str("codex_idle_minutes = 0\n").unwrap();
-        assert_eq!(parsed.codex_idle(), None, "0: never, as unset");
-        let parsed: Config = toml::from_str(&format!("codex_idle_minutes = {}\n", u32::MAX)).unwrap();
-        assert_eq!(parsed.codex_idle(), Some(i64::from(u32::MAX) * 60_000), "no overflow");
-        // A value that can't be read leaves it off and says so; the rest of the file still loads.
-        for bad in ["codex_idle_minutes = -5", "codex_idle_minutes = \"30\"", "codex_idle_minutes = 1.5"] {
-            assert!(toml::from_str::<Config>(bad).is_err(), "{bad}");
-            let cfg = Config::read_private(&format!("{bad}\nshare_paths = true\n"));
-            assert_eq!(cfg.codex_idle(), None, "{bad}");
-            assert!(cfg.share_paths && !cfg.all_folders_off, "{bad}");
-            assert!(cfg.warning().is_some_and(|w| w.contains("codex_idle_minutes")), "{bad}");
         }
     }
 

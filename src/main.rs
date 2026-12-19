@@ -149,7 +149,7 @@ enum Cmd {
     Who {
         /// Only sessions matching this text
         filter: Option<String>,
-        /// Include sessions that went offline in the last day, and offline machines
+        /// Include sessions that went offline in the last day, and offline machines; long-idle sessions get a row each
         #[arg(long)]
         all: bool,
         #[arg(long)]
@@ -338,10 +338,13 @@ enum Cmd {
     Tray,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
+    daemon::runtime::build(matches!(cmd, Some(Cmd::Daemon { .. }))).block_on(command(cmd))
+}
+
+async fn command(cmd: Option<Cmd>) -> Result<()> {
     if !matches!(cmd, Some(Cmd::Doctor)) {
         paths::migrate();
     }
@@ -456,11 +459,12 @@ async fn cli(cmd: Cmd) -> Result<()> {
     let link = Link::new(None);
     match cmd {
         Cmd::Who { filter, all, json } => {
+            let fold = render::folds(filter.as_deref(), all);
             let d: Directory = link.call(Request::Who { me: current_session(), filter, all }).await?;
             if json {
                 println!("{}", shown(&serde_json::to_string_pretty(&d)?));
             } else {
-                print!("{}", shown(&render::directory(&d, false, render::Paint::terminal())));
+                print!("{}", shown(&render::directory(&d, false, fold, render::Paint::terminal())));
             }
         }
         Cmd::Send { to, message, reply_to, fyi, notify, from, files, purpose } => {

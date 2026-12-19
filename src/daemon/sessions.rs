@@ -102,10 +102,6 @@ impl Daemon {
             bail!("the connection that registered this session has closed");
         }
         let key = reg.key.clone();
-        // Registered by a connection now: the one it had before it went offline idle has no more say.
-        if conn.is_some() {
-            g.idled.remove(&key);
-        }
         if reg.agent == "antigravity" && conn.is_some() && reg.tier == Tier::Push {
             let allowed =
                 g.store.native_app_roots(&key)?.is_some_and(|roots| roots.iter().all(|root| !self.cfg.off_in(root)));
@@ -207,6 +203,7 @@ impl Daemon {
                     since: now,
                     status: None,
                     last_hook: None,
+                    busy_turns: Vec::new(),
                     push_failed: false,
                     transcript: None,
                     retry: None,
@@ -566,11 +563,12 @@ impl Daemon {
         }
 
         // Read a Codex rollout that is new here now, not later while holding the lock (see `deliver`).
-        if agent == "codex"
-            && let Some(t) = &transcript
-        {
-            crate::codex::turn_running(std::path::Path::new(t));
-        }
+        // How far it is read is where this hook is in it. One that can't be read never shows a turn's end.
+        let rollout = transcript.as_ref().filter(|_| agent == "codex").map(|t| {
+            let path = std::path::PathBuf::from(t);
+            let read = crate::codex::turn(&path).map_or(u64::MAX, |t| t.read);
+            (path, read)
+        });
         let mut g = self.inner.lock().unwrap();
         let g = &mut *g;
         // A Codex thread that starts again gets another try at `codex queue` once it is offline again.
@@ -604,6 +602,12 @@ impl Daemon {
         let status = if matches!(event, "prompt" | "tool") { "busy" } else { "idle" };
         if l.status.as_ref().is_none_or(|(s, _)| s != status) {
             l.status = Some((status.to_string(), now));
+        }
+        if status == "idle" {
+            l.busy_turns.clear();
+        } else if let Some((path, read)) = rollout {
+            l.busy_turns.retain(|(p, _)| *p != path);
+            l.busy_turns.push((path, read));
         }
         let address = self.addr(&l.name);
         let agent_kind = l.reg.agent.clone();
@@ -662,6 +666,39 @@ impl Daemon {
                 event == "start"
             };
         Ok(HookReply { address: Some(address), text, ids, intro: Some(intro) })
+    }
+
+    /// Codex runs no Stop hook when a turn fails or is interrupted, nor for an internal subagent: a Codex session its
+    /// hooks left busy is idle once every rollout those hooks named records a turn's end after the last of them
+    /// (`Live::busy_turns`). Until then it stays busy, however long a turn runs, and so does one whose rollout can't be
+    /// read. The rollouts are read without holding the lock (see `hook`).
+    pub(super) async fn end_codex_turns(&self) -> Result<()> {
+        type Turns = Vec<(std::path::PathBuf, u64)>;
+        let busy: Vec<(String, Turns)> = {
+            let g = self.inner.lock().unwrap();
+            let busy = g.live.iter().filter(|(_, l)| !l.busy_turns.is_empty());
+            busy.map(|(k, l)| (k.clone(), l.busy_turns.clone())).collect()
+        };
+        if busy.is_empty() {
+            return Ok(());
+        }
+        let ended = tokio::task::spawn_blocking(move || {
+            let ended = |(rollout, from): &(std::path::PathBuf, u64)| {
+                crate::codex::turn(rollout).is_some_and(|t| !t.running && t.since >= *from)
+            };
+            busy.into_iter().filter(|(_, turns)| turns.iter().all(ended)).collect::<Vec<_>>()
+        })
+        .await?;
+        let now = util::now_ms();
+        let mut g = self.inner.lock().unwrap();
+        for (key, turns) in ended {
+            // Not if a hook has said more since.
+            if let Some(l) = g.live.get_mut(&key).filter(|l| l.busy_turns == turns) {
+                l.status = Some(("idle".into(), now));
+                l.busy_turns.clear();
+            }
+        }
+        Ok(())
     }
 
     /// The hook-known session of `agent` that is calling a tool right now, when that is unambiguous: the only
@@ -725,7 +762,6 @@ impl Daemon {
         if g.antigravity_conn == Some(conn) {
             g.antigravity_conn = None;
         }
-        g.idled.retain(|_, (held, _)| *held != conn);
         let mine: Vec<String> = g.live.iter().filter(|(_, l)| l.conn == Some(conn)).map(|(k, _)| k.clone()).collect();
         for key in mine {
             let l = g.live.get_mut(&key).expect("listed above");
@@ -776,69 +812,6 @@ impl Daemon {
             if let Err(e) = g.store.sweep_files(now) {
                 log(&format!("sweeping the inbox folder: {e:#}"));
             }
-        }
-    }
-
-    /// With `codex_idle_minutes` set: a Codex session that has been idle that long goes offline, also while its agent's
-    /// MCP server keeps a connection open (the Codex app's does for as long as the app runs, so a chat that is done for
-    /// now would stay listed). Idle since its last hook, or since it was found idle if that was later. Offline as any
-    /// session is: its name and mail are kept by the same rules, and its next hook (its next prompt) registers it
-    /// again. One with unread mail stays (mail on its way in counts: it is unread until its handoff is confirmed), and
-    /// so does one whose rollout records a turn that still runs, whatever its hooks said last (a Stop that hands over
-    /// mail goes on with the turn). Never one without hooks, which nothing says is idle. The rollouts are read without
-    /// holding the lock (see `hook`).
-    pub(super) async fn idle_codex_offline(&self) {
-        let Some(after) = self.cfg.codex_idle() else { return };
-        let due = |g: &Inner| -> Vec<(String, Option<std::path::PathBuf>)> {
-            let now = util::now_ms();
-            let due = g.live.iter().filter(|(_, l)| {
-                let idle = l.status.as_ref().filter(|(status, _)| status == "idle");
-                let since = idle.map(|(_, at)| l.last_hook.map_or(*at, |hook| hook.max(*at)));
-                l.reg.agent == "codex"
-                    && since.is_some_and(|since| now - since >= after)
-                    && g.store.unread_count(&self.addr(&l.name)).is_ok_and(|n| n == 0)
-            });
-            due.map(|(k, l)| (k.clone(), l.transcript.clone())).collect()
-        };
-        let idle = due(&self.inner.lock().unwrap());
-        if idle.is_empty() {
-            return;
-        }
-        let running = |rollout: &Option<std::path::PathBuf>| {
-            rollout.as_deref().and_then(crate::codex::turn_running) == Some(true)
-        };
-        let ended = tokio::task::spawn_blocking(move || idle.into_iter().filter(|(_, r)| !running(r)).collect());
-        let Ok::<Vec<_>, _>(ended) = ended.await else { return };
-        let now = util::now_ms();
-        let mut g = self.inner.lock().unwrap();
-        // Not one a hook or mail has reached since.
-        let still = due(&g);
-        for (key, _) in ended.into_iter().filter(|e| still.contains(e)) {
-            let Some(l) = g.live.remove(&key) else { continue };
-            let _ = g.store.touch_session(&l.name, now);
-            log(&format!("session {} went offline: idle for {} minutes", self.addr(&l.name), after / 60_000));
-            // As its MCP server registered it: only its hooks made it faster to reach.
-            if let Some(conn) = l.conn {
-                g.idled.insert(key, (conn, SessionReg { tier: l.reg.tier.max(Tier::Pull), ..l.reg }));
-            }
-            self.presence_changed();
-        }
-    }
-
-    /// The MCP server on `conn` speaks for `key`, a session `codex_idle_minutes` took offline while that server held
-    /// it: it is registered as the server registered it, which the server won't do again. Also after its hooks brought
-    /// it back: it is that connection's again.
-    pub(super) async fn back_from_idle(self: &Arc<Self>, conn: u64, key: &str) {
-        let reg = {
-            let mut g = self.inner.lock().unwrap();
-            if g.idled.get(key).is_none_or(|(held, _)| *held != conn) {
-                return;
-            }
-            g.idled.remove(key).expect("found above").1
-        };
-        let git = self.git(&reg.cwd).await;
-        if let Err(e) = self.register(Some(conn), reg, git) {
-            log(&format!("a Codex session that went offline idle is not back: {e:#}"));
         }
     }
 }
@@ -1176,7 +1149,7 @@ mod tests {
         let dir = d.who(None, None, true).await.unwrap();
         let presence = serde_json::to_string(&d.presence().await).unwrap();
         let stored = format!("{:?}", d.inner.lock().unwrap().store.session_by_name("api-claude").unwrap());
-        let agent = crate::render::directory_for_agent(&dir);
+        let agent = crate::render::directory_for_agent(&dir, false);
         for out in [&serde_json::to_string(&dir).unwrap(), &agent, &presence, &stored] {
             assert!(!out.contains("rn1-") && !out.contains(&l.ticket) && !out.contains(&secret), "{out}");
         }
@@ -2775,324 +2748,5 @@ mod tests {
         assert!(!d.inner.lock().unwrap().store.name_settled("gemini:g").unwrap());
         // So a new chat in the folder doesn't get the titled chat's old name.
         assert_eq!(join(&d, claude("z")).name, "api-claude-2");
-    }
-
-    /// A daemon with `codex_idle_minutes` as given.
-    fn idling(minutes: Option<u32>) -> Arc<Daemon> {
-        let cfg = crate::config::Config { codex_idle_minutes: minutes, ..Default::default() };
-        Arc::new(super::super::test_daemon(cfg))
-    }
-
-    /// The Codex thread `thread`, as Codex's MCP server registers it.
-    fn codex(thread: &str) -> SessionReg {
-        SessionReg { agent_session_id: Some(thread.into()), ..named(&format!("codex:{thread}"), "codex", None) }
-    }
-
-    /// A hook of the Codex thread `thread`, naming `rollout` as Codex's hooks do.
-    fn codex_hook(thread: &str, event: &str, rollout: Option<&std::path::Path>) -> HookCall {
-        HookCall {
-            agent: "codex".into(),
-            mail: false,
-            transcript: rollout.map(|p| p.to_string_lossy().into_owned()),
-            ..gemini(thread, event)
-        }
-    }
-
-    /// A turn of the Codex thread `thread` from its prompt to its Stop hook.
-    async fn codex_turn(d: &Arc<Daemon>, thread: &str) {
-        for event in ["start", "prompt", "tool", "stop"] {
-            d.hook(codex_hook(thread, event, None)).await.unwrap();
-        }
-    }
-
-    /// `minutes` go by: what the session's hooks said last, they said that long ago (and it is that old).
-    fn minutes_pass(d: &Daemon, key: &str, minutes: i64) {
-        let mut g = d.inner.lock().unwrap();
-        let l = g.live.get_mut(key).unwrap();
-        let then = util::now_ms() - minutes * 60_000;
-        l.since = then;
-        if let Some((_, at)) = &mut l.status {
-            (*at, l.last_hook) = (then, Some(then));
-        }
-    }
-
-    /// What the directory (`who --all`) says the session `name` is: `busy`, `idle`, `live` or `offline`.
-    async fn status_of(d: &Arc<Daemon>, name: &str) -> Option<String> {
-        d.who(None, None, true).await.unwrap().sessions.into_iter().find(|r| r.name == name).map(|r| r.status)
-    }
-
-    /// Whether teammates' machines hear of the session `name` as online, and whether as an offline name.
-    async fn in_presence(d: &Arc<Daemon>, name: &str) -> (bool, bool) {
-        let p = d.presence().await;
-        (p.sessions.iter().any(|s| s.name == name), p.known.iter().any(|k| k == name))
-    }
-
-    /// Mail from the session `from` to `to` that doesn't wake it.
-    async fn fyi(d: &Arc<Daemon>, from: &str, to: &str, body: &str) -> Recipient {
-        d.send(from.into(), to, body, None, false, false, None, Vec::new()).await.unwrap().recipients.remove(0)
-    }
-
-    const HOURS: i64 = 60;
-
-    // #273: the Codex app keeps its MCP server's connection for as long as it is open.
-    #[tokio::test]
-    async fn an_idle_codex_session_goes_offline_after_codex_idle_minutes_whether_or_not_a_connection_holds_it() {
-        let d = idling(Some(30));
-        // Its MCP server registered it and holds its connection; the other is known from its hooks alone.
-        let held = d.register(Some(1), codex("t1"), GitInfo::default()).unwrap().name;
-        codex_turn(&d, "t1").await;
-        codex_turn(&d, "t2").await;
-        let hooked = d.inner.lock().unwrap().live["codex:t2"].name.clone();
-        for (key, name) in [("codex:t1", &held), ("codex:t2", &hooked)] {
-            assert_eq!(status_of(&d, name).await.as_deref(), Some("idle"), "{key}: its turn just ended");
-            minutes_pass(&d, key, 29);
-            assert_eq!(status_of(&d, name).await.as_deref(), Some("idle"), "{key}: not yet");
-            assert_eq!(in_presence(&d, name).await, (true, false), "{key}: not yet");
-            minutes_pass(&d, key, 30);
-            // The status every version knows, here and on teammates' machines: nothing new.
-            assert_eq!(status_of(&d, name).await.as_deref(), Some("offline"), "{key}");
-            assert_eq!(in_presence(&d, name).await, (false, true), "{key}: an offline name, as any");
-            assert!(!d.inner.lock().unwrap().live.contains_key(key), "{key}");
-        }
-        // Offline as a session whose process exited is: remembered under its name from now, which is kept for it.
-        let g = d.inner.lock().unwrap();
-        let r = g.store.session_by_key("codex:t1").unwrap().unwrap();
-        assert!(r.name == held && r.kept() && util::now_ms() - r.last_seen < 60_000);
-        assert!(d.holds(&r, util::now_ms()));
-    }
-
-    fn record(rollout: &std::path::Path, kind: &str) {
-        use std::io::Write;
-        let line = serde_json::json!({"timestamp": "t", "type": "event_msg", "payload": {"type": kind}});
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(rollout).unwrap();
-        writeln!(file, "{line}").unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_codex_session_with_a_turn_running_stays_online_whatever_codex_idle_minutes_is() {
-        let d = idling(Some(30));
-        let dir = std::env::temp_dir().join(format!("reason-network-codex-idle-{}", ulid::Ulid::generate()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let rollout = dir.join("rollout.jsonl");
-        let name = d.register(Some(1), codex("t1"), GitInfo::default()).unwrap().name;
-        // Its hooks say it is busy: one tool call that runs for hours.
-        record(&rollout, "task_started");
-        d.hook(codex_hook("t1", "prompt", Some(&rollout))).await.unwrap();
-        minutes_pass(&d, "codex:t1", 5 * HOURS);
-        assert_eq!(status_of(&d, &name).await.as_deref(), Some("busy"));
-        assert_eq!(in_presence(&d, &name).await, (true, false));
-        // Its Stop hook ran and the turn goes on (a Stop that hands over mail does that): its rollout records no end.
-        d.hook(codex_hook("t1", "stop", Some(&rollout))).await.unwrap();
-        minutes_pass(&d, "codex:t1", 5 * HOURS);
-        assert_eq!(status_of(&d, &name).await.as_deref(), Some("idle"), "listed: its turn still runs");
-        assert_eq!(in_presence(&d, &name).await, (true, false));
-        // The turn ends with its Stop hook: idle that long from then, not from the Stop before.
-        record(&rollout, "task_complete");
-        d.hook(codex_hook("t1", "stop", Some(&rollout))).await.unwrap();
-        assert_eq!(status_of(&d, &name).await.as_deref(), Some("idle"), "its turn just ended");
-        minutes_pass(&d, "codex:t1", 31);
-        assert_eq!(status_of(&d, &name).await.as_deref(), Some("offline"));
-
-        // The same, and the turn that went on ends with no Stop hook (interrupted): offline once its rollout says so.
-        let aborted = dir.join("aborted.jsonl");
-        let name = d.register(Some(2), codex("t2"), GitInfo::default()).unwrap().name;
-        record(&aborted, "task_started");
-        d.hook(codex_hook("t2", "prompt", Some(&aborted))).await.unwrap();
-        d.hook(codex_hook("t2", "stop", Some(&aborted))).await.unwrap();
-        minutes_pass(&d, "codex:t2", 5 * HOURS);
-        assert_eq!(status_of(&d, &name).await.as_deref(), Some("idle"), "listed: its turn still runs");
-        record(&aborted, "turn_aborted");
-        assert_eq!(status_of(&d, &name).await.as_deref(), Some("offline"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn a_codex_session_with_unread_mail_or_mail_on_its_way_in_stays_online() {
-        let d = idling(Some(30));
-        let to = d.register(Some(1), codex("t1"), GitInfo::default()).unwrap();
-        codex_turn(&d, "t1").await;
-        join(&d, claude("s"));
-        fyi(&d, "claude-code:s", &to.address, "for your next pause").await;
-        minutes_pass(&d, "codex:t1", 5 * HOURS);
-        assert_eq!(status_of(&d, &to.name).await.as_deref(), Some("idle"), "unread mail");
-        assert_eq!(in_presence(&d, &to.name).await, (true, false));
-        // A hook takes the mail: on its way in, and unread until the hook says it showed it.
-        let shown = d.hook(HookCall { mail: true, ..codex_hook("t1", "stop", None) }).await.unwrap();
-        assert!(shown.text.unwrap().contains("for your next pause"));
-        minutes_pass(&d, "codex:t1", 5 * HOURS);
-        assert_eq!(status_of(&d, &to.name).await.as_deref(), Some("idle"), "mail in flight");
-        d.handle(1, Request::Delivered { key: "codex:t1".into(), ids: shown.ids }).await.unwrap();
-        assert_eq!(status_of(&d, &to.name).await.as_deref(), Some("offline"), "its mail is read");
-    }
-
-    #[tokio::test]
-    async fn a_codex_session_that_went_offline_idle_is_back_at_its_next_prompt_under_its_name_with_its_mail() {
-        let d = idling(Some(30));
-        let was = d.register(Some(1), codex("t1"), GitInfo::default()).unwrap();
-        codex_turn(&d, "t1").await;
-        minutes_pass(&d, "codex:t1", 31);
-        assert_eq!(status_of(&d, &was.name).await.as_deref(), Some("offline"));
-        // Meanwhile: mail for it waits under its name, and a new session in its folder doesn't get the name.
-        join(&d, claude("s"));
-        let sent = fyi(&d, "claude-code:s", &was.address, "while you were idle").await;
-        assert_eq!((sent.address.as_str(), sent.state.as_str()), (was.address.as_str(), "queued"));
-        assert!(sent.note.contains("it reaches that session when it's back"), "{}", sent.note);
-        let other = d.register(Some(2), codex("t2"), GitInfo::default()).unwrap();
-        assert_ne!(other.name, was.name);
-        // Its next prompt, in the same thread.
-        let back = d.hook(HookCall { mail: true, ..codex_hook("t1", "prompt", None) }).await.unwrap();
-        assert_eq!(back.address.as_deref(), Some(was.address.as_str()), "the name it had");
-        assert!(back.text.unwrap().contains("while you were idle"), "the mail that waited");
-        d.handle(1, Request::Delivered { key: "codex:t1".into(), ids: back.ids }).await.unwrap();
-        assert_eq!(status_of(&d, &was.name).await.as_deref(), Some("busy"));
-        assert_eq!(in_presence(&d, &was.name).await, (true, false));
-        // Its MCP server registered it once and thinks it registered still: its tools work as they did, and the
-        // session is that connection's again.
-        assert_eq!(d.inner.lock().unwrap().live["codex:t1"].conn, None);
-        let status =
-            Request::SetStatus { key: "codex:t1".into(), doing: Some("back".into()), name: None, reclaim: false };
-        d.handle(1, status).await.unwrap();
-        assert_eq!(d.inner.lock().unwrap().live["codex:t1"].conn, Some(1));
-        assert_eq!(d.inner.lock().unwrap().live["codex:t1"].name, was.name);
-        // This turn ends too: it goes offline again that long after.
-        d.hook(codex_hook("t1", "stop", None)).await.unwrap();
-        minutes_pass(&d, "codex:t1", 29);
-        assert_eq!(status_of(&d, &was.name).await.as_deref(), Some("idle"));
-        minutes_pass(&d, "codex:t1", 31);
-        assert_eq!(status_of(&d, &was.name).await.as_deref(), Some("offline"));
-    }
-
-    /// Its MCP server registers a session once. Should no hook run before it next speaks for one that went offline
-    /// idle (Codex asks to trust changed hooks again), its tools must not find the session gone.
-    #[tokio::test]
-    async fn a_codex_session_that_went_offline_idle_is_back_when_its_mcp_server_next_speaks_for_it() {
-        let d = idling(Some(30));
-        let was = d.register(Some(1), codex("t1"), GitInfo::default()).unwrap();
-        let other = d.register(Some(2), codex("t2"), GitInfo::default()).unwrap();
-        codex_turn(&d, "t1").await;
-        minutes_pass(&d, "codex:t1", 31);
-        assert_eq!(status_of(&d, &was.name).await.as_deref(), Some("offline"));
-        // Another connection that names it is not its MCP server: it stays offline, as any offline session would.
-        let status =
-            || Request::SetStatus { key: "codex:t1".into(), doing: Some("back".into()), name: None, reclaim: false };
-        let refused = d.handle(2, status()).await.unwrap_err();
-        assert!(refused.to_string().contains("not registered"), "{refused:#}");
-        assert_eq!(status_of(&d, &was.name).await.as_deref(), Some("offline"));
-        // Its own: back under its name, held by that connection, and its message goes out.
-        let send = Request::Send {
-            idempotency_key: None,
-            purpose: None,
-            from: "codex:t1".into(),
-            to: other.address.clone(),
-            body: "still here".into(),
-            reply_to: None,
-            wake: false,
-            notify: false,
-            files: Vec::new(),
-        };
-        d.handle(1, send).await.unwrap();
-        {
-            let g = d.inner.lock().unwrap();
-            let l = &g.live["codex:t1"];
-            assert_eq!(
-                (l.name.as_str(), l.conn, l.reg.tier, l.mcp_push),
-                (was.name.as_str(), Some(1), Tier::Pull, false)
-            );
-            assert_eq!(g.store.unread(&other.address).unwrap()[0].from, was.address);
-            assert!(g.idled.is_empty());
-        }
-        // No hook has said it is idle since: it stays, as a session without hooks does.
-        minutes_pass(&d, "codex:t1", 5 * HOURS);
-        assert_eq!(status_of(&d, &was.name).await.as_deref(), Some("live"));
-        // Its connection gone (the app quit) while it is offline idle: nothing of it is kept for that connection.
-        codex_turn(&d, "t1").await;
-        minutes_pass(&d, "codex:t1", 31);
-        assert_eq!(status_of(&d, &was.name).await.as_deref(), Some("offline"));
-        assert!(d.inner.lock().unwrap().idled.contains_key("codex:t1"));
-        d.drop_conn(1);
-        assert!(d.inner.lock().unwrap().idled.is_empty());
-        assert!(d.handle(1, status()).await.is_err());
-    }
-
-    /// Another connection registers a session that went offline idle (its thread opened in another Codex process):
-    /// it is that connection's, and the one that held it before can't take it back by speaking for it.
-    #[tokio::test]
-    async fn a_codex_session_another_connection_registered_since_it_went_offline_idle_stays_that_connections() {
-        let d = idling(Some(30));
-        let was = d.register(Some(1), codex("t1"), GitInfo::default()).unwrap();
-        codex_turn(&d, "t1").await;
-        minutes_pass(&d, "codex:t1", 31);
-        assert_eq!(status_of(&d, &was.name).await.as_deref(), Some("offline"));
-        assert_eq!(d.inner.lock().unwrap().idled["codex:t1"].0, 1, "connection 1 held it");
-        // Connection 2 registers it: back under its name, and nothing is kept for connection 1.
-        let now = d.register(Some(2), codex("t1"), GitInfo::default()).unwrap();
-        assert_eq!(now.name, was.name);
-        assert_eq!(d.inner.lock().unwrap().live["codex:t1"].conn, Some(2));
-        // Connection 1 speaks for it, as its MCP server would: the session stays connection 2's.
-        let status =
-            Request::SetStatus { key: "codex:t1".into(), doing: Some("back".into()), name: None, reclaim: false };
-        d.handle(1, status).await.unwrap();
-        {
-            let g = d.inner.lock().unwrap();
-            assert_eq!((g.live["codex:t1"].name.as_str(), g.live["codex:t1"].conn), (was.name.as_str(), Some(2)));
-            assert!(g.idled.is_empty());
-        }
-        // So connection 1 closing leaves it online, and connection 2 closing is what ends it.
-        d.drop_conn(1);
-        assert_eq!(d.inner.lock().unwrap().live["codex:t1"].conn, Some(2));
-        assert_eq!(in_presence(&d, &was.name).await, (true, false));
-    }
-
-    #[tokio::test]
-    async fn codex_idle_minutes_leaves_other_agents_sessions_and_codex_sessions_without_hooks_online() {
-        let d = idling(Some(30));
-        let mut names = Vec::new();
-        // Other agents' sessions, idle by their hooks for hours: with a connection, and known from hooks alone.
-        for agent in [agent::CLAUDE_CODE, "cursor", "gemini", "opencode", "grok", "copilot", "pi", "cmd"] {
-            for (id, conn) in [("held", Some(agent.len() as u64)), ("hooked", None)] {
-                let key = format!("{agent}:{id}");
-                if let Some(conn) = conn {
-                    let reg = SessionReg { agent_session_id: Some(id.into()), ..named(&key, agent, None) };
-                    d.register(Some(conn), reg, GitInfo::default()).unwrap();
-                }
-                for event in ["start", "prompt", "stop"] {
-                    d.hook(HookCall { agent: agent.into(), ..codex_hook(id, event, None) }).await.unwrap();
-                }
-                minutes_pass(&d, &key, 5 * HOURS);
-                names.push((d.inner.lock().unwrap().live[&key].name.clone(), "idle"));
-            }
-        }
-        // A Codex session whose hooks never ran (Codex hasn't been told to trust them): nothing says it is idle.
-        names.push((d.register(Some(90), codex("unhooked"), GitInfo::default()).unwrap().name, "live"));
-        minutes_pass(&d, "codex:unhooked", 5 * HOURS);
-        // The Codex session beside them goes.
-        let codex_name = d.register(Some(91), codex("t1"), GitInfo::default()).unwrap().name;
-        codex_turn(&d, "t1").await;
-        minutes_pass(&d, "codex:t1", 5 * HOURS);
-        assert_eq!(status_of(&d, &codex_name).await.as_deref(), Some("offline"));
-        for (name, status) in names {
-            assert_eq!(status_of(&d, &name).await.as_deref(), Some(status), "{name}");
-            assert_eq!(in_presence(&d, &name).await, (true, false), "{name}");
-        }
-    }
-
-    #[tokio::test]
-    async fn without_codex_idle_minutes_an_idle_codex_session_stays_online_as_before() {
-        // Unset, as in every config file there is; `0` is the same.
-        for minutes in [None, Some(0)] {
-            let d = idling(minutes);
-            let held = d.register(Some(1), codex("t1"), GitInfo::default()).unwrap().name;
-            codex_turn(&d, "t1").await;
-            codex_turn(&d, "t2").await;
-            let hooked = d.inner.lock().unwrap().live["codex:t2"].name.clone();
-            for (key, name) in [("codex:t1", &held), ("codex:t2", &hooked)] {
-                minutes_pass(&d, key, 5 * HOURS);
-                assert_eq!(status_of(&d, name).await.as_deref(), Some("idle"), "{minutes:?} {key}");
-                assert_eq!(in_presence(&d, name).await, (true, false), "{minutes:?} {key}");
-            }
-            let g = d.inner.lock().unwrap();
-            assert_eq!(g.live["codex:t1"].conn, Some(1));
-            assert!(g.idled.is_empty());
-        }
     }
 }

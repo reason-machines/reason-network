@@ -363,7 +363,7 @@ The hard part. Each session advertises a **delivery tier** so senders know when 
 | Agent | Tier | Mechanism |
 |---|---|---|
 | Claude Code | push | MCP child posts to the session's own inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`, `{"type":"user",…}` frame): delivered between tool calls, starts a turn if idle. Fallbacks: `asyncRewake` hook (documented idle wake), channels (`notifications/claude/channel`, needs a dev flag until allowlisted). |
-| Codex | push | While a turn runs (its rollout, the transcript its hooks name, records `task_started` and no end yet), however long: `PostToolUse` `additionalContext` at the next tool call, or Stop `decision:block`. If the turn ends without Stop (interrupted or failed), mail no hook took goes to `codex queue` within seconds. Otherwise (idle, or no rollout known): `codex queue --thread <id>` / app-server `turn/start` (default daemon mode). Limit: if the daemon restarts while mail waits for a running turn, and the turn then ends without Stop before any of its hooks runs, the mail waits until the next prompt. Offline (a resumed thread fires no hook until its first turn) and seen within the last day, at send time: wake mail goes to `codex queue --thread <id>` too, which starts a turn when the thread is resumed; that turn's SessionStart registers it, and the mail counts as delivered once `codex queue` takes it (if that fails, the hooks show it, and its later offline mail waits for them until its next SessionStart or a `codex queue` that works). `codex queue` and thread names use the `CODEX_HOME` the session's hooks ran with. Hooks need one-time approval in `/hooks`. |
+| Codex | push | While a turn runs (its rollout, the transcript its hooks name, records `task_started` and no end yet), however long: `PostToolUse` `additionalContext` at the next tool call, or Stop `decision:block`. If the turn ends without Stop (interrupted or failed), mail no hook took goes to `codex queue` within seconds. The directory follows the same record: a session its hooks left busy shows idle once every rollout they named (its own, and its subagents', whose hooks run as its own) records a turn's end after the last of them. Otherwise (idle, or no rollout known): `codex queue --thread <id>` / app-server `turn/start` (default daemon mode). Limit: if the daemon restarts while mail waits for a running turn, and the turn then ends without Stop before any of its hooks runs, the mail waits until the next prompt. Offline (a resumed thread fires no hook until its first turn) and seen within the last day, at send time: wake mail goes to `codex queue --thread <id>` too, which starts a turn when the thread is resumed; that turn's SessionStart registers it, and the mail counts as delivered once `codex queue` takes it (if that fails, the hooks show it, and its later offline mail waits for them until its next SessionStart or a `codex queue` that works). `codex queue` and thread names use the `CODEX_HOME` the session's hooks ran with. Hooks need one-time approval in `/hooks`. |
 | opencode | push | Plugin (one file for 1.x and 2.x): `client.session.promptAsync` (1.x), `ctx.session.prompt` (2.x, where busy/idle come from `session.execution.*` events). |
 | pi | push | Extension (`~/.pi/agent/extensions/reason-network.ts`): registers the MCP server per session (`deferred`, with `REASON_NETWORK_SESSION`), `sendUserMessage` (`deliverAs: "steer"` mid-run, a new turn when idle), busy/idle from `agent_start`/`agent_settled`, the session name as `doing`. |
 | Hermes | pull by default; optional push | Native profile plugin over `reason-network bridge`. Explicit wake uses Hermes's permission-checked input queue and captured conversation route. Requires the companion, unreleased Hermes session APIs; see [setup and delivery](integrations/hermes/README.md). Queue acceptance acknowledges delivery, without claiming model completion; rejection leaves mail unread. |
@@ -401,7 +401,13 @@ Gotcha: Cursor, Copilot CLI and Devin load **Claude Code's** hooks from `~/.clau
 Four tools, none of which an agent has to call unless it wants to message someone:
 
 - `list_team(filter?, all?)`: the directory, grouped by person then machine. One line per session: name,
-  agent, status and for how long, repo@branch, `doing`, tier. Marks `← you`.
+  agent, status and for how long, repo@branch, `doing`, tier. Marks `← you`. A computer's sessions that have been idle
+  for over 2 hours, or up for over a day without saying whether they are busy (a chat that finished before the daemon
+  last restarted), share one line that names them when there is more than one:
+  `+ 3 idle for over 2h (still reachable; all=true shows them): api-codex, docs-codex, site-codex`. They are
+  registered and messaged as before; only the list is shorter. Never folded: a busy or offline session, the caller's
+  own, one with unread mail. A `filter` or `all` gives every session its row, as `who <filter>` and `who --all` do;
+  `who --json` is unchanged. The fold is in what is shown (`render::directory`), not in the daemon or what peers send.
 - `send_message(to, message, reply_to?, notify?, files?)`: `files` are paths of small text files in the session's own
   folder to carry (see Files above). Returns per-recipient state (`delivered` / `queued` /
   `held`) and tier, e.g. "queued: alice/web-cursor is idle and turn-only, it sees this when alice next
@@ -557,7 +563,6 @@ Or paste the invite line into any agent.
 | `auto_update` | `true` | install new releases when they come out (checked every few hours) |
 | `reason` | `false` | list your live Reason sessions (set by `reason-network setup`) |
 | `debug_log` | `false` | write the networking library's events to `debug.log`, on this computer only (read when the daemon starts) |
-| `codex_idle_minutes` | none | take an idle Codex session offline this many minutes after its last turn ended, e.g. `30` (read when the daemon starts; see below) |
 | `inbound` | accept | see above |
 | `folders` | none | folders whose sessions are never shared, e.g. `"~/personal" = "off"` (`reason-network folder <path> off`, `on` undoes it) |
 
@@ -569,19 +574,6 @@ it off by its id, and while one of them is mid-turn (until its turn ends, at mos
 tool call), every call of that agent that names no session, from folders that are on too, is refused with "try again
 in a few minutes", never handed another session's identity. Known limit: a session of such an agent whose hooks don't
 run (Codex before `/hooks` trusts them) is judged by the MCP process's folder.
-
-The Codex app keeps its MCP server's connection open for as long as the app runs, and a session whose agent holds a
-connection stays online, so a chat that is done for now stays listed. With `codex_idle_minutes` set, a Codex session
-goes offline once it has been idle that long: since its last hook, or since it was found idle if that was later. Nothing
-in Codex is touched, and nothing changes for other agents' sessions. Offline is what it is for any session: the name and
-its mail are kept by the same rules, and wake mail for a thread seen within the last day goes into it with `codex
-queue`. Its next hook (its next prompt in that thread) registers it again under its name, with the mail that waited, and
-its MCP server's next call for it makes it that connection's again. A session with unread mail stays online (mail on its
-way in is unread until its handoff is confirmed), and so does one whose rollout records a turn that still runs, whatever
-its hooks said last. Known limits: a session whose hooks never ran is never idle, so it stays; and after a daemon
-restart a session the app's MCP server registers again stays until its next turn ends, since nothing says yet that it is
-idle. Left out (or `0`), nothing changes: a session goes offline when its connection closes, or without one when its
-process exits or six hours after its last hook.
 
 ## Troubleshooting
 

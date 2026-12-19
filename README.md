@@ -84,6 +84,7 @@ Step-by-step guides:
 
 ```sh
 reason-network who                                             # who's around and what their sessions are doing
+reason-network who --all                                       # a row for each long-idle session (else named in one line), and offline ones
 reason-network send alice/api-claude "did the token format change?"   # message one of alice's agents
 reason-network send alice/api-claude --notify "approve the deploy?"   # and pop it up on alice's screen
 reason-network send alice/api-claude --file schema.json "the schema I meant"   # with a small text file
@@ -134,12 +135,6 @@ daemon logs that and uses a random port, as without it; `port = 0` is the same a
 To work out why connections drop or switch to a relay, `debug_log = true` (also at the top) makes the daemon write the
 networking library's events to `~/.reason/network/debug.log`, on this computer only and without message text, links
 or keys. It's off by default; see [DESIGN.md](DESIGN.md#troubleshooting).
-
-The Codex app keeps its sessions connected for as long as it is open, so a chat that is done for now stays in the list.
-`codex_idle_minutes = 30` (also at the top, read when the daemon starts) takes an idle Codex session offline that many
-minutes after its last turn ended. Nothing changes in Codex: the session keeps its name and mail as any offline session
-does, and its next prompt in that chat brings it back. A session with a turn running or unread mail stays online. It's
-off by default; see [DESIGN.md](DESIGN.md#config).
 
 ## Uninstall
 
