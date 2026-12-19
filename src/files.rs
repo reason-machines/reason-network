@@ -25,7 +25,7 @@ pub const FEATURE: &str = "files";
 pub const KEEP_MS: i64 = 86_400_000;
 pub const KEEP_UNREAD_MS: i64 = 7 * 86_400_000;
 /// The most this machine keeps of teammates' files (saved, and held for approval), and takes from one person in an
-/// hour. Past either, a teammate's machine is asked to retry later.
+/// hour, their messages' text counted too. Past either, a teammate's machine is asked to retry later.
 pub const QUOTA_TOTAL: usize = 100 * 1024 * 1024;
 pub const QUOTA_SENDER_HOUR: usize = 20 * 1024 * 1024;
 /// And keeps at most this much from one person, so no teammate can take all of it.
@@ -260,13 +260,9 @@ fn reserved(name: &str) -> bool {
 /// Zero-width, direction, tag and other invisible characters (and line separators), which could make a name read as
 /// another.
 fn invisible(c: char) -> bool {
-    matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{3164}' | '\u{FEFF}')
-        || matches!(c, '\u{FFA0}' | '\u{2028}' | '\u{2029}')
-        || ('\u{200B}'..='\u{200F}').contains(&c)
-        || ('\u{202A}'..='\u{202E}').contains(&c)
-        || ('\u{2060}'..='\u{206F}').contains(&c)
+    crate::util::hidden(c)
+        || matches!(c, '\u{34F}' | '\u{180E}' | '\u{2028}' | '\u{2029}' | '\u{200C}' | '\u{200D}')
         || ('\u{FE00}'..='\u{FE0F}').contains(&c)
-        || ('\u{E0000}'..='\u{E007F}').contains(&c)
 }
 
 /// `name` with `suffix` (such as `-2`) before its extension, cut to [`MAX_NAME`] characters and [`MAX_NAME_BYTES`]
@@ -396,18 +392,21 @@ pub fn located(dir: &Path, files: &[Attachment]) -> Vec<Attachment> {
         .collect()
 }
 
-/// What each teammate sent in files in the last hour, against [`QUOTA_SENDER_HOUR`] and [`QUOTA_TOTAL`].
+/// What each teammate sent in text and files in the last hour, against [`QUOTA_SENDER_HOUR`] and [`QUOTA_TOTAL`].
 #[derive(Default)]
 pub struct Quota {
     recent: HashMap<String, VecDeque<(Instant, usize)>>,
 }
 
 impl Quota {
-    /// Takes `bytes` of files from `sender`, with `kept` bytes of teammates' files on this machine already (`from_sender`
-    /// of them that person's), or says why not (a teammate's machine retries later).
-    pub fn admit(
+    /// Whether a message of `text` bytes with `bytes` of files from `sender` may be taken, with `kept` bytes of teammates'
+    /// files on this machine already (`from_sender` of them that person's), or why not (a teammate's machine retries
+    /// later). Text counts toward the hour only: files that wait to be read here don't hold up a message without any.
+    /// Nothing is counted until `record`, once the message is stored.
+    pub fn check(
         &mut self,
         sender: &str,
+        text: usize,
         bytes: usize,
         kept: usize,
         from_sender: usize,
@@ -429,10 +428,31 @@ impl Quota {
         while q.front().is_some_and(|(at, _)| now.duration_since(*at) > Duration::from_secs(3600)) {
             q.pop_front();
         }
-        if q.iter().map(|(_, b)| b).sum::<usize>() + bytes > QUOTA_SENDER_HOUR {
-            return Err(format!("it takes {} MB of files an hour from {sender} at most", QUOTA_SENDER_HOUR >> 20));
+        if q.iter().map(|(_, b)| b).sum::<usize>() + text + bytes > QUOTA_SENDER_HOUR {
+            let of_files = if bytes > 0 { " of files" } else { "" };
+            return Err(format!("it takes {} MB{of_files} an hour from {sender} at most", QUOTA_SENDER_HOUR >> 20));
         }
-        q.push_back((now, bytes));
+        Ok(())
+    }
+
+    /// Counts `bytes` (text and files) stored from `sender` towards the hourly quota.
+    pub fn record(&mut self, sender: &str, bytes: usize, now: Instant) {
+        self.recent.entry(sender.to_string()).or_default().push_back((now, bytes));
+    }
+
+    /// `check`, then `record` if it may be taken.
+    #[cfg(test)]
+    pub fn admit(
+        &mut self,
+        sender: &str,
+        text: usize,
+        bytes: usize,
+        kept: usize,
+        from_sender: usize,
+        now: Instant,
+    ) -> Result<(), String> {
+        self.check(sender, text, bytes, kept, from_sender, now)?;
+        self.record(sender, text + bytes, now);
         Ok(())
     }
 }
@@ -852,18 +872,22 @@ mod tests {
         let mut q = Quota::default();
         let t = Instant::now();
         let mb = 1 << 20;
-        assert!(q.admit("bob", 15 * mb, 0, 0, t).is_ok());
-        let e = q.admit("bob", 6 * mb, 15 * mb, 15 * mb, t).unwrap_err();
+        assert!(q.admit("bob", 0, 15 * mb, 0, 0, t).is_ok());
+        let e = q.admit("bob", 0, 6 * mb, 15 * mb, 15 * mb, t).unwrap_err();
         assert!(e.contains("20 MB of files an hour from bob"), "{e}");
         // Another teammate has their own hour; an hour later bob has his again.
-        assert!(q.admit("alice", 6 * mb, 15 * mb, 0, t).is_ok());
-        assert!(q.admit("bob", 6 * mb, 21 * mb, 15 * mb, t + Duration::from_secs(3601)).is_ok());
-        let e = q.admit("carol", mb, QUOTA_TOTAL, 0, t).unwrap_err();
+        assert!(q.admit("alice", 0, 6 * mb, 15 * mb, 0, t).is_ok());
+        assert!(q.admit("bob", 0, 6 * mb, 21 * mb, 15 * mb, t + Duration::from_secs(3601)).is_ok());
+        let e = q.admit("carol", 0, mb, QUOTA_TOTAL, 0, t).unwrap_err();
         assert!(e.contains("100 MB of teammates' files at most"), "{e}");
         // Nor does one teammate keep more than 25 MB of it, however slowly sent.
-        let e = q.admit("bob", 5 * mb, 21 * mb, 21 * mb, t + Duration::from_secs(7300)).unwrap_err();
+        let e = q.admit("bob", 0, 5 * mb, 21 * mb, 21 * mb, t + Duration::from_secs(7300)).unwrap_err();
         assert!(e.contains("25 MB of files from bob at most"), "{e}");
-        assert!(q.admit("dave", 5 * mb, 21 * mb, 0, t + Duration::from_secs(7300)).is_ok());
+        assert!(q.admit("dave", 0, 5 * mb, 21 * mb, 0, t + Duration::from_secs(7300)).is_ok());
+        // A message's text counts toward its sender's hour, and is taken however many files wait to be read here.
+        assert!(q.admit("erin", 15 * mb, 5 * mb, 0, 0, t).is_ok());
+        assert!(q.admit("erin", 1, 0, 0, 0, t).unwrap_err().contains("20 MB an hour from erin"));
+        assert!(q.admit("frank", mb, 0, QUOTA_TOTAL, QUOTA_SENDER_KEPT, t).is_ok());
     }
 
     #[test]

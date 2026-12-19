@@ -1,5 +1,5 @@
 //! The local API between the daemon and its clients (`reason network mcp`, the CLI, hooks): one JSON object per line
-//! over `~/.Reason Network/Reason Network.sock`. Requests carry an `id` and get a [`Reply`] with the same id; a connection that
+//! over `~/.reason/network/network.sock`. Requests carry an `id` and get a [`Reply`] with the same id; a connection that
 //! registered sessions also receives [`Event`]s for them.
 
 use serde::{Deserialize, Serialize};
@@ -230,7 +230,7 @@ pub enum Request {
     },
     /// Local delivery health, without message contents.
     Diagnostics,
-    /// Delivery progress for this session's own outgoing messages; never returns their bodies.
+    /// Delivery progress for messages sent from this machine, by any of its sessions; never returns their bodies.
     DeliveryStatus {
         from: String,
         ids: Vec<String>,
@@ -395,6 +395,13 @@ pub struct Message {
     pub files: Vec<Attachment>,
 }
 
+impl Message {
+    /// Whether its id is one an engine makes: a ULID, as written (one id, in one case).
+    pub fn has_id(&self) -> bool {
+        ulid::Ulid::from_string(&self.id).is_ok_and(|u| u.to_string() == self.id)
+    }
+}
+
 /// A small text file carried in a message.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
@@ -554,7 +561,8 @@ pub struct SendResult {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Recipient {
     pub address: String,
-    /// `pushed`, `queued` or `inbox`.
+    /// What became of it: `delivered`, `pushed`, `queued`, `held`, `retry`, `refused` or `accepted`, and
+    /// `notified` or `not notified` for a pop-up to the person.
     pub state: String,
     pub note: String,
     /// Why it was refused, where this machine has a code for it: `loop_guard` ([`LOOP_GUARD`]). A daemon before this
