@@ -196,11 +196,12 @@ mod mac {
         menu
     }
 
-    /// A session's line. What it is doing comes right after its name, before anything long, and with how long it has
-    /// been so from a minute on: the menu is rebuilt for that once a minute.
+    /// A session's line: its name, then what it is doing, worded as `who` does, with how long it has been so from a
+    /// minute on (the menu is rebuilt for that once a minute).
     fn line(s: &SessionInfo, now: i64) -> String {
         let status = match s.since {
             Some(t) if now - t >= 60_000 => render::status(s, now),
+            _ if s.status == "live" => "up".into(),
             _ => s.status.clone(),
         };
         let place = match (&s.repo, &s.branch) {
@@ -297,8 +298,11 @@ mod mac {
             assert_eq!(line(&s, 180_000), "api · busy 3m · codex · /w/api");
             (s.repo, s.branch, s.status) = (Some("acme/api".into()), Some("main".into()), "idle".into());
             assert_eq!(line(&s, 2 * 3_600_000), "api · idle 2h · codex · acme/api@main");
+            s.status = "live".into();
+            assert_eq!(line(&s, 59_000), "api · up · codex · acme/api@main");
+            assert_eq!(line(&s, 180_000), "api · up 3m · codex · acme/api@main");
             s.since = None;
-            assert_eq!(line(&s, 180_000), "api · idle · codex · acme/api@main");
+            assert_eq!(line(&s, 180_000), "api · up · codex · acme/api@main");
         }
     }
 }
