@@ -316,6 +316,7 @@ mod tests {
         assert_eq!(of(&source("none")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
     #[test]
     fn a_codex_title_is_found_when_the_tail_starts_inside_a_character() {
         let dir = std::env::temp_dir().join(format!("reason-network-doing-codex-tail-{}", std::process::id()));
@@ -323,7 +324,7 @@ mod tests {
         let mut index = "é".repeat(600_000);
         let mut entry = serde_json::json!({ "id": "thread-1", "thread_name": "Fix the login" }).to_string();
         // An odd entry length puts the 1 MiB mark on the second byte of an "é".
-        if entry.len() % 2 == 0 {
+        if entry.len().is_multiple_of(2) {
             entry.push(' ');
         }
         index.push_str(&format!("\n{entry}\n"));
