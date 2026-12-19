@@ -325,7 +325,7 @@ run(lena, "listen", "--as", "notes", "--wait", "0")
 # The other machine hears of a session that just registered a moment later; until then a send to it is refused.
 for _ in range(50):
     _, out = run(lou, "send", "lena/notes", "hello across a team with a long name")
-    if "no session called" not in out:
+    if "no session called 'lena/notes'" not in out:
         break
     time.sleep(0.1)
 _, out = run(lena, "listen", "--as", "notes", "--wait", "30")
