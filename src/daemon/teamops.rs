@@ -502,8 +502,10 @@ impl Daemon {
         let (state, made) = {
             let mut g = self.inner.lock().unwrap();
             let team = g.team.as_mut().ok_or_else(|| anyhow!("not in a team yet: run `{CLI}`"))?;
-            // A link whose maker has left the team no longer lets anyone in, so it's replaced too.
-            let made = new || !team.link_usable();
+            // A link whose maker has left the team no longer lets anyone in, so it's replaced too. A damaged one is
+            // not: that is said below.
+            let damaged = team.link_secret().is_some_and(|s| !team::fits_a_link(s));
+            let made = new || !damaged && !team.link_usable();
             if made {
                 team.new_link(&self.key);
             }
