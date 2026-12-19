@@ -202,7 +202,10 @@ impl Daemon {
                     doing: None,
                     since: now,
                     status: None,
-                    last_hook: None,
+                    // Without a connection, only its hooks (or Reason) vouch for it, and one just did. Set here and not
+                    // once the caller has the lock again: anything that prunes in between would drop the session, and
+                    // lose that first hook.
+                    last_hook: conn.is_none().then_some(now),
                     busy_turns: Vec::new(),
                     push_failed: false,
                     transcript: None,
@@ -1065,6 +1068,24 @@ mod tests {
             files: Vec::new(),
         };
         d.inner.lock().unwrap().store.insert(&mut m, false).unwrap();
+    }
+
+    /// A hook registers its session, and takes the lock again to note what the hook said. Whatever prunes in between (a
+    /// `who`, a send) must leave the session there.
+    #[test]
+    fn a_session_its_first_hook_just_registered_is_not_pruned_before_the_hook_is_noted() {
+        let d = super::super::test_daemon(Default::default());
+        d.register_quiet(None, named("codex:a", "codex", None), GitInfo::default()).unwrap();
+        d.register_quiet(Some(1), named("codex:b", "codex", None), GitInfo::default()).unwrap();
+        let mut g = d.inner.lock().unwrap();
+        d.prune(&mut g);
+        assert!(g.live.contains_key("codex:a"));
+        // One that has a connection is vouched for by that, not by a hook it never ran.
+        assert!(g.live["codex:b"].last_hook.is_none());
+        // A hook-only session still goes once its hooks have been quiet too long.
+        g.live.get_mut("codex:a").unwrap().last_hook = Some(util::now_ms() - HOOK_TTL_MS - 1);
+        d.prune(&mut g);
+        assert!(!g.live.contains_key("codex:a"));
     }
 
     #[test]
