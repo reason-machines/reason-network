@@ -538,6 +538,17 @@ starts = open(os.path.join(env["REASON_NETWORK_HOME"], "daemon.log")).read().cou
 check("…and doesn't race to start daemons", starts <= 3, f"{starts} duplicate starts")
 mcp.kill()
 
+# Removing what was never set up makes no files. Only these variables: setup writes to every agent it finds, and some
+# name their own home (GROK_HOME, …), so nothing of whoever runs the test may reach it.
+bare = os.path.join(D, "bare-home")
+for agent_dir in (".codex", ".grok", ".cursor"):
+    os.makedirs(os.path.join(bare, agent_dir))
+bare_env = dict(HOME=bare, USERPROFILE=bare, PATH="/usr/bin:/bin", REASON_NETWORK_HOME=os.path.join(D, "bare-network"),
+                REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+r = subprocess.run([BIN, "setup", "--remove", "--no-service"], env=bare_env, capture_output=True, text=True, timeout=30)
+made = [os.path.join(d, f) for a in (".codex", ".grok", ".cursor") for d, _, fs in os.walk(os.path.join(bare, a)) for f in fs]
+check("setup --remove makes no config for agents that were never wired", r.returncode == 0 and not made, f"{made} {r.stdout}{r.stderr}")
+
 # The daemon being down never breaks the agent.
 run("stop")
 bad = dict(env, REASON_NETWORK_HOME="/nonexistent/dir/that/cannot/exist")
