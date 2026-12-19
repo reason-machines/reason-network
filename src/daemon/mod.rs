@@ -548,7 +548,7 @@ impl Daemon {
             Request::Hook(h) => json!(self.hook(h).await?),
             Request::Attach { agent, cwd } => {
                 let key = self.attach(&agent, &cwd)?;
-                self.mark_found(conn, key.as_deref())?;
+                self.mark_attached(conn, key.as_deref())?;
                 json!(key)
             }
             Request::Unlisted { pid } => {

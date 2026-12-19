@@ -1469,6 +1469,74 @@ mod tests {
         assert_eq!((unlisted("codex:before"), unlisted("codex:after"), unlisted("codex:other")), (true, true, false));
     }
 
+    /// A server whose client names no session takes its agent's only busy one, which may be another server's. One
+    /// without the flag that finds a session a connected `mcp --no-register` server holds must not list it.
+    #[tokio::test]
+    async fn a_server_without_the_flag_leaves_unlisted_what_a_connected_no_register_server_holds() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let reg = |key: &str, pid: Option<u32>| SessionReg {
+            key: key.into(),
+            agent: "codex".into(),
+            cwd: "/work/nightly".into(),
+            agent_session_id: None,
+            pid,
+            tier: Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        let unlisted = |key: &str| d.inner.lock().unwrap().live[key].unlisted;
+        // Connection 1 is a `mcp --no-register` server's, serving agent process 7, whose hooks made `task` known.
+        // Connection 2 is a `mcp --no-register` server's that registered `own` itself. Connection 3 has no flag.
+        d.unlist(1, Some(7)).unwrap();
+        d.register(None, reg("codex:task", Some(7)), GitInfo::default()).unwrap();
+        d.unlist(2, None).unwrap();
+        d.register(Some(2), reg("codex:own", None), GitInfo::default()).unwrap();
+        assert!(unlisted("codex:task") && unlisted("codex:own"));
+        d.mark_attached(3, Some("codex:task")).unwrap();
+        d.mark_attached(3, Some("codex:own")).unwrap();
+        assert_eq!((unlisted("codex:task"), unlisted("codex:own")), (true, true));
+        // Once that server has gone, one without the flag that finds the session lists it, as before.
+        d.drop_conn(1);
+        d.mark_attached(3, Some("codex:task")).unwrap();
+        assert!(!unlisted("codex:task"));
+        // The other way: a `mcp --no-register` server (connection 4, serving process 9) that finds another agent
+        // process's session leaves it listed. Its own process's, or one whose process isn't known, it unlists.
+        d.unlist(4, Some(9)).unwrap();
+        d.register(None, reg("codex:desk", Some(8)), GitInfo::default()).unwrap();
+        d.register(None, reg("codex:anon", None), GitInfo::default()).unwrap();
+        for key in ["codex:desk", "codex:task", "codex:anon"] {
+            d.mark_attached(4, Some(key)).unwrap();
+        }
+        assert_eq!((unlisted("codex:desk"), unlisted("codex:task"), unlisted("codex:anon")), (false, false, true));
+        // A session the client names is its own, whatever process its hooks ran from.
+        d.mark_found(4, Some("codex:task")).unwrap();
+        assert!(unlisted("codex:task"));
+        d.unlist(5, Some(8)).unwrap();
+        assert!(unlisted("codex:desk"));
+    }
+
+    /// A `mcp --no-register` server that has hung up before the daemon reads what it said.
+    #[test]
+    fn a_no_register_server_that_has_gone_leaves_nothing_behind() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        // Connection 1 was handed out and has hung up since.
+        d.inner.lock().unwrap().next_conn = 1;
+        d.unlist(1, Some(7)).unwrap();
+        assert!(d.inner.lock().unwrap().unlisted_conns.is_empty());
+        let hooked = SessionReg {
+            key: "codex:next".into(),
+            agent: "codex".into(),
+            cwd: "/work/web".into(),
+            agent_session_id: None,
+            pid: Some(7),
+            tier: Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        d.register(None, hooked, GitInfo::default()).unwrap();
+        assert!(!d.inner.lock().unwrap().live["codex:next"].unlisted);
+    }
+
     #[test]
     fn presence_leaves_out_sessions_in_a_folder_that_is_off() {
         let cfg = crate::config::Config {

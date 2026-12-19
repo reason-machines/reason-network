@@ -179,17 +179,7 @@ impl Link {
         {
             return Ok(c.clone());
         }
-        let c = self.spawn_io(connect_or_start(self.start).await?);
-        // First, so nothing is registered with a daemon that would list it: one from before the flag refuses this.
-        let unlisted = self.unlisted.as_ref().map(|served| *served.lock().unwrap());
-        if let Some(pid) = unlisted
-            && let Err(e) = self.raw(&c, &Request::Unlisted { pid }).await
-        {
-            if e.to_string().starts_with("bad request") {
-                bail!("the network daemon running is older than `mcp --no-register`: update it and start this again");
-            }
-            return Err(e);
-        }
+        let c = self.open(connect_or_start(self.start).await?).await?;
         let regs: Vec<SessionReg> = self.regs.lock().unwrap().values().cloned().collect();
         for reg in regs {
             if let Err(e) = self.raw(&c, &Request::Register { session: reg.clone() }).await {
@@ -204,7 +194,26 @@ impl Link {
         Ok(c)
     }
 
-    fn spawn_io(self: &Arc<Self>, stream: ipc::Stream) -> Conn {
+    /// A connection over `stream`. With `mcp --no-register`, one that has said so first, so nothing is registered with
+    /// a daemon that would list it: one from before the flag refuses this, and the connection is closed again (each
+    /// later call tries anew, and must not leave one more open).
+    async fn open(self: &Arc<Self>, stream: ipc::Stream) -> Result<Conn> {
+        let (c, reader) = self.spawn_io(stream);
+        let unlisted = self.unlisted.as_ref().map(|served| *served.lock().unwrap());
+        if let Some(pid) = unlisted
+            && let Err(e) = self.raw(&c, &Request::Unlisted { pid }).await
+        {
+            reader.abort();
+            if e.to_string().starts_with("bad request") {
+                bail!("the network daemon running is older than `mcp --no-register`: update it and start this again");
+            }
+            return Err(e);
+        }
+        Ok(c)
+    }
+
+    /// The connection, and the task that reads it: aborted, it hangs up.
+    fn spawn_io(self: &Arc<Self>, stream: ipc::Stream) -> (Conn, tokio::task::AbortHandle) {
         let (rd, mut wr) = tokio::io::split(stream);
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let conn = Conn {
@@ -224,7 +233,7 @@ impl Link {
         let (reader, alive, events, link) =
             (conn.clone(), conn.alive.clone(), self.events.clone(), Arc::downgrade(self));
         let pending = conn.pending.clone();
-        tokio::spawn(async move {
+        let reading = tokio::spawn(async move {
             let mut lines = BufReader::new(rd).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 reader.dispatch(&line, events.as_ref());
@@ -235,7 +244,7 @@ impl Link {
                 tokio::spawn(reconnect(link));
             }
         });
-        conn
+        (conn, reading.abort_handle())
     }
 }
 
@@ -424,6 +433,29 @@ mod tests {
         let id = serde_json::from_str::<Value>(&line).unwrap()["id"].as_u64().unwrap();
         conn.dispatch(&serde_json::to_string(&Reply::ok(id, serde_json::json!(7))).unwrap(), None);
         assert_eq!(call.await.unwrap().unwrap(), serde_json::json!(7));
+    }
+
+    /// What 0.12.18 does with `mcp --no-register`: it can't read `Unlisted`. Each call of the server then connects
+    /// again, so the connection it was refused on must not stay open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connection_an_older_daemon_refuses_no_register_on_is_closed() {
+        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        let daemon = tokio::spawn(async move {
+            let (rd, mut wr) = tokio::io::split(theirs);
+            let mut lines = BufReader::new(rd).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let id = serde_json::from_str::<Value>(&line).unwrap()["id"].as_u64().unwrap();
+            let no = format!("{{\"id\":{id},\"ok\":false,\"error\":\"bad request: unknown variant `unlisted`\"}}\n");
+            wr.write_all(no.as_bytes()).await.unwrap();
+            // The client's end hanging up.
+            lines.next_line().await
+        });
+        let (events, _pushed) = mpsc::unbounded_channel();
+        let Err(e) = Link::unlisted(events).open(ours).await else { panic!("an older daemon took it") };
+        assert!(e.to_string().contains("older than `mcp --no-register`"), "{e}");
+        let closed = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+        assert!(matches!(closed, Ok(Ok(Ok(None)))), "left open: {closed:?}");
     }
 
     #[test]

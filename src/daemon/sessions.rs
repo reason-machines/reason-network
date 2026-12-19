@@ -808,6 +808,23 @@ impl Daemon {
         Ok(())
     }
 
+    /// As [`Self::mark_found`], for what `Attach` found: its agent's only busy session, as the client named none, so it
+    /// may be another server's. One of another agent process than a `mcp --no-register` server serves stays listed, and
+    /// one a connected `mcp --no-register` server holds (its own, or its agent's process's) stays unlisted.
+    pub(super) fn mark_attached(&self, conn: u64, key: Option<&str>) -> Result<()> {
+        let g = self.inner.lock().unwrap();
+        let held = |l: &Live| {
+            l.conn.is_some_and(|c| g.unlisted_conns.contains_key(&c))
+                || l.reg.pid.is_some_and(|p| g.unlisted_conns.values().any(|served| *served == Some(p)))
+        };
+        let others = key.and_then(|key| g.live.get(key)).is_some_and(|l| match g.unlisted_conns.get(&conn) {
+            Some(served) => served.zip(l.reg.pid).is_some_and(|(ours, its)| ours != its),
+            None => held(l),
+        });
+        drop(g);
+        if others { Ok(()) } else { self.mark_found(conn, key) }
+    }
+
     pub(super) fn drop_conn(&self, conn: u64) {
         let now = util::now_ms();
         let mut g = self.inner.lock().unwrap();

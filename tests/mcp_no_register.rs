@@ -287,6 +287,25 @@ fn a_session_a_server_finds_is_listed_as_that_server_says() {
     assert_eq!(directory(&home.0), ["alice/role", "alice/task-codex"]);
 }
 
+/// A server whose client names no session takes its agent's only busy one, wherever it is: one without the flag, in
+/// another folder, must not list the session a `--no-register` server that is still connected unlisted.
+#[test]
+fn a_server_without_the_flag_does_not_list_a_connected_no_register_servers_session() {
+    let (home, folder) = team("held");
+    codex_hook(&home.0, &folder, "user-prompt-submit", "once");
+    let mut mcp = Mcp::start(&home.0, &folder, &["--no-register"], &[]);
+    mcp.call(2, "list_team", json!({}));
+    assert_eq!(directory(&home.0), ["alice/role"]);
+    let elsewhere = home.0.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let mut other = Mcp::start(&home.0, &elsewhere, &[], &[]);
+    other.call(2, "list_team", json!({}));
+    assert_eq!(directory(&home.0), ["alice/role"]);
+    // And through the task's own next call.
+    mcp.call(3, "list_team", json!({}));
+    assert_eq!(directory(&home.0), ["alice/role"]);
+}
+
 /// Claude Code set up with Reason Network: the daemon lists every session in Claude Code's registry. Not the one whose
 /// MCP server runs with `--no-register`, which is where a scheduled task's numbered session came from.
 #[test]
