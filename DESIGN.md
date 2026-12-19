@@ -360,8 +360,10 @@ process is in now, so a message that lands after `/clear` arrived all the same. 
 daemon keeps the push in flight (90 s) is not confirmed: the mail is unread again, as after a push with no inbox, and
 is pushed when the session next registers. Where nothing says this Claude Code writes such entries (no transcript yet,
 or none of its transcripts has one: an older Claude Code), or the pushed text names no id (an approval alone), the
-write is the delivery, as it was. The daemon's own post into a session without a server (above) is still read on the
-write.
+write is the delivery, as it was. So the first push into a new conversation still counts as delivered on the write when
+its server has seen no such entry before: the transcript is not there yet, or has none. From the first entry on, in
+that conversation or a later one of the same process, a push is looked for. The daemon's own post into a session
+without a server (above) is still read on the write.
 
 ## Getting messages into agents
 

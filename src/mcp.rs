@@ -419,7 +419,7 @@ impl ReasonNetworkMcp {
             self.hooks_linked.store(id.is_some(), Ordering::Relaxed);
         }
         let key = match &id {
-            Some(id) => format!("{agent}:{id}"),
+            Some(id) => conversation_key(agent, id),
             None => format!("proc:{}", std::process::id()),
         };
         let tier = if self.pushed(agent) { Tier::Push } else { Tier::Pull };
@@ -531,9 +531,21 @@ const LOOK: Look = Look { every: Duration::from_millis(250), within: Duration::f
 /// The transcripts a push into session `key` can turn up in: the conversation it registered with, and the one its
 /// Claude Code process is in now (after `/clear` that is another, and the message arrived all the same).
 fn transcripts_of(key: &str) -> Vec<PathBuf> {
+    let now = agent::env_session_id(agent::CLAUDE_CODE);
+    conversations_of(key, now).iter().filter_map(|id| crate::doing::claude_transcript(id)).collect()
+}
+
+/// The key of the session an agent's conversation `id` is: what [`conversations_of`] reads the conversation back from.
+fn conversation_key(agent: &str, id: &str) -> String {
+    format!("{agent}:{id}")
+}
+
+/// The conversations of [`transcripts_of`]: the one session `key` names ([`conversation_key`]), and `now`, the one its
+/// process is in, where that is another.
+fn conversations_of(key: &str, now: Option<String>) -> Vec<String> {
     let registered = key.strip_prefix(agent::CLAUDE_CODE).and_then(|k| k.strip_prefix(':')).map(str::to_string);
-    let now = agent::env_session_id(agent::CLAUDE_CODE).filter(|id| Some(id) != registered.as_ref());
-    [registered, now].into_iter().flatten().filter_map(|id| crate::doing::claude_transcript(&id)).collect()
+    let now = now.filter(|id| Some(id) != registered.as_ref());
+    [registered, now].into_iter().flatten().collect()
 }
 
 /// Whether Claude Code's transcript can show `id` arriving with `text`: the text names it (an approval's frame names no
@@ -681,9 +693,16 @@ mod tests {
         sent: tokio::sync::mpsc::UnboundedReceiver<String>,
         answer: Box<dyn Fn(&str) + Send>,
         records: std::sync::Arc<std::sync::Mutex<crate::claude::Records>>,
+        /// How long a push is looked for: [`PATIENT`], unless the test waits for the look to give up.
+        look: super::Look,
     }
 
-    /// Long enough that a slow machine still writes its entry within it; short enough to wait out in a test.
+    /// For a test whose entry turns up: however slow the machine, it is written within this, and a test that passes
+    /// never waits it out.
+    const PATIENT: super::Look =
+        super::Look { every: std::time::Duration::from_millis(10), within: std::time::Duration::from_secs(60) };
+
+    /// For a test that waits for the look to give up: short enough to wait out.
     const QUICK: super::Look =
         super::Look { every: std::time::Duration::from_millis(10), within: std::time::Duration::from_millis(1500) };
 
@@ -693,7 +712,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let (link, sent, answer) = crate::client::Link::fake().await;
-            Pushing { dir, link, sent, answer: Box::new(answer), records: Default::default() }
+            Pushing { dir, link, sent, answer: Box::new(answer), records: Default::default(), look: PATIENT }
         }
 
         fn transcript(&self, name: &str) -> std::path::PathBuf {
@@ -729,7 +748,7 @@ mod tests {
                 text.into(),
                 before,
                 transcripts,
-                QUICK,
+                self.look,
             ))
         }
 
@@ -771,6 +790,7 @@ mod tests {
     #[tokio::test]
     async fn a_push_claude_codes_transcript_never_shows_is_not_delivered() {
         let mut p = Pushing::new("lost").await;
+        p.look = QUICK;
         p.takes("a", "what its user typed in a turn");
         let pushing = p.push(&["a"], &["01AAA"], &frame("01AAA"));
         // Other things the conversation gains meanwhile say nothing of it.
@@ -807,6 +827,7 @@ mod tests {
         assert_eq!(p.delivered(5_000).await, Some(vec!["01AAA".to_string()]));
         pushing.await.unwrap();
         p.takes("a", &frame("01AAA"));
+        p.look = QUICK;
         // From then on a push that never turns up is not taken for delivered: there, or in the conversation after it.
         for name in ["a", "b"] {
             let pushing = p.push(&[name], &["01BBB"], &frame("01BBB"));
@@ -848,6 +869,23 @@ mod tests {
         let pushing = p.push(&["a"], &["01APPROVAL"], alone);
         assert_eq!(p.delivered(5_000).await, Some(vec!["01APPROVAL".to_string()]));
         pushing.await.unwrap();
+    }
+
+    #[test]
+    fn a_push_is_looked_for_in_the_conversation_its_session_registered_with_and_the_one_its_process_is_in_now() {
+        let of = |key: &str, now: Option<&str>| super::conversations_of(key, now.map(str::to_string));
+        // The key as `session` makes it for Claude Code. Its process is in that conversation still: looked in once.
+        let key = super::conversation_key(crate::agent::CLAUDE_CODE, "a");
+        assert_eq!(of(&key, Some("a")), ["a"]);
+        assert_eq!(of(&key, None), ["a"]);
+        assert_eq!(key, "claude-code:a");
+        // After `/clear` the process is in another: the message may have been taken before it or after.
+        assert_eq!(of("claude-code:a", Some("b")), ["a", "b"]);
+        // A session known only by its process names no conversation: where the process is now is all there is.
+        assert_eq!(of("proc:41", Some("b")), ["b"]);
+        assert!(of("proc:41", None).is_empty());
+        // Another agent's key is not a Claude Code conversation.
+        assert_eq!(of("claude-codex:a", Some("b")), ["b"]);
     }
 
     #[test]
