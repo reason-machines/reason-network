@@ -66,7 +66,8 @@ async fn handle(
     let v: Value = serde_json::from_str(input.trim_start_matches('\u{feff}')).unwrap_or(Value::Null);
     let agent = agent::from_client_name(agent_name).unwrap_or(agent_name);
     let str_at = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-    if agent == "grok" && grok_ignores(event, &v) {
+    // Antigravity no longer installs PostToolUse (setup/antigravity.rs); one left from an older setup does nothing.
+    if (agent == "grok" && grok_ignores(event, &v)) || (agent == "antigravity" && event == "post-tool-use") {
         return None;
     }
 
@@ -99,9 +100,7 @@ async fn handle(
         ("doing", _) => "doing",
         _ => return None,
     };
-    let mail = !off
-        && takes_mail(agent, event)
-        && !(agent == "antigravity" && event == "stop" && v["terminationReason"] != "model_stop");
+    let mail = !off && takes_mail(agent, event) && !(agent == "antigravity" && antigravity_holds_mail(event, &v));
 
     let key = format!("{agent}:{session_id}");
     let native_app =
@@ -114,7 +113,7 @@ async fn handle(
         cwd,
         pid: if native_app { None } else { agent::hook_agent_pid() },
         mail,
-        transcript: str_at("transcript_path").or_else(|| str_at("transcriptPath")),
+        transcript: transcript_of(agent, &v),
         doing,
         name: None,
         dirs: dirs.into_iter().skip(1).collect(),
@@ -150,6 +149,19 @@ async fn handle(
     Some((format_for(agent, event, ev, &text), key, ids))
 }
 
+/// Antigravity runs Stop however the turn ended, and continuing one its user cancelled, or that failed, would undo that:
+/// only a normal finish takes mail. `NO_TOOL_CALL` is what it sends and documents; `model_stop` is an older spelling.
+fn antigravity_holds_mail(event: &str, v: &Value) -> bool {
+    event == "stop" && !matches!(v["terminationReason"].as_str(), Some("NO_TOOL_CALL" | "model_stop"))
+}
+
+/// The transcript a hook names. `transcriptPath` is Antigravity's: Copilot's agentStop sends one too, of events the
+/// daemon doesn't read.
+fn transcript_of(agent: &str, v: &Value) -> Option<String> {
+    let str_at = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    str_at("transcript_path").or_else(|| (agent == "antigravity").then(|| str_at("transcriptPath")).flatten())
+}
+
 /// Prompt-submit hooks in Cursor, Copilot and grok can't add context, grok drops what SessionStart prints, and
 /// opencode's status call shows nothing.
 fn takes_mail(agent: &str, event: &str) -> bool {
@@ -181,7 +193,8 @@ fn format_for(agent: &str, event: &str, ev: &str, text: &str) -> String {
     let specific = |name: &str| json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } });
     let block = || json!({ "decision": "block", "reason": text });
     let out = match (agent, ev) {
-        ("antigravity", "start" | "prompt") => json!({"injectSteps": [{"userMessage": text}]}),
+        // A systemMessage step is out-of-band context; a userMessage step would show as the person speaking.
+        ("antigravity", "start" | "prompt") => json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}),
         ("antigravity", "stop") => json!({"decision":"continue","reason":text}),
         ("opencode", _) if event == "poll" => return text.to_string(),
         ("codex" | "cmd", "start") => specific("SessionStart"),
@@ -219,7 +232,9 @@ fn format_for(agent: &str, event: &str, ev: &str, text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{codex_ephemeral, codex_home, format_for, grok_ignores, takes_mail};
+    use super::{
+        antigravity_holds_mail, codex_ephemeral, codex_home, format_for, grok_ignores, takes_mail, transcript_of,
+    };
     use serde_json::json;
 
     #[test]
@@ -236,6 +251,34 @@ mod tests {
         assert!(format_for("grok", "post-tool-use", "tool", "hi").contains("\"PostToolUse\""));
         assert_eq!(format_for("grok", "stop", "stop", "hi"), r#"{"decision":"block","reason":"hi"}"#);
         assert_eq!(format_for("opencode", "poll", "stop", "hi"), "hi");
+        for (event, ev) in [("session-start", "start"), ("user-prompt-submit", "prompt")] {
+            assert_eq!(
+                format_for("antigravity", event, ev, "hi"),
+                r#"{"injectSteps":[{"systemMessage":{"systemMessage":"hi"}}]}"#
+            );
+        }
+        assert_eq!(format_for("antigravity", "stop", "stop", "hi"), r#"{"decision":"continue","reason":"hi"}"#);
+    }
+
+    #[test]
+    fn antigravity_takes_mail_at_a_stop_only_when_the_turn_finished_normally() {
+        let holds = |reason| antigravity_holds_mail("stop", &json!({ "terminationReason": reason }));
+        assert!(!holds("NO_TOOL_CALL") && !holds("model_stop"));
+        for reason in ["USER_CANCELED", "ERROR", "MAX_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED", "TERMINAL_CUSTOM_HOOK"]
+        {
+            assert!(holds(reason), "{reason}");
+        }
+        assert!(antigravity_holds_mail("stop", &json!({})));
+        assert!(!antigravity_holds_mail("user-prompt-submit", &json!({})));
+    }
+
+    #[test]
+    fn only_antigravitys_transcript_path_is_read_in_camel_case() {
+        let camel = json!({ "transcriptPath": "/t/events.jsonl" });
+        assert_eq!(transcript_of("antigravity", &camel).as_deref(), Some("/t/events.jsonl"));
+        assert_eq!(transcript_of("copilot", &camel), None);
+        let snake = json!({ "transcript_path": "/t/c.jsonl" });
+        assert_eq!(transcript_of("codex", &snake).as_deref(), Some("/t/c.jsonl"));
     }
 
     #[test]

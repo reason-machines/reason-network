@@ -62,10 +62,10 @@ impl Daemon {
         // A teammate's request comes first, in their words (cut only where it ends in "…"), and the agent's question gets
         // the room left: the request the person sees is the one the signed answer says they saw.
         let request = request.map(|m| {
-            let text = clip(&plain(&util::one_line(&m.body, 2000)), 500);
+            let text = clip(&util::one_line(&m.body, 2000), 500);
             (m, text)
         });
-        let question = clip(&plain(&question), if request.is_some() { 400 } else { 900 });
+        let question = clip(&question, if request.is_some() { 400 } else { 900 });
         let asked = request.as_ref().map_or(String::new(), |(m, text)| format!("{} asked: {text}", m.from));
         let popup = if asked.is_empty() { question.clone() } else { format!("{asked}\n\nYour agent asks: {question}") };
         {
@@ -266,7 +266,7 @@ impl Daemon {
             approval: None,
             files: Vec::new(),
         };
-        if let Err(e) = g.store.insert(&mut msg, false) {
+        if let Err(e) = g.store.insert_sent(&mut msg, super::sessions::TERMINAL) {
             return log(&format!("couldn't keep a late answer: {e}"));
         }
         self.deliver(&mut g, key, vec![msg], true);
@@ -433,17 +433,8 @@ fn dialog(title: &str, request: &str, question: &str) -> Option<Command> {
     Some(cmd)
 }
 
-/// Text as the person should see it: without direction overrides, invisible spacers or tag characters, which could make
-/// what shows differ from what is there (joiners stay, for emoji and scripts that need them).
-fn plain(text: &str) -> String {
-    let hides = |c: &char| {
-        matches!(c, '\u{61C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}')
-            || matches!(c, '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
-    };
-    text.chars().filter(|c| !hides(c)).collect()
-}
-
-/// At most `max` characters of `text`, marked where it is cut.
+/// At most `max` characters of `text` as the person should see it (`util::printable`: what shows is what is there),
+/// marked where it is cut.
 fn clip(text: &str, max: usize) -> String {
     let t = util::printable(text).trim().to_string();
     if t.chars().count() <= max { t } else { format!("{}…", t.chars().take(max).collect::<String>().trim_end()) }
@@ -585,7 +576,7 @@ mod tests {
         // A direction override can't turn text around, nor a spacer or tag character hide in it; joiners stay.
         let family = "\u{1F468}\u{200D}\u{1F469}";
         assert_eq!(
-            plain(&format!("rename \u{202E}dorp\u{202C} it\u{200B}\u{E0041} {family}")),
+            clip(&format!("rename \u{202E}dorp\u{202C} it\u{200B}\u{E0041} {family}"), 100),
             format!("rename dorp it {family}")
         );
         assert_eq!(clip("abcdef", 3), "abc…");
