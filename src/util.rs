@@ -266,7 +266,7 @@ pub fn locked(path: &Path) -> bool {
 /// and the daemon holds one for every agent session, besides its own.
 #[cfg(unix)]
 pub fn raise_open_files() {
-    const ENOUGH: libc::rlim_t = 10_240; // macOS refuses more than its OPEN_MAX, also where the limit says unlimited
+    const ENOUGH: libc::rlim_t = 10_240; // macOS's OPEN_MAX, the most it promises to take
     // SAFETY: both calls only read or write `limit`, which outlives them.
     unsafe {
         let mut limit: libc::rlimit = std::mem::zeroed();

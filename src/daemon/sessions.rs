@@ -688,7 +688,7 @@ impl Daemon {
             };
             busy.into_iter().filter(|(_, turns)| turns.iter().all(ended)).collect::<Vec<_>>()
         });
-        // A rollout that can't be read through leaves its session busy, not everyone without a directory.
+        // A panic while reading one leaves these sessions busy until the next look, not everyone without a directory.
         let ended = match ended.await {
             Ok(ended) => ended,
             Err(e) => {

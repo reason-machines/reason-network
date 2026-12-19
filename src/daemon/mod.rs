@@ -638,7 +638,7 @@ impl Daemon {
         let seen = cache.entry(cwd.to_string()).or_default();
         if seen.took(answer.flatten()) {
             log(&format!(
-                "git didn't answer in {cwd} within {:?}: it keeps the repo and branch last seen there, if any",
+                "no answer from git in {cwd} (it couldn't be started, or took over {:?}): it keeps the repo and branch last seen there, if any",
                 git::BUDGET
             ));
         }

@@ -37,8 +37,8 @@ impl Drop for Stuck {
     }
 }
 
-/// The checkout `cwd` is in. `None` (an empty `GitInfo` is the default) when git didn't answer within [`BUDGET`], or
-/// one that didn't is still there.
+/// The checkout `cwd` is in. `None` (an empty `GitInfo` is the default) when git couldn't be started or didn't
+/// answer within [`BUDGET`], or one that didn't is still there.
 pub fn lookup(cwd: &str) -> Option<GitInfo> {
     lookup_with("git", cwd, BUDGET)
 }
@@ -48,9 +48,9 @@ fn lookup_with(git: &str, cwd: &str, budget: Duration) -> Option<GitInfo> {
         return None;
     }
     let deadline = Instant::now() + budget;
-    let mut timed_out = false;
+    let mut no_answer = false;
     let mut run = |args: &[&str]| {
-        if timed_out {
+        if no_answer {
             return None;
         }
         let mut cmd = Command::new(git);
@@ -66,7 +66,7 @@ fn lookup_with(git: &str, cwd: &str, budget: Duration) -> Option<GitInfo> {
             Err(e) => {
                 // No git here is an answer: no checkout it could name. One that can't be started now (out of processes
                 // or files) says nothing of the folder.
-                timed_out = e.kind() != std::io::ErrorKind::NotFound;
+                no_answer = e.kind() != std::io::ErrorKind::NotFound;
                 return None;
             }
         };
@@ -76,7 +76,7 @@ fn lookup_with(git: &str, cwd: &str, budget: Duration) -> Option<GitInfo> {
                 Ok(Some(_)) => break,
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
                 _ => {
-                    timed_out = true;
+                    no_answer = true;
                     // Not waited for yet, so the id is still this git's (and its group's).
                     #[cfg(unix)]
                     unsafe {
@@ -97,14 +97,14 @@ fn lookup_with(git: &str, cwd: &str, budget: Duration) -> Option<GitInfo> {
         (out.status.success() && !s.is_empty()).then_some(s)
     };
     let Some(root) = run(&["rev-parse", "--show-toplevel"]) else {
-        return (!timed_out).then(GitInfo::default);
+        return (!no_answer).then(GitInfo::default);
     };
     let branch = run(&["rev-parse", "--abbrev-ref", "HEAD"]);
     let repo = run(&["config", "--get", "remote.origin.url"])
         .as_deref()
         .and_then(repo_slug)
         .or_else(|| root.rsplit('/').next().map(str::to_string));
-    (!timed_out).then_some(GitInfo { root: Some(root), repo, branch })
+    (!no_answer).then_some(GitInfo { root: Some(root), repo, branch })
 }
 
 /// `git@github.com:acme/api.git`, `https://github.com/acme/api`, `ssh://git@host:22/acme/api.git` -> `acme/api`.
