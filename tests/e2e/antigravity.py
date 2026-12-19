@@ -51,10 +51,11 @@ def main():
             hooks_file=root/'.gemini/config/hooks.json';hooks_file.parent.mkdir(parents=True,exist_ok=True)
             mine={'enabled':True,'PostToolUse':[{'matcher':'*','hooks':[{'type':'command','command':'true'}]}]}
             hooks_file.write_text(json.dumps({'reason-network':dict(mine,enabled=False),'mine':mine}))
-            # With this fixture's own home, never the one of whoever runs the test: setup writes to every agent it finds.
-            own={k:v for k,v in env.items() if not k.startswith('XDG_')}
-            own.update(HOME=str(root),USERPROFILE=str(root),PATH=os.pathsep.join([str(executables),'/usr/bin','/bin']))
+            # Only these variables: setup writes to every agent it finds, and some name their own home (GROK_HOME, …), so
+            # nothing of whoever runs the test may reach it. Its own network home too, apart from this fixture's daemon.
+            own=dict(HOME=str(root),USERPROFILE=str(root),PATH=os.pathsep.join([str(executables),'/usr/bin','/bin']),REASON_NETWORK_HOME=str(root/'setup-network'),REASON_NETWORK_NO_SERVICE='1',REASON_NETWORK_NO_UPDATE='1',REASON_NETWORK_NO_TRAY='1',REASON_NETWORK_NO_MDNS='1')
             subprocess.run([str(BIN),'setup','--no-service'],env=own,cwd=project,check=True,capture_output=True,timeout=60)
+            subprocess.run([str(BIN),'stop'],env=own,cwd=project,capture_output=True,timeout=30)
             written=json.loads(hooks_file.read_text())
             assert written['mine']==mine and written['reason-network']['enabled'] is False,written
             assert set(written['reason-network'])=={'enabled','SessionStart','PreInvocation','Stop'},written

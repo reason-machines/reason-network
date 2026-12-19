@@ -113,9 +113,7 @@ async fn handle(
         cwd,
         pid: if native_app { None } else { agent::hook_agent_pid() },
         mail,
-        // Copilot's agentStop sends a `transcriptPath` too, of events the daemon doesn't read.
-        transcript: str_at("transcript_path")
-            .or_else(|| (agent == "antigravity").then(|| str_at("transcriptPath")).flatten()),
+        transcript: transcript_of(agent, &v),
         doing,
         name: None,
         dirs: dirs.into_iter().skip(1).collect(),
@@ -154,6 +152,13 @@ async fn handle(
 /// only a normal finish takes mail. `NO_TOOL_CALL` is what it sends and documents; `model_stop` is an older spelling.
 fn antigravity_holds_mail(event: &str, v: &Value) -> bool {
     event == "stop" && !matches!(v["terminationReason"].as_str(), Some("NO_TOOL_CALL" | "model_stop"))
+}
+
+/// The transcript a hook names. `transcriptPath` is Antigravity's: Copilot's agentStop sends one too, of events the
+/// daemon doesn't read.
+fn transcript_of(agent: &str, v: &Value) -> Option<String> {
+    let str_at = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    str_at("transcript_path").or_else(|| (agent == "antigravity").then(|| str_at("transcriptPath")).flatten())
 }
 
 /// Prompt-submit hooks in Cursor, Copilot and grok can't add context, grok drops what SessionStart prints, and
@@ -219,7 +224,7 @@ fn format_for(agent: &str, event: &str, ev: &str, text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{antigravity_holds_mail, codex_home, format_for, grok_ignores, takes_mail};
+    use super::{antigravity_holds_mail, codex_home, format_for, grok_ignores, takes_mail, transcript_of};
     use serde_json::json;
 
     #[test]
@@ -255,6 +260,15 @@ mod tests {
         }
         assert!(antigravity_holds_mail("stop", &json!({})));
         assert!(!antigravity_holds_mail("user-prompt-submit", &json!({})));
+    }
+
+    #[test]
+    fn only_antigravitys_transcript_path_is_read_in_camel_case() {
+        let camel = json!({ "transcriptPath": "/t/events.jsonl" });
+        assert_eq!(transcript_of("antigravity", &camel).as_deref(), Some("/t/events.jsonl"));
+        assert_eq!(transcript_of("copilot", &camel), None);
+        let snake = json!({ "transcript_path": "/t/c.jsonl" });
+        assert_eq!(transcript_of("codex", &snake).as_deref(), Some("/t/c.jsonl"));
     }
 
     #[test]
