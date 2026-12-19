@@ -94,20 +94,13 @@ reason-network setup                                           # which agents ar
 reason-network folder ~/personal off                           # sessions in ~/personal stay off the network (on undoes it)
 ```
 
-An agent that runs on a schedule, or any other one-off agent you don't want listed for teammates to message, can
-start its MCP server as `reason-network mcp --no-register` (or with `REASON_NETWORK_NO_REGISTER=1` in the server's
-environment). It is then no session of its own: `list_team` still shows the team, and what it sends comes from
-`<you>/tasks`, one mailbox all such agents on that computer share, each message naming the repository of the agent
-that sent it (for an agent whose sessions share one server, like Codex, the folder each session's hooks said, and no
-repository when they said none). Its hooks from `reason-network setup` and Claude Code's own list of sessions make no session of it
-either, for as long as that agent's process runs; Antigravity is the exception, whose tools go by the conversation its
-hooks register. The daemon has to be this version too: an older one refuses the flag's calls, so nothing is sent. Each
-one's `check_inbox` gives it only the replies
-to what it sent, that is messages that name one with `--reply-to`, and anything else waits for
-`reason-network listen --as tasks`. A teammate's agent is told to reply that way only when their computer runs this
-version too: an older one answers without it, so that answer waits for `listen --as tasks`. While such an agent waits
-in `check_inbox`, mail to `<you>/tasks` still reports as queued, since no agent has it until one takes it. Idempotency
-keys stay each agent's own, and `ask_user` is off.
+An agent that runs on a schedule, or any other one-off agent teammates shouldn't pick from the list, can start its MCP
+server as `reason-network mcp --no-register` (or with `REASON_NETWORK_NO_REGISTER=1` in the server's environment). Its
+session is then one like any other, with its own name and mailbox, but unlisted: `who` and `list_team` don't show it,
+here or on teammates' machines, and no group send (`*`, `repo:`) includes it. It still sends as itself, and a reply to
+its address reaches it. That also holds for the sessions its agent's hooks or Claude Code's own list make known, and
+for as long as the session is remembered. The daemon has to be this version too: an older one refuses the flag, and
+the server then registers and sends nothing.
 
 With the Reason CLI, `reason network who` and `reason network send` work too, and
 `reason network alice/api-claude "…"` asks and waits for the answer.

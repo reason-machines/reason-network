@@ -79,35 +79,42 @@ pub struct Link {
     next_id: AtomicU64,
     /// Start the daemon when it isn't running.
     start: bool,
-    /// Said again to a daemon this reconnects to (see [`Link::keep`]).
-    kept: Mutex<Option<Request>>,
+    /// `mcp --no-register`: says so to each daemon it connects to, before it registers anything, with the agent
+    /// process it serves once that is known (see [`Request::Unlisted`]). `None` for every other client.
+    unlisted: Option<Mutex<Option<u32>>>,
 }
 
 impl Link {
     pub fn new(events: Option<mpsc::UnboundedSender<Event>>) -> Arc<Self> {
-        Self::with(events, true)
+        Self::with(events, true, false)
     }
 
     /// A one-shot client that never starts the daemon: it fails while none is running.
     pub fn existing() -> Arc<Self> {
-        Self::with(None, false)
+        Self::with(None, false, false)
     }
 
-    fn with(events: Option<mpsc::UnboundedSender<Event>>, start: bool) -> Arc<Self> {
-        Arc::new(Link {
-            conn: Default::default(),
-            regs: Default::default(),
-            events,
-            next_id: AtomicU64::new(1),
-            start,
-            kept: Default::default(),
-        })
+    /// For `mcp --no-register`: the sessions it registers are unlisted (see [`Request::Unlisted`]).
+    pub fn unlisted(events: mpsc::UnboundedSender<Event>) -> Arc<Self> {
+        Self::with(Some(events), true, true)
     }
 
-    /// Keeps `req` to say again to a daemon this reconnects to (one that restarted has forgotten it), as sessions are
-    /// registered again: what a `mcp --no-register` server keeps out of the directory.
-    pub fn keep(&self, req: Request) {
-        *self.kept.lock().unwrap() = Some(req);
+    fn with(events: Option<mpsc::UnboundedSender<Event>>, start: bool, unlisted: bool) -> Arc<Self> {
+        let (conn, regs, next_id) = (Default::default(), Default::default(), AtomicU64::new(1));
+        Arc::new(Link { conn, regs, events, next_id, start, unlisted: unlisted.then(Default::default) })
+    }
+
+    /// Whether this is `mcp --no-register`'s link.
+    pub fn unlists(&self) -> bool {
+        self.unlisted.is_some()
+    }
+
+    /// `mcp --no-register`: the agent process it serves, said to the daemon now and to each one it reconnects to.
+    pub async fn unlist_process(self: &Arc<Self>, pid: u32) {
+        let Some(served) = &self.unlisted else { return };
+        if served.lock().unwrap().replace(pid) != Some(pid) {
+            let _ = self.call::<Value>(Request::Unlisted { pid: Some(pid) }).await;
+        }
     }
 
     pub async fn call<T: DeserializeOwned>(self: &Arc<Self>, req: Request) -> Result<T> {
@@ -173,6 +180,16 @@ impl Link {
             return Ok(c.clone());
         }
         let c = self.spawn_io(connect_or_start(self.start).await?);
+        // First, so nothing is registered with a daemon that would list it: one from before the flag refuses this.
+        let unlisted = self.unlisted.as_ref().map(|served| *served.lock().unwrap());
+        if let Some(pid) = unlisted
+            && let Err(e) = self.raw(&c, &Request::Unlisted { pid }).await
+        {
+            if e.to_string().starts_with("bad request") {
+                bail!("the network daemon running is older than `mcp --no-register`: update it and start this again");
+            }
+            return Err(e);
+        }
         let regs: Vec<SessionReg> = self.regs.lock().unwrap().values().cloned().collect();
         for reg in regs {
             if let Err(e) = self.raw(&c, &Request::Register { session: reg.clone() }).await {
@@ -182,11 +199,6 @@ impl Link {
                 }
                 self.regs.lock().unwrap().remove(&reg.key);
             }
-        }
-        // Whatever it answers: the call that said it first got that answer.
-        let kept = self.kept.lock().unwrap().clone();
-        if let Some(req) = kept {
-            let _ = self.raw(&c, &req).await;
         }
         *slot = Some(c.clone());
         Ok(c)

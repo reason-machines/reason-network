@@ -22,7 +22,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::HashSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -33,12 +32,6 @@ use tokio::sync::mpsc;
 
 /// How agents should use Reason Network, kept once: in the skill, for agents with the tools and without.
 const SKILL: &str = include_str!("skill.md");
-
-const NO_REGISTER_NOTE: &str = "This server runs with --no-register: you are not a session in the team's directory. \
-What you send comes from your user's tasks mailbox (<you>/tasks; send_message's result names the exact address), \
-which every such agent on this computer shares. check_inbox gives you only \
-the replies to messages you sent; other mail to <you>/tasks stays for `reason-network listen --as tasks`. ask_user \
-is off: a pop-up's answer couldn't tell this agent from the others sharing the mailbox.";
 
 fn instructions() -> String {
     // Windows checkouts may have turned the file's line ends into \r\n.
@@ -127,34 +120,18 @@ pub struct ReasonNetworkMcp {
     client_agent: Arc<Mutex<Option<&'static str>>>,
     /// Gemini: it has gone by its hooks' session (so between two conversations, the next is waited for).
     hooks_linked: Arc<AtomicBool>,
-    /// `--no-register`: this process is never a session of its own, so it adds nothing to the team's directory.
-    no_register: bool,
-    /// `--no-register`: what this process sent from the shared mailbox, so it reads only the replies to those.
-    sent: Arc<Mutex<HashSet<String>>>,
-    /// `--no-register`: this process's own, so an idempotency key it reuses retries its message, never another's.
-    nonce: String,
-    /// `--no-register`: the shared mailbox's address, as the daemon gave it.
-    address: Arc<Mutex<Option<String>>>,
     tool_router: ToolRouter<Self>,
 }
 
-/// The one mailbox `--no-register` processes on this machine share to send from and read: kept for good, as one made with
-/// `reason-network listen --as tasks` is, and an agent's (not `terminal`, which says a person typed it and may message a
-/// group).
-const MAILBOX: &str = "tasks";
-
-pub async fn run(no_register: bool) -> Result<()> {
+/// With `unlisted` (`mcp --no-register`), the sessions it registers are in no directory (see [`Request::Unlisted`]).
+pub async fn run(unlisted: bool) -> Result<()> {
     let (tx, mut events) = mpsc::unbounded_channel();
     let server = ReasonNetworkMcp {
-        link: Link::new(Some(tx)),
+        link: if unlisted { Link::unlisted(tx) } else { Link::new(Some(tx)) },
         env_agent: agent::detect_env(),
         claude: Default::default(),
         client_agent: Default::default(),
         hooks_linked: Default::default(),
-        no_register,
-        sent: Default::default(),
-        nonce: process_nonce(),
-        address: Default::default(),
         tool_router: ReasonNetworkMcp::tool_router(),
     };
     let service = server.clone().serve(stdio()).await?;
@@ -170,28 +147,12 @@ pub async fn run(no_register: bool) -> Result<()> {
     // first tool call. The pause skips health checks (`claude mcp list`) that connect and leave at once.
     let (s, peer) = (server.clone(), service.peer().clone());
     tokio::spawn(async move {
-        // `--no-register` registers nothing, and says so to a daemon that is running at once: its agent's hooks may
-        // already be on their way to it.
-        if !s.no_register || crate::client::running_daemon().is_none() {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-        }
+        // `--no-register` says whom it serves at once, and though no tool is ever called: its agent's hooks, or Claude
+        // Code's registry, make its sessions known meanwhile. Again after the pause, for a process found only then.
+        s.unlist(s.agent(&peer, None)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
         let agent = s.agent(&peer, None);
-        if s.no_register {
-            if off_here() || agent == "antigravity" {
-                return;
-            }
-            // Claude Code may write its registry entry, which names its process, after it starts us.
-            for _ in 0..if agent == agent::CLAUDE_CODE { 20 } else { 0 } {
-                if agent::claude_pid().is_some() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            // Whatever it answers: each tool call says it again, and gets the answer.
-            let key = agent::env_session_id(agent).map(|id| format!("{agent}:{id}"));
-            let _ = s.unlisted(agent, key).await;
-            return;
-        }
+        s.unlist(agent).await;
         if agent::multiplexed(agent) || off_here() {
             return;
         }
@@ -254,21 +215,13 @@ impl ReasonNetworkMcp {
         Parameters(a): Parameters<ListArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        // Reading the directory needs no session: without one, this process stays out of it.
-        let me = if self.no_register {
-            if let Err(e) = self.caller_on(&ctx, a.session_id.as_deref()).await {
-                return Ok(failure(e));
-            }
-            None
-        } else {
-            match self.session_for(&ctx, a.session_id.as_deref()).await {
-                Ok(k) => Some(k),
-                Err(e) => return Ok(failure(e)),
-            }
+        let key = match self.session_for(&ctx, a.session_id.as_deref()).await {
+            Ok(k) => k,
+            Err(e) => return Ok(failure(e)),
         };
-        let req = Request::Who { me: me.clone(), filter: a.filter, all: a.all.unwrap_or(false) };
+        let req = Request::Who { me: Some(key.clone()), filter: a.filter, all: a.all.unwrap_or(false) };
         let res = self.link.call::<Directory>(req).await.map(|d| render::directory_for_agent(&d));
-        Ok(self.finish(me.as_deref().unwrap_or_default(), res, me.is_some()).await)
+        Ok(self.finish(&key, res, true).await)
     }
 
     #[tool(description = "Send a message to one teammate's agent session, optionally with small text files.")]
@@ -286,17 +239,8 @@ impl ReasonNetworkMcp {
             Ok(f) => f,
             Err(e) => return Ok(failure(e)),
         };
-        // The mailbox is shared: each process's keys are its own (hashed, within the daemon's length limit).
-        let idempotency_key = match a.idempotency_key {
-            Some(k) if self.no_register && !k.is_empty() && k.len() <= 200 => {
-                Some(blake3::hash(format!("{}:{k}", self.nonce).as_bytes()).to_hex().to_string())
-            }
-            k => k,
-        };
-        // The mailbox is every such agent's: each message names the repository of the agent that sent it.
-        let (caller, cwd) = if self.no_register { self.sender(&ctx, a.session_id.as_deref()) } else { (None, None) };
         let req = Request::Send {
-            idempotency_key,
+            idempotency_key: a.idempotency_key,
             purpose: None,
             from: key.clone(),
             to: a.to,
@@ -305,22 +249,9 @@ impl ReasonNetworkMcp {
             wake: true,
             notify,
             files,
-            cwd,
-            caller,
         };
         // Notes are teammates' machines' words.
-        let res = self.link.call::<SendResult>(req).await.map(|r| {
-            if self.no_register {
-                self.sent.lock().unwrap().extend(r.ids.iter().cloned());
-            }
-            let mut text = render::defang(&render::send_result(&r));
-            if let Some(a) = self.address.lock().unwrap().as_deref().filter(|_| self.no_register) {
-                text.push_str(&format!(
-                    "\n\nSent from {a}, the tasks mailbox --no-register agents on this computer share."
-                ));
-            }
-            text
-        });
+        let res = self.link.call::<SendResult>(req).await.map(|r| render::defang(&render::send_result(&r)));
         Ok(self.finish(&key, res, true).await)
     }
 
@@ -332,12 +263,6 @@ impl ReasonNetworkMcp {
         Parameters(a): Parameters<AskArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        // The daemon keeps one pending question per session: agents sharing the mailbox would share its answer.
-        if self.no_register {
-            return Ok(failure(anyhow::anyhow!(
-                "ask_user is off with --no-register: run the agent without it to ask your user"
-            )));
-        }
         let key = match self.session_for(&ctx, a.session_id.as_deref()).await {
             Ok(k) => k,
             Err(e) => return Ok(failure(e)),
@@ -369,11 +294,7 @@ impl ReasonNetworkMcp {
             Ok(k) => k,
             Err(e) => return Ok(failure(e)),
         };
-        if self.no_register {
-            let res = self.own_replies(&key, a.wait_secs.unwrap_or(0), &ctx).await;
-            return Ok(self.finish(&key, res, false).await);
-        }
-        let req = Request::Inbox { key: key.clone(), wait_secs: a.wait_secs.unwrap_or(0), peek: true, passive: false };
+        let req = Request::Inbox { key: key.clone(), wait_secs: a.wait_secs.unwrap_or(0), peek: true };
         let got = tokio::select! {
             r = self.link.call::<Inbox>(req) => r,
             _ = ctx.ct.cancelled() => Ok(Inbox { messages: Vec::new(), text: String::new() }),
@@ -402,11 +323,7 @@ impl ServerHandler for ReasonNetworkMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(crate::AGENT_NAME, env!("CARGO_PKG_VERSION")))
-            .with_instructions(if self.no_register {
-                format!("{}\n\n{NO_REGISTER_NOTE}", instructions())
-            } else {
-                instructions()
-            })
+            .with_instructions(instructions())
     }
 
     /// A session that gets its messages pushed never needs check_inbox, so it isn't shown one: fewer tokens.
@@ -416,9 +333,7 @@ impl ServerHandler for ReasonNetworkMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let mut tools = self.tool_router.list_all();
-        if self.no_register {
-            tools.retain(|t| t.name != "ask_user");
-        } else if self.pushed(self.agent(&ctx.peer, None)) {
+        if self.pushed(self.agent(&ctx.peer, None)) {
             tools.retain(|t| t.name != "check_inbox");
         }
         Ok(ListToolsResult::with_all_items(tools))
@@ -462,26 +377,38 @@ impl ReasonNetworkMcp {
         }
     }
 
-    async fn session_for(&self, ctx: &RequestContext<RoleServer>, explicit: Option<&str>) -> Result<String> {
-        if self.no_register {
-            self.caller_on(ctx, explicit).await?;
-            return self.mailbox().await;
+    /// `--no-register`: tells the daemon which agent process this serves, whose sessions are then unlisted however
+    /// they become known (its hooks, Claude Code's registry), also one that never calls a tool of a server several
+    /// sessions share.
+    async fn unlist(&self, agent: &str) {
+        if self.link.unlists()
+            && let Some(pid) = if agent == agent::CLAUDE_CODE { agent::claude_pid() } else { agent::agent_process() }
+        {
+            self.link.unlist_process(pid).await;
         }
+    }
+
+    async fn session_for(&self, ctx: &RequestContext<RoleServer>, explicit: Option<&str>) -> Result<String> {
         let agent = self.agent(&ctx.peer, Some(&ctx.meta));
+        self.unlist(agent).await;
         if agent == "antigravity" {
             let id = explicit.map(str::to_string).or_else(|| agent::meta_session_id(&ctx.meta));
             let found: Option<String> = match id {
                 Some(conversation_id) => self.link.call(Request::AntigravitySession { conversation_id }).await?,
                 None => self.link.call(Request::Attach { agent: agent.into(), cwd: agent::cwd() }).await?,
             };
-            return found.ok_or_else(antigravity_unidentified);
+            return found.ok_or_else(|| anyhow::anyhow!("Antigravity conversation is not identified. Pass the session_id from this conversation's Reason Network hook; if absent, reload the configured hooks and start a new invocation."));
         }
         self.session(agent, agent::meta_session_id(&ctx.meta)).await
     }
 
     /// Registers the session on first use and returns its key.
     async fn session(&self, agent: &'static str, meta_id: Option<String>) -> Result<String> {
-        on_here()?;
+        let cfg = crate::config::Config::load();
+        let cwd = agent::cwd();
+        if cfg.off_in(&cwd) {
+            anyhow::bail!(cfg.off_message(&cwd));
+        }
         if meta_id.is_none() && agent::multiplexed(agent) {
             match self.link.call::<Option<String>>(Request::Attach { agent: agent.into(), cwd: agent::cwd() }).await {
                 Ok(Some(key)) => return Ok(key),
@@ -536,146 +463,10 @@ impl ReasonNetworkMcp {
         Ok(key)
     }
 
-    /// `--no-register`: an error when the calling session's folder is off, as registering it would give. This server's
-    /// own folder is checked here; the caller's (which a server several sessions share can't know) by the daemon, from
-    /// the session's hooks. The caller is the one the client names (the call's `_meta`, else the environment), never
-    /// one the model names: a `session_id` argument is Antigravity's alone, as when registering, and only for a
-    /// conversation its hooks made known.
-    async fn caller_on(&self, ctx: &RequestContext<RoleServer>, explicit: Option<&str>) -> Result<()> {
-        on_here()?;
-        let agent = self.agent(&ctx.peer, Some(&ctx.meta));
-        let key = if agent == "antigravity" {
-            let id = explicit.map(str::to_string).or_else(|| agent::meta_session_id(&ctx.meta));
-            let found: Option<String> = match id {
-                Some(conversation_id) => self.link.call(Request::AntigravitySession { conversation_id }).await?,
-                None => self.link.call(Request::Attach { agent: agent.into(), cwd: agent::cwd() }).await?,
-            };
-            Some(found.ok_or_else(antigravity_unidentified)?)
-        } else {
-            agent::meta_session_id(&ctx.meta).or_else(|| agent::env_session_id(agent)).map(|id| format!("{agent}:{id}"))
-        };
-        self.unlisted(agent, key).await
-    }
-
-    /// `--no-register`: who sends, for the repository the message names: the calling session's key, as
-    /// [`Self::caller_on`] takes it, and this server's folder when that is the caller's too. A server several sessions
-    /// share (Codex's, for all its threads) was started in the folder of one of them: for any other the client names,
-    /// only that session's hooks know its folder, and the daemon goes by those or names no repository.
-    fn sender(&self, ctx: &RequestContext<RoleServer>, explicit: Option<&str>) -> (Option<String>, Option<String>) {
-        let agent = self.agent(&ctx.peer, Some(&ctx.meta));
-        let named = explicit
-            .filter(|_| agent == "antigravity")
-            .map(str::to_string)
-            .or_else(|| agent::meta_session_id(&ctx.meta));
-        let own = agent::env_session_id(agent);
-        let elsewhere = agent::multiplexed(agent) && named.as_ref().is_some_and(|id| own.as_ref() != Some(id));
-        let caller = named.or(own).map(|id| format!("{agent}:{id}"));
-        (caller, (!elsewhere).then(agent::cwd))
-    }
-
-    /// `--no-register`: tells the daemon whom this server serves, the session `key` and its agent's process, so their
-    /// hooks and Claude Code's registry make no session of them either (see [`Request::Unlisted`]). An error when that
-    /// session's folder is off. Kept, to say again to a daemon that restarted.
-    async fn unlisted(&self, agent: &'static str, key: Option<String>) -> Result<()> {
-        // The process its hooks name (past a shell), or Claude Code's own, as its registry names it.
-        let pid = if agent == agent::CLAUDE_CODE { agent::claude_pid() } else { agent::agent_process() };
-        let req = Request::Unlisted { agent: agent.into(), key, pid };
-        self.link.keep(req.clone());
-        self.link.call::<Value>(req).await?;
-        Ok(())
-    }
-
-    /// `--no-register`'s session: the shared [`MAILBOX`], not one of its own. It goes by no folder, as the terminal does
-    /// in a folder that is off: agents in any folder send from it, and each of their messages says its own (see
-    /// [`Request::Send`]).
-    async fn mailbox(&self) -> Result<String> {
-        on_here()?;
-        let hook = HookCall {
-            through_reason: Some(false),
-            agent: "cli".into(),
-            event: "stop".into(),
-            session_id: MAILBOX.into(),
-            cwd: Some("/".into()),
-            pid: None,
-            mail: false,
-            transcript: None,
-            doing: None,
-            name: Some(MAILBOX.into()),
-            dirs: Vec::new(),
-            keep: true,
-            codex_home: None,
-        };
-        let reply = self.link.call::<HookReply>(Request::Hook(hook)).await?;
-        if let Some(a) = reply.address {
-            *self.address.lock().unwrap() = Some(a);
-        }
-        Ok(format!("cli:{MAILBOX}"))
-    }
-
-    /// `--no-register`'s `check_inbox`: the replies to what this process sent, waiting up to `wait_secs` for one. Only
-    /// those are marked read, so agents sharing the mailbox never get each other's, and other mail stays for
-    /// `listen --as tasks`. Each wait is this process's alone: giving up on it ends no one else's (no `StopWaiting`,
-    /// which ends every wait on the mailbox), and the daemon's wait it leaves behind only peeks. The wait is `passive`:
-    /// the mailbox doesn't count as waiting for messages, so a sender isn't told "delivered" for mail no agent takes.
-    async fn own_replies(&self, key: &str, wait_secs: u64, ctx: &RequestContext<RoleServer>) -> Result<String> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs.min(600));
-        loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs();
-            let req = Request::Inbox { key: key.to_string(), wait_secs: left, peek: true, passive: true };
-            let got = tokio::select! {
-                r = self.link.call::<Inbox>(req) => r?,
-                _ = ctx.ct.cancelled() => anyhow::bail!("cancelled"),
-            };
-            let mine: Vec<Message> = {
-                let sent = self.sent.lock().unwrap();
-                got.messages.into_iter().filter(|m| m.reply_to.as_ref().is_some_and(|r| sent.contains(r))).collect()
-            };
-            // Given up on meanwhile: left unread, for the next look.
-            if ctx.ct.is_cancelled() {
-                anyhow::bail!("cancelled");
-            }
-            if !mine.is_empty() {
-                let ids = mine.iter().map(|m| m.id.clone()).collect();
-                self.link.call::<Value>(Request::Delivered { key: key.to_string(), ids }).await?;
-                // Its reply instructions name this client's own send_message tool, never the CLI: a follow-up sent
-                // here is noted in `sent`, so the answer to it comes back through check_inbox too.
-                let agent = self.agent(&ctx.peer, Some(&ctx.meta));
-                return Ok(render::for_agent(&mine, Some(agent), false));
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Ok("No messages.".to_string());
-            }
-            // Mail for someone else is waiting, so the daemon answers at once: look again in a moment.
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(1).min(deadline - tokio::time::Instant::now())) => {}
-                _ = ctx.ct.cancelled() => anyhow::bail!("cancelled"),
-            }
-        }
-    }
-
     /// The session id the hooks of our agent process registered, if any (an older daemon doesn't know the request).
     async fn linked(&self, agent: &str) -> Option<String> {
         let pid = agent::agent_process()?;
         self.link.call::<Option<String>>(Request::Linked { agent: agent.into(), pid }).await.ok().flatten()
-    }
-
-    /// The unread mail `check_inbox` would give this process. With `--no-register` that is only the replies to what
-    /// it sent: the shared mailbox's other mail isn't its to read, so it isn't told to go and read it.
-    async fn unread(&self, key: &str) -> Option<Unread> {
-        if !self.no_register {
-            return self.link.call::<Unread>(Request::Unread { key: key.to_string() }).await.ok();
-        }
-        let req = Request::Inbox { key: key.to_string(), wait_secs: 0, peek: true, passive: true };
-        let got = self.link.call::<Inbox>(req).await.ok()?;
-        let sent = self.sent.lock().unwrap();
-        let mut u = Unread { count: 0, from: Vec::new() };
-        for m in got.messages.iter().filter(|m| m.reply_to.as_ref().is_some_and(|r| sent.contains(r))) {
-            u.count += 1;
-            if !u.from.contains(&m.from) {
-                u.from.push(m.from.clone());
-            }
-        }
-        Some(u)
     }
 
     /// Tool result text, plus a note about unread mail so pull-only agents notice it, and how to join a team on a
@@ -688,7 +479,7 @@ impl ReasonNetworkMcp {
         match res {
             Ok(mut text) => {
                 if notice
-                    && let Some(u) = self.unread(key).await
+                    && let Ok(u) = self.link.call::<Unread>(Request::Unread { key: key.to_string() }).await
                     && let Some(n) = render::unread_notice(&u)
                 {
                     text.push_str("\n\n");
@@ -729,24 +520,8 @@ impl ReasonNetworkMcp {
 }
 
 /// Whether this session's folder is off the network (read each time: `folder` may have changed it since).
-/// What an Antigravity call gets when nothing says which conversation it comes from, or its hooks never named it.
-fn antigravity_unidentified() -> anyhow::Error {
-    anyhow::anyhow!(
-        "Antigravity conversation is not identified. Pass the session_id from this conversation's Reason Network hook; if absent, reload the configured hooks and start a new invocation."
-    )
-}
-
 fn off_here() -> bool {
     crate::config::Config::load().off_in(&agent::cwd())
-}
-
-/// An error saying why, when this session's folder is off the network.
-fn on_here() -> Result<()> {
-    let (cfg, cwd) = (crate::config::Config::load(), agent::cwd());
-    if cfg.off_in(&cwd) {
-        anyhow::bail!(cfg.off_message(&cwd));
-    }
-    Ok(())
 }
 
 /// The files an agent asked to send, read only from its own folder: its repository (or where it works), none of its
@@ -768,18 +543,6 @@ pub(crate) fn agent_files_in(paths: &[String], cwd: &str) -> Result<Vec<Attachme
 }
 
 /// A failure, defanged: it can quote teammates (their names, their machines' words).
-/// Unique to this process, for `--no-register`'s idempotency keys.
-fn process_nonce() -> String {
-    let mut b = [0u8; 16];
-    let _ = getrandom::fill(&mut b);
-    format!(
-        "{}:{}:{}",
-        std::process::id(),
-        crate::util::now_ms(),
-        b.iter().map(|x| format!("{x:02x}")).collect::<String>()
-    )
-}
-
 fn failure(e: anyhow::Error) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(render::defang(&format!("{e:#}")))])
 }

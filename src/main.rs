@@ -328,8 +328,8 @@ enum Cmd {
     },
     /// Run the MCP server on stdio (what agents launch)
     Mcp {
-        /// Don't register this agent as a session in the team's directory (also REASON_NETWORK_NO_REGISTER=1), e.g.
-        /// for scheduled tasks: list_team still works, and messages go from and come to the shared <you>/tasks
+        /// Keep this agent's session out of the team's directory (also REASON_NETWORK_NO_REGISTER=1), e.g. for
+        /// scheduled tasks: it still sends, and replies to what it sent still reach it
         #[arg(long)]
         no_register: bool,
     },
@@ -505,8 +505,6 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 wake: !fyi,
                 notify,
                 files: files.clone(),
-                cwd: None,
-                caller: None,
             };
             // As the terminal, a group send has to come from a person sitting at it, not an agent's shell or a script.
             let as_terminal = || {
@@ -664,8 +662,7 @@ async fn cli(cmd: Cmd) -> Result<()> {
             }
             let address = cli_session(&link, &id, "stop").await?.address.unwrap_or_default();
             let key = format!("cli:{id}");
-            let i: Inbox =
-                link.call(Request::Inbox { key: key.clone(), wait_secs: wait, peek: true, passive: false }).await?;
+            let i: Inbox = link.call(Request::Inbox { key: key.clone(), wait_secs: wait, peek: true }).await?;
             if i.messages.is_empty() && wait == 0 {
                 println!("No messages. You are {address}.");
             } else if i.messages.is_empty() {

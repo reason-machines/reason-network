@@ -168,6 +168,9 @@ struct Inner {
     seen_since_start: HashSet<String>,
     conns: HashMap<u64, mpsc::UnboundedSender<String>>,
     antigravity_conn: Option<u64>,
+    /// Connections of `mcp --no-register` servers, each with the agent process it serves once it has said: the
+    /// sessions they register, and that process's, are unlisted (see `Live::unlisted`).
+    unlisted_conns: HashMap<u64, Option<u32>>,
     next_conn: u64,
     team: Option<TeamState>,
     /// Messages handed to a push channel or a hook and not yet confirmed; hidden from inbox and hooks meanwhile.
@@ -180,12 +183,8 @@ struct Inner {
     swept: i64,
     /// Teammates' files taken in the last hour, for the quota.
     quota: crate::files::Quota,
-    /// Sessions whose hooks say they are in a folder that is off: whether each is mid-turn, when it last said, and its
-    /// agent's process (which `mcp --no-register` for an agent known by its hooks asks by).
-    off: HashMap<String, (bool, i64, Option<u32>)>,
-    /// What each `mcp --no-register` server keeps out of the directory, by its connection (see
-    /// [`Request::Unlisted`]).
-    unlisted: HashMap<u64, Unlisted>,
+    /// Sessions whose hooks say they are in a folder that is off: whether each is mid-turn, and when it last said.
+    off: HashMap<String, (bool, i64)>,
     /// Codex sessions whose wake mail waits for a hook of the turn they are in, watched for that turn ending first.
     codex_watch: HashSet<String>,
     /// Codex sessions whose last `codex queue` failed: while they are offline, their mail waits for their hooks, until
@@ -196,23 +195,6 @@ struct Inner {
 }
 
 /// A session running on this machine.
-/// The sessions one `mcp --no-register` server keeps out of the directory: those it named, and every one of the agent
-/// processes it serves.
-#[derive(Default)]
-struct Unlisted {
-    keys: HashSet<String>,
-    /// Agent, pid, and when that process started (`util::process_started`): a later process given the same number is
-    /// another agent, which this keeps nothing out for.
-    procs: HashSet<(String, u32, u64)>,
-    /// The folder each session it keeps out works in, by its key, as that session's hooks (or Claude Code's registry)
-    /// said: no session keeps it, and a server several sessions share is started in only one of their folders. What a
-    /// send from the shared mailbox names its repository by (see [`Daemon::sender_repo`]).
-    folders: HashMap<String, String>,
-    /// When its connection closed. It holds a little longer (`sessions::UNLISTED_LINGER_MS`), and for as long as an
-    /// agent process it served runs: an agent's hooks can run after its MCP server has gone.
-    closed: Option<i64>,
-}
-
 struct Live {
     through_reason: Option<bool>,
     reg: SessionReg,
@@ -257,6 +239,11 @@ struct Live {
     former: Option<String>,
     /// Its hooks have told it the name it goes by now, in place of `former`.
     told_renamed: bool,
+    /// Its MCP server runs with `--no-register`: a session like any other, but in no directory. Not in `who` here,
+    /// in no group, and teammates' machines hear its name only (as an offline session's), so mail to it still finds
+    /// it. The mark is kept with the session for as long as it is remembered, so it holds when its hooks bring it
+    /// back; a server without the flag registering it lists it again.
+    unlisted: bool,
 }
 
 pub fn load_key() -> Result<SecretKey> {
@@ -371,6 +358,7 @@ impl Daemon {
                 seen_since_start: HashSet::new(),
                 conns: HashMap::new(),
                 antigravity_conn: None,
+                unlisted_conns: HashMap::new(),
                 next_conn: 0,
                 team,
                 in_flight: HashMap::new(),
@@ -379,7 +367,6 @@ impl Daemon {
                 swept: 0,
                 quota: Default::default(),
                 off: HashMap::new(),
-                unlisted: HashMap::new(),
                 codex_watch: HashSet::new(),
                 codex_failed: HashSet::new(),
                 sourceless: false,
@@ -515,21 +502,18 @@ impl Daemon {
                 json!(r)
             }
             Request::Who { me, filter, all } => json!(self.who(me, filter, all).await?),
-            Request::Send { from, to, body, reply_to, wake, notify, files, purpose, idempotency_key, cwd, caller } => {
+            Request::Send { from, to, body, reply_to, wake, notify, files, purpose, idempotency_key } => {
                 let dims = crate::usage::Dimensions {
                     bucket: purpose.unwrap_or_else(|| "unknown".into()),
                     ..Default::default()
                 };
                 self.usage.count("purpose", dims, 1);
-                let repo = self.sender_repo(caller.as_deref(), cwd).await;
                 json!(
-                    self.send_from(from, &to, &body, reply_to, wake, notify, None, files, idempotency_key, repo)
+                    self.send_idempotent(from, &to, &body, reply_to, wake, notify, None, files, idempotency_key)
                         .await?
                 )
             }
-            Request::Inbox { key, wait_secs, peek, passive } => {
-                json!(self.inbox_as(key, wait_secs.min(MAX_WAIT), peek, passive).await?)
-            }
+            Request::Inbox { key, wait_secs, peek } => json!(self.inbox(key, wait_secs.min(MAX_WAIT), peek).await?),
             Request::Unread { key } => json!(self.unread(&key)?),
             Request::Ask { key, question, about } => json!(self.ask(key, question, about).await?),
             Request::StopWaiting { key } => {
@@ -562,9 +546,13 @@ impl Daemon {
                 Value::Null
             }
             Request::Hook(h) => json!(self.hook(h).await?),
-            Request::Attach { agent, cwd } => json!(self.attach(&agent, &cwd)?),
-            Request::Unlisted { agent, key, pid } => {
-                self.unlist(conn, &agent, key.as_deref(), pid)?;
+            Request::Attach { agent, cwd } => {
+                let key = self.attach(&agent, &cwd)?;
+                self.unlist_found(conn, key.as_deref())?;
+                json!(key)
+            }
+            Request::Unlisted { pid } => {
+                self.unlist(conn, pid)?;
                 Value::Null
             }
             Request::Linked { agent, pid } => json!(self.linked(&agent, pid)),
@@ -591,7 +579,10 @@ impl Daemon {
                 let mut g = self.inner.lock().unwrap();
                 self.prune(&mut g);
                 let key = format!("antigravity:{conversation_id}");
-                json!(g.live.get(&key).filter(|l| l.last_hook.is_some()).map(|_| key))
+                let key = g.live.get(&key).filter(|l| l.last_hook.is_some()).map(|_| key);
+                drop(g);
+                self.unlist_found(conn, key.as_deref())?;
+                json!(key)
             }
             Request::Link { new } => json!(self.link(new).await?),
             Request::Remove { who } => json!(self.remove(&who)?),
@@ -635,24 +626,6 @@ impl Daemon {
             crate::debuglog::flush();
             std::process::exit(0);
         });
-    }
-
-    /// The repository a send from one of the person's mailboxes names (see [`Request::Send`]): that of the folder
-    /// the calling session `caller` works in, as its hooks said (or, for one that is a session here, Antigravity's,
-    /// as it is registered); else of `cwd`, the folder the sender says is its own. With a caller and neither folder,
-    /// no repository rather than a guess (`Some(None)`), as in a folder that is off. `None` when the send says
-    /// neither a caller nor a folder: the sending session's own repository, as ever.
-    async fn sender_repo(&self, caller: Option<&str>, cwd: Option<String>) -> Option<Option<String>> {
-        let said = caller.and_then(|k| {
-            let g = self.inner.lock().unwrap();
-            let hooked = sessions::folder_kept(&g, k, util::now_ms());
-            hooked.or_else(|| g.live.get(k).map(|l| l.reg.cwd.clone())).filter(|dir| dir != "/")
-        });
-        match said.or(cwd) {
-            Some(dir) if self.cfg.off_in(&dir) => Some(None),
-            Some(dir) => Some(self.git(&dir).await.repo),
-            None => caller.map(|_| None),
-        }
     }
 
     async fn git(&self, cwd: &str) -> GitInfo {

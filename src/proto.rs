@@ -142,17 +142,6 @@ pub enum Request {
         /// Small text files carried in the message (the client reads them from the sender's paths).
         #[serde(default)]
         files: Vec<Attachment>,
-        /// The folder the sender works in, when `from` is one of the person's mailboxes, which several agents send
-        /// from (`mcp --no-register`): the message names that folder's repository, not the mailbox's. Left out
-        /// otherwise, and by a server several sessions share for a caller other than the one it was started in: its
-        /// folder is not that caller's.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cwd: Option<String>,
-        /// The session that sends from such a mailbox, by its key, as its client names it (`mcp --no-register`, which
-        /// makes no session of it). The folder its hooks said it works in is the one the message names the repository
-        /// of, before `cwd`; with neither, the message names no repository. Left out otherwise.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        caller: Option<String>,
     },
     /// A session's unread messages. With `peek` nothing is marked read: the client acknowledges with `Delivered`
     /// after showing the messages, so nothing is lost if it goes away first.
@@ -162,11 +151,6 @@ pub enum Request {
         wait_secs: u64,
         #[serde(default)]
         peek: bool,
-        /// This wait only hands mail on, to a reader that takes some of it (`mcp --no-register` takes the replies to
-        /// what it sent): the session doesn't count as waiting for messages, so what is sent to it meanwhile reports
-        /// as queued, not delivered. Left out when unset, so an older daemon gets the request it knows.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        passive: bool,
     },
     /// A session's unread messages, counted.
     Unread {
@@ -204,15 +188,16 @@ pub enum Request {
         agent: String,
         cwd: String,
     },
-    /// `mcp --no-register`, which registers no session, saying whom it serves: the session `key` that called it (or
-    /// that it was started in), and its agent's process `pid`. While its connection lasts, and a little after, neither
-    /// that session nor any other of that process is made a session by its hooks or by Claude Code's registry, and one
-    /// they already made ends (Antigravity's aside: its tools go by the conversation its hooks registered). Refused, as
-    /// registering would be, when the calling session's hooks said its folder is off, or, with no key, while a session
-    /// of `agent` in an off folder is mid-turn (an agent known by its hooks, Gemini, is asked by its process).
+    /// `mcp --no-register`, said on its connection before anything else: every session this connection registers, or
+    /// finds through `Attach` or `AntigravitySession`, is unlisted. So is every session of the agent process `pid` it
+    /// serves, once it says which, that the agent's hooks or Claude Code's registry make known while the connection
+    /// lasts: a server several sessions share never registers one that calls no tool. An unlisted session is one like
+    /// any other, with its own name and mailbox, but is in no directory: not in `Who` here, not in a group (`*`,
+    /// `repo:`), and not among the sessions teammates' machines hear of, which get its name only (as an offline
+    /// session's), so a reply still finds it. The mark is the session's: kept for as long as the session is
+    /// remembered, and gone once a server without the flag registers it. An older daemon refuses the request, and
+    /// then the server registers nothing.
     Unlisted {
-        agent: String,
-        key: Option<String>,
         #[serde(default)]
         pid: Option<u32>,
     },
@@ -627,38 +612,10 @@ mod tests {
     }
 
     #[test]
-    fn a_send_names_its_folder_only_from_a_shared_mailbox() {
-        let send = |cwd: Option<&str>, caller: Option<&str>| Request::Send {
-            idempotency_key: None,
-            purpose: None,
-            from: "cli:tasks".into(),
-            to: "alice/role".into(),
-            body: "hello".into(),
-            reply_to: None,
-            wake: true,
-            notify: false,
-            files: Vec::new(),
-            cwd: cwd.map(str::to_string),
-            caller: caller.map(str::to_string),
-        };
-        // Unset, nothing new goes to an older daemon; and a send from an older client names none.
-        let plain = serde_json::to_value(send(None, None)).unwrap();
-        assert!(plain.get("cwd").is_none() && plain.get("caller").is_none(), "{plain}");
-        assert!(matches!(serde_json::from_value(plain).unwrap(), Request::Send { cwd: None, caller: None, .. }));
-        let named = serde_json::to_value(send(Some("/work/billing"), Some("codex:t1"))).unwrap();
-        assert_eq!((named["cwd"].as_str(), named["caller"].as_str()), (Some("/work/billing"), Some("codex:t1")));
-    }
-
-    #[test]
-    fn an_inbox_wait_says_it_is_passive_only_when_it_is() {
-        let wait = |passive| Request::Inbox { key: "cli:tasks".into(), wait_secs: 5, peek: true, passive };
-        // Unset, nothing new goes to an older daemon; and a request from an older client reads as not passive.
-        let plain = serde_json::to_value(wait(false)).unwrap();
-        assert_eq!(plain, serde_json::json!({"op": "inbox", "key": "cli:tasks", "wait_secs": 5, "peek": true}));
-        assert!(matches!(serde_json::from_value(plain).unwrap(), Request::Inbox { passive: false, .. }));
-        let passive = serde_json::to_value(wait(true)).unwrap();
-        assert_eq!(passive["passive"], true);
-        assert!(matches!(serde_json::from_value(passive).unwrap(), Request::Inbox { passive: true, .. }));
+    fn a_no_register_server_says_so_in_a_request_older_clients_never_send() {
+        let said = serde_json::to_value(Request::Unlisted { pid: Some(7) }).unwrap();
+        assert_eq!(said, serde_json::json!({"op": "unlisted", "pid": 7}));
+        assert!(matches!(serde_json::from_str(r#"{"op":"unlisted"}"#).unwrap(), Request::Unlisted { pid: None }));
     }
 
     #[test]

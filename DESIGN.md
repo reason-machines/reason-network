@@ -326,7 +326,16 @@ The key is `<agent>:<id>`, and it is what a name is kept for (above). Where each
 | Reason | session id | `reason session list` |
 | `listen --as <name>`, `terminal` | the name | `cli:<name>` |
 | DeepSeek Harness, ZCode, other MCP clients | none | `proc:<pid>` (`REASON_NETWORK_SESSION`, when set, gives one) |
-| any agent's `mcp --no-register` (`REASON_NETWORK_NO_REGISTER`) | none | no session of its own: `list_team` reads the directory as no one, and the other tools go by the kept mailbox `cli:tasks` (an agent's, so no group sends); `check_inbox` reads only replies (`reply_to`, which reply instructions to a tasks sender include) to what that process sent, its waits are `passive` (the mailbox doesn't count as waiting, so mail sent meanwhile reports queued, not delivered), idempotency keys are namespaced per process, `ask_user` is off, and the caller's off folder still refuses. The server tells the daemon whom it serves (`Unlisted`: the session its client names, never one the model names, and its agent's process): that session and every session of that process are made no session by hooks or by Claude Code's registry either, and one they already made ends, while the server is connected, two minutes after, and for as long as that process runs (the process that started when it did: a later one given its number is another agent). Whoever would register such a session asks again under the lock that registers it, since a hook or the scan asks first and then waits for git. Antigravity's conversations stay as its hooks registered them, since its tools go by them. The mailbox goes by no folder: each send names the session that calls (`caller`), and the message carries the repository of the folder that session's hooks said, kept with the server's word since no session keeps it; else of the server's own folder (`cwd`), which a server several sessions share leaves out for any caller but its own; with neither, no repository |
+
+`mcp --no-register` (`REASON_NETWORK_NO_REGISTER`) changes none of this: the session gets the key, name and mailbox it
+would have, and is marked unlisted. The server says so on its connection before it registers anything (`Unlisted`,
+which an older daemon refuses), with its agent's process once it knows it. A session that connection registers or
+finds, and one that process's hooks or Claude Code's registry make known while it is connected, carries the mark, kept
+with the remembered session, so it holds when its hooks bring it back, until a server without the flag registers it.
+An unlisted session is left out of `who` (live or offline), of group sends, and of the sessions presence carries;
+presence names it among `known` and `kept`, as it does an offline session, so teammates' replies still resolve and
+the person's other machines don't give its name away. Sending, replies, `check_inbox`, `ask_user`, folders that are
+off and the repository on its messages are as for any session.
 
 A conversation keeps its name across a resume as long as its agent keeps the id (Claude Code does unless told to fork
 the session; `/clear` starts a new one).
