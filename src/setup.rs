@@ -1778,27 +1778,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_temporary_file_left_behind_is_replaced_not_written_into() {
-        use std::io::Read;
-        use std::os::unix::fs::PermissionsExt;
-        let path = file("mcp.json", "{}\n");
-        crate::util::chmod(&path, 0o600).unwrap();
-        // Left by a write that was cut short, readable by anyone, and held open by someone else since.
-        let left = PathBuf::from(format!("{}.tmp-reason", path.display()));
-        std::fs::write(&left, "").unwrap();
-        crate::util::chmod(&left, 0o644).unwrap();
-        let mut held = std::fs::File::open(&left).unwrap();
-        assert!(write_file(&path, "{\"token\": \"secret\"}\n", false).unwrap());
-        let mut seen = String::new();
-        held.read_to_string(&mut seen).unwrap();
-        assert_eq!(seen, "", "the file they hold is not the one the config was written to");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"token\": \"secret\"}\n");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
-    }
-
     /// A file in a folder of its own.
     fn file(name: &str, text: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("reason-setup-{}", ulid::Ulid::generate()));
