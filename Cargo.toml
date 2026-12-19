@@ -49,7 +49,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 [dev-dependencies]
 # Reads the key exchange a connection negotiated (`net::tests`).
-noq = { version = "1.7", default-features = false }
+noq = { version = "1.7", default-features = false, features = ["rustls"] }
 
 [profile.release]
 lto = true
