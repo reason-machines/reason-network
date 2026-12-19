@@ -505,6 +505,7 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 wake: !fyi,
                 notify,
                 files: files.clone(),
+                cwd: None,
             };
             // As the terminal, a group send has to come from a person sitting at it, not an agent's shell or a script.
             let as_terminal = || {

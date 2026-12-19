@@ -97,7 +97,11 @@ reason-network folder ~/personal off                           # sessions in ~/p
 An agent that runs on a schedule, or any other one-off agent you don't want listed for teammates to message, can
 start its MCP server as `reason-network mcp --no-register` (or with `REASON_NETWORK_NO_REGISTER=1` in the server's
 environment). It is then no session of its own: `list_team` still shows the team, and what it sends comes from
-`<you>/tasks`, one mailbox all such agents on that computer share. Each one's `check_inbox` gives it only the replies
+`<you>/tasks`, one mailbox all such agents on that computer share, each message naming the repository of the agent
+that sent it. Its hooks from `reason-network setup` and Claude Code's own list of sessions make no session of it
+either, for as long as that agent's process runs; Antigravity is the exception, whose tools go by the conversation its
+hooks register. The daemon has to be this version too: an older one refuses the flag's calls, so nothing is sent. Each
+one's `check_inbox` gives it only the replies
 to what it sent, that is messages that name one with `--reply-to`, and anything else waits for
 `reason-network listen --as tasks`. A teammate's agent is told to reply that way only when their computer runs this
 version too: an older one answers without it, so that answer waits for `listen --as tasks`. While such an agent waits

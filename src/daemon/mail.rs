@@ -240,6 +240,26 @@ impl Daemon {
         files: Vec<Attachment>,
         idempotency_key: Option<String>,
     ) -> Result<SendResult> {
+        self.send_from(from, to, body, reply_to, wake, notify, approval, files, idempotency_key, None).await
+    }
+
+    /// `send_idempotent`, saying the repository the sender works in (`repo`, which may be none): for one of the
+    /// person's own mailboxes, which the agents of several folders send from (`mcp --no-register`), the message names
+    /// that one, not the folder the mailbox happens to go by. Any other session's messages name its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn send_from(
+        self: &Arc<Self>,
+        from: String,
+        to: &str,
+        body: &str,
+        reply_to: Option<String>,
+        wake: bool,
+        notify: bool,
+        approval: Option<Box<Signed<Approval>>>,
+        files: Vec<Attachment>,
+        idempotency_key: Option<String>,
+        repo: Option<Option<String>>,
+    ) -> Result<SendResult> {
         // A key may name an earlier send, even if this attempt fails before looking up its receipt.
         // Only a successful begin_send that inserted a fresh key can prove otherwise: neither a
         // missing receipt for an existing key nor a failed lookup proves that it never reached a recipient.
@@ -254,6 +274,7 @@ impl Daemon {
             approval,
             files,
             idempotency_key,
+            repo,
             &mut may_have_dispatched,
         )
         .await
@@ -272,6 +293,7 @@ impl Daemon {
         approval: Option<Box<Signed<Approval>>>,
         files: Vec<Attachment>,
         idempotency_key: Option<String>,
+        repo: Option<Option<String>>,
         may_have_dispatched: &mut bool,
     ) -> Result<SendResult> {
         if idempotency_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) {
@@ -308,8 +330,11 @@ impl Daemon {
                 .get(k)
                 .or_else(|| g.live.values().find(|l| self.addr(&l.name) == k || l.name == k))
                 .ok_or_else(unregistered)?;
-            let (from_addr, from_agent, from_repo) =
-                (self.addr(&sender.name), Some(sender.reg.agent.clone()), sender.git.repo.clone());
+            let from_repo = match repo {
+                Some(repo) if sender.mailbox => repo,
+                _ => sender.git.repo.clone(),
+            };
+            let (from_addr, from_agent) = (self.addr(&sender.name), Some(sender.reg.agent.clone()));
             let sender_origin = match sender.through_reason {
                 Some(true) => "hosted",
                 Some(false) => "local",

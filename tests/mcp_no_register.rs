@@ -23,31 +23,57 @@ impl Drop for Running {
         let _ = self.0.wait();
     }
 }
-/// The binary, keeping its state in `home` and starting no service, updater, tray or mDNS.
+/// The binary, keeping its state in `home` and starting no service, updater, tray or mDNS. With nothing of the
+/// environment the tests run in: no agent's session, no `CLAUDE_CONFIG_DIR` (whose registry lists the real Claude Code
+/// sessions of whoever runs them), and on its `PATH` only `git` and `ps` (see [`tools`]), so no agent's CLI either.
 fn reason_network(home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_reason-network"));
-    c.env("HOME", home)
+    c.env_clear()
+        .env("HOME", home)
         .env("REASON_NETWORK_HOME", home)
+        .env("PATH", home.join("bin"))
         .env("REASON_NETWORK_NO_UPDATE", "1")
         .env("REASON_NETWORK_NO_TRAY", "1")
         .env("REASON_NETWORK_NO_MDNS", "1")
-        .env("REASON_NETWORK_NO_SERVICE", "1")
-        .env_remove("REASON_NETWORK_NO_REGISTER")
-        .env_remove("CLAUDE_PROJECT_DIR")
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env_remove("AI_AGENT");
+        .env("REASON_NETWORK_NO_SERVICE", "1");
     c
+}
+/// `home/bin`, with the `git` and `ps` of whoever runs the tests and nothing else: the daemon asks git for a folder's
+/// repository, and a hook asks `ps` which process its agent is.
+fn tools(home: &Path) {
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for tool in ["git", "ps"] {
+        let found = Command::new("sh").args(["-c", &format!("command -v {tool}")]).output().unwrap();
+        let real = String::from_utf8(found.stdout).unwrap();
+        assert!(!real.trim().is_empty(), "no {tool} to run the tests with");
+        let script = bin.join(tool);
+        fs::write(&script, format!("#!/bin/sh\nexec {} \"$@\"\n", real.trim())).unwrap();
+        fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
 }
 fn run(home: &Path, args: &[&str]) -> String {
     let out = reason_network(home).args(args).output().unwrap();
     assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
-/// Every session's address in the team's directory.
-fn directory(home: &Path) -> Vec<String> {
+/// Every session in the team's directory, offline ones too, as `who --json --all` gives them.
+fn sessions(home: &Path) -> Vec<Value> {
     let who: Value = serde_json::from_str(&run(home, &["who", "--json", "--all"])).unwrap();
-    who["sessions"].as_array().unwrap().iter().map(|s| s["address"].as_str().unwrap().to_string()).collect()
+    who["sessions"].as_array().unwrap().clone()
+}
+/// Every session's address in the team's directory, in order.
+fn directory(home: &Path) -> Vec<String> {
+    let mut all: Vec<String> = sessions(home).iter().map(|s| s["address"].as_str().unwrap().to_string()).collect();
+    all.sort();
+    all
+}
+/// A Codex hook of this test's process in `folder`, as `setup` installs them: what it printed for the agent.
+fn codex_hook(home: &Path, folder: &Path, event: &str, session: &str) -> String {
+    let mut hook = reason_network(home);
+    let out = hook.args(["hook", "codex", event, "--session", session]).current_dir(folder).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 /// An MCP server for a Codex client, started with `args` (and `env`) in `folder`.
 struct Mcp {
@@ -113,9 +139,15 @@ impl Mcp {
 }
 /// A team of one (alice), with `alice/role` standing in for a long-lived session to message.
 fn team(name: &str) -> (Home, PathBuf) {
+    team_after(name, |_| {})
+}
+/// [`team`], with `prepare` run in its home before its daemon starts.
+fn team_after(name: &str, prepare: impl FnOnce(&Path)) -> (Home, PathBuf) {
     let home = Home(std::env::temp_dir().join(format!("rn-no-register-{name}-{}", std::process::id())));
     let folder = home.0.join("task");
     fs::create_dir_all(&folder).unwrap();
+    tools(&home.0);
+    prepare(&home.0);
     run(&home.0, &["init", "team", "--as", "alice", "--no-setup"]);
     run(&home.0, &["listen", "--as", "role", "--wait", "0"]);
     (home, folder)
@@ -143,9 +175,7 @@ fn no_register_lists_sends_and_reads_without_a_session_of_its_own() {
         let inbox = mcp.call(5, "check_inbox", json!({}));
         assert!(inbox.contains("the reply") && inbox.contains("from=\"alice/role\""), "{case}: {inbox}");
         // The one shared mailbox is all there is: no session named after this agent or its folder.
-        let mut sessions = directory(&home.0);
-        sessions.sort();
-        assert_eq!(sessions, ["alice/role", "alice/tasks"], "{case}");
+        assert_eq!(directory(&home.0), ["alice/role", "alice/tasks"], "{case}");
     }
 }
 
@@ -357,4 +387,132 @@ fn no_register_lets_a_new_conversation_past_an_old_off_one() {
     let mut mcp = Mcp::start_as("gemini-cli-mcp-client", &home.0, &folder, &["--no-register"], &[]);
     let r = mcp.request(2, "tools/call", json!({"name": "list_team", "arguments": {}}));
     assert_ne!(r["result"]["isError"], true, "{r}");
+}
+
+/// An agent `setup` gave our hooks: its hooks register its session by themselves. With its MCP server on
+/// `--no-register` they register none, and the one a hook made before the server said so is gone, offline list too.
+#[test]
+fn no_register_keeps_the_sessions_of_the_agents_hooks_out_of_the_directory() {
+    let (home, folder) = team("hooks-listed");
+    // The hook and the MCP server are both this test's children: one agent process.
+    let intro = codex_hook(&home.0, &folder, "session-start", "early");
+    assert!(intro.contains("you are alice/task-codex"), "{intro}");
+    assert_eq!(directory(&home.0), ["alice/role", "alice/task-codex"]);
+    let mut mcp = Mcp::start(&home.0, &folder, &["--no-register"], &[]);
+    let list = mcp.call(2, "list_team", json!({}));
+    assert!(!list.contains("task-codex"), "{list}");
+    assert_eq!(directory(&home.0), ["alice/role"]);
+    // Its later hooks, in that conversation and in a new one: no session, and nothing said to the agent of one.
+    for (event, session) in [("user-prompt-submit", "early"), ("session-start", "late"), ("stop", "late")] {
+        assert_eq!(codex_hook(&home.0, &folder, event, session), "", "{event} {session}");
+    }
+    assert_eq!(directory(&home.0), ["alice/role"]);
+    // One identity: what it sends comes from the mailbox, and that is all that joined the directory.
+    mcp.send(3, "alice/role", "hello from a task");
+    let got = run(&home.0, &["listen", "--as", "role", "--wait", "0"]);
+    assert!(got.contains("from=\"alice/tasks\""), "{got}");
+    assert_eq!(directory(&home.0), ["alice/role", "alice/tasks"]);
+    // Another agent's hooks are that agent's: listed as ever.
+    let mut hook = reason_network(&home.0);
+    hook.args(["hook", "cursor", "session-start", "--session", "c1"]).current_dir(&folder);
+    assert!(hook.output().unwrap().status.success());
+    assert_eq!(directory(&home.0), ["alice/role", "alice/task-cursor", "alice/tasks"]);
+}
+
+/// Claude Code set up with Reason Network: the daemon lists every session in Claude Code's registry. Not the one whose
+/// MCP server runs with `--no-register`, which is also where a scheduled Claude Code task's numbered session came from.
+#[test]
+fn no_register_keeps_a_claude_code_session_in_its_registry_out_of_the_directory() {
+    let (home, folder) = team_after("registry", |home| {
+        let wired = json!({"mcpServers": {"reason-network": {"command": "reason-network", "args": ["mcp"]}}});
+        fs::write(home.join(".claude.json"), wired.to_string()).unwrap();
+        fs::create_dir_all(home.join(".claude/sessions")).unwrap();
+    });
+    // This test's process stands in for Claude Code's: alive, and the parent of the MCP server.
+    let me = std::process::id();
+    let entry = json!({"pid": me, "sessionId": "c1", "cwd": folder, "name": "nightly", "nameSource": "user"});
+    fs::write(home.0.join(format!(".claude/sessions/{me}.json")), entry.to_string()).unwrap();
+    assert_eq!(directory(&home.0), ["alice/nightly", "alice/role"], "the registry's session is listed by default");
+    let env = [("CLAUDE_CODE_SESSION_ID", "c1")];
+    let mut mcp = Mcp::start_as("claude-code", &home.0, &folder, &["--no-register"], &env);
+    let list = mcp.call(2, "list_team", json!({}));
+    assert!(list.contains("role") && !list.contains("nightly"), "{list}");
+    assert_eq!(directory(&home.0), ["alice/role"]);
+    // After `/clear` its process is in another conversation: still not listed.
+    let entry = json!({"pid": me, "sessionId": "c2", "cwd": folder, "name": "nightly-2", "nameSource": "user"});
+    fs::write(home.0.join(format!(".claude/sessions/{me}.json")), entry.to_string()).unwrap();
+    assert_eq!(directory(&home.0), ["alice/role"]);
+    mcp.send(3, "alice/role", "hello from a task");
+    assert_eq!(directory(&home.0), ["alice/role", "alice/tasks"]);
+}
+
+/// Which session a call comes from is what the client says (`_meta`), never what the model says: a `session_id`
+/// argument doesn't get a session in a folder that is off past it. The argument is Antigravity's alone, and there only
+/// for a conversation its hooks made known.
+#[test]
+fn no_register_takes_no_session_id_from_the_model_past_a_folder_that_is_off() {
+    let (home, folder) = team("argument");
+    let off = home.0.join("private");
+    fs::create_dir_all(&off).unwrap();
+    run(&home.0, &["folder", off.to_str().unwrap(), "off"]);
+    codex_hook(&home.0, &off, "user-prompt-submit", "blocked");
+    let mut mcp = Mcp::start(&home.0, &folder, &["--no-register"], &[]);
+    let meta = json!({"sessionId": "blocked"});
+    for (id, tool, args) in [
+        (2, "list_team", json!({"session_id": "x"})),
+        (3, "send_message", json!({"to": "alice/role", "message": "leak", "session_id": "x"})),
+        (4, "check_inbox", json!({"session_id": "x"})),
+        (5, "message_status", json!({"ids": ["01ARZ3NDEKTSV4RRFFQ69G5FAV"], "session_id": "x"})),
+    ] {
+        let r = mcp.request(id, "tools/call", json!({"name": tool, "arguments": args, "_meta": meta}));
+        assert_eq!(r["result"]["isError"], true, "{tool}: {r}");
+        assert!(Mcp::tool_text(&r).contains("turned Reason Network off"), "{tool}: {r}");
+    }
+    // Nor does naming the off session get a session in a folder that is on refused.
+    let fine = json!({"name": "list_team", "arguments": {"session_id": "blocked"}, "_meta": {"sessionId": "fine"}});
+    assert_ne!(mcp.request(6, "tools/call", fine)["result"]["isError"], true);
+    // Antigravity: an id its hooks never registered is no conversation of its own.
+    let mut antigravity = Mcp::start_as("antigravity-client", &home.0, &folder, &["--no-register"], &[]);
+    for (id, tool, args) in [
+        (2, "list_team", json!({"session_id": "unknown"})),
+        (3, "send_message", json!({"to": "alice/role", "message": "leak", "session_id": "unknown"})),
+    ] {
+        let r = antigravity.request(id, "tools/call", json!({"name": tool, "arguments": args}));
+        assert_eq!(r["result"]["isError"], true, "{tool}: {r}");
+        assert!(Mcp::tool_text(&r).contains("Antigravity conversation is not identified"), "{tool}: {r}");
+    }
+    let got = run(&home.0, &["listen", "--as", "role", "--wait", "0"]);
+    assert!(!got.contains("leak"), "{got}");
+    assert_eq!(directory(&home.0), ["alice/role"]);
+}
+
+/// Agents in different repositories send from the one mailbox: each message names the repository of the agent that
+/// sent it, whichever of them used the mailbox first, and the mailbox itself names none.
+#[test]
+fn no_register_messages_name_the_repository_of_the_agent_that_sent_them() {
+    let (home, _) = team("repos");
+    let checkout = |name: &str| {
+        let dir = home.0.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let url = format!("git@github.com:acme/{name}.git");
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", &url]] {
+            assert!(Command::new("git").args(args).current_dir(&dir).status().unwrap().success());
+        }
+        dir
+    };
+    let (web, billing) = (checkout("web"), checkout("billing"));
+    let mut a = Mcp::start(&home.0, &web, &["--no-register"], &[]);
+    a.send(2, "alice/role", "from web");
+    let got = run(&home.0, &["listen", "--as", "role", "--wait", "0"]);
+    assert!(got.contains("repo=\"acme/web\""), "{got}");
+    let mut b = Mcp::start(&home.0, &billing, &["--no-register"], &[]);
+    b.send(2, "alice/role", "from billing");
+    let got = run(&home.0, &["listen", "--as", "role", "--wait", "0"]);
+    assert!(got.contains("repo=\"acme/billing\"") && !got.contains("acme/web"), "{got}");
+    a.send(3, "alice/role", "from web again");
+    let got = run(&home.0, &["listen", "--as", "role", "--wait", "0"]);
+    assert!(got.contains("repo=\"acme/web\"") && !got.contains("acme/billing"), "{got}");
+    let all = sessions(&home.0);
+    let tasks = all.iter().find(|s| s["address"] == "alice/tasks").expect("the mailbox");
+    assert!(tasks["repo"].is_null(), "{tasks}");
 }

@@ -974,6 +974,23 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets a session at once, as one never listed, unless mail waits for it (unread, or held for the person): that
+    /// mail is its to come back to, or to be dropped with a notice when it is forgotten like any other. True if it is
+    /// forgotten.
+    pub fn forget_without_mail(&self, name: &str, person: &str) -> Result<bool> {
+        let to = format!("{person}/{name}");
+        let waiting: u32 = self.db.query_row(
+            "SELECT COUNT(*) FROM messages WHERE recipient = ?1 AND read_at IS NULL",
+            [&to],
+            |r| r.get(0),
+        )?;
+        if waiting > 0 {
+            return Ok(false);
+        }
+        self.db.execute("DELETE FROM sessions WHERE name = ?1", [name])?;
+        Ok(true)
+    }
+
     /// Settles a session's name: a title never renames it. Someone chose it (`/rename`, `set_name`, a name it
     /// registered with), it came from the conversation's title, or mail went to or from it (a reply goes to the name
     /// the mail had).

@@ -170,9 +170,29 @@ pub async fn run(no_register: bool) -> Result<()> {
     // first tool call. The pause skips health checks (`claude mcp list`) that connect and leave at once.
     let (s, peer) = (server.clone(), service.peer().clone());
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // `--no-register` registers nothing, and says so to a daemon that is running at once: its agent's hooks may
+        // already be on their way to it.
+        if !s.no_register || crate::client::running_daemon().is_none() {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
         let agent = s.agent(&peer, None);
-        if s.no_register || agent::multiplexed(agent) || off_here() {
+        if s.no_register {
+            if off_here() || agent == "antigravity" {
+                return;
+            }
+            // Claude Code may write its registry entry, which names its process, after it starts us.
+            for _ in 0..if agent == agent::CLAUDE_CODE { 20 } else { 0 } {
+                if agent::claude_pid().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            // Whatever it answers: each tool call says it again, and gets the answer.
+            let key = agent::env_session_id(agent).map(|id| format!("{agent}:{id}"));
+            let _ = s.unlisted(agent, key).await;
+            return;
+        }
+        if agent::multiplexed(agent) || off_here() {
             return;
         }
         let hooks = agent::session_from_hooks(agent);
@@ -283,6 +303,8 @@ impl ReasonNetworkMcp {
             wake: true,
             notify,
             files,
+            // The mailbox is every such agent's: each message names the repository of the agent that sent it.
+            cwd: self.no_register.then(agent::cwd),
         };
         // Notes are teammates' machines' words.
         let res = self.link.call::<SendResult>(req).await.map(|r| {
@@ -450,7 +472,7 @@ impl ReasonNetworkMcp {
                 Some(conversation_id) => self.link.call(Request::AntigravitySession { conversation_id }).await?,
                 None => self.link.call(Request::Attach { agent: agent.into(), cwd: agent::cwd() }).await?,
             };
-            return found.ok_or_else(|| anyhow::anyhow!("Antigravity conversation is not identified. Pass the session_id from this conversation's Reason Network hook; if absent, reload the configured hooks and start a new invocation."));
+            return found.ok_or_else(antigravity_unidentified);
         }
         self.session(agent, agent::meta_session_id(&ctx.meta)).await
     }
@@ -512,24 +534,42 @@ impl ReasonNetworkMcp {
         Ok(key)
     }
 
-    /// `--no-register`'s session: the shared [`MAILBOX`], not one of its own.
     /// `--no-register`: an error when the calling session's folder is off, as registering it would give. This server's
     /// own folder is checked here; the caller's (which a server several sessions share can't know) by the daemon, from
-    /// the session's hooks.
+    /// the session's hooks. The caller is the one the client names (the call's `_meta`, else the environment), never
+    /// one the model names: a `session_id` argument is Antigravity's alone, as when registering, and only for a
+    /// conversation its hooks made known.
     async fn caller_on(&self, ctx: &RequestContext<RoleServer>, explicit: Option<&str>) -> Result<()> {
         on_here()?;
         let agent = self.agent(&ctx.peer, Some(&ctx.meta));
-        let id = explicit
-            .map(str::to_string)
-            .or_else(|| agent::meta_session_id(&ctx.meta))
-            .or_else(|| agent::env_session_id(agent));
-        let key = id.map(|id| format!("{agent}:{id}"));
-        // An agent known only by its hooks is asked by its process, whose off-folder sessions its hooks noted.
-        let pid = if key.is_none() && agent::session_from_hooks(agent) { agent::agent_process() } else { None };
-        self.link.call::<Value>(Request::OffFor { agent: agent.into(), key, pid }).await?;
+        let key = if agent == "antigravity" {
+            let id = explicit.map(str::to_string).or_else(|| agent::meta_session_id(&ctx.meta));
+            let found: Option<String> = match id {
+                Some(conversation_id) => self.link.call(Request::AntigravitySession { conversation_id }).await?,
+                None => self.link.call(Request::Attach { agent: agent.into(), cwd: agent::cwd() }).await?,
+            };
+            Some(found.ok_or_else(antigravity_unidentified)?)
+        } else {
+            agent::meta_session_id(&ctx.meta).or_else(|| agent::env_session_id(agent)).map(|id| format!("{agent}:{id}"))
+        };
+        self.unlisted(agent, key).await
+    }
+
+    /// `--no-register`: tells the daemon whom this server serves, the session `key` and its agent's process, so their
+    /// hooks and Claude Code's registry make no session of them either (see [`Request::Unlisted`]). An error when that
+    /// session's folder is off. Kept, to say again to a daemon that restarted.
+    async fn unlisted(&self, agent: &'static str, key: Option<String>) -> Result<()> {
+        // The process its hooks name (past a shell), or Claude Code's own, as its registry names it.
+        let pid = if agent == agent::CLAUDE_CODE { agent::claude_pid() } else { agent::agent_process() };
+        let req = Request::Unlisted { agent: agent.into(), key, pid };
+        self.link.keep(req.clone());
+        self.link.call::<Value>(req).await?;
         Ok(())
     }
 
+    /// `--no-register`'s session: the shared [`MAILBOX`], not one of its own. It goes by no folder, as the terminal does
+    /// in a folder that is off: agents in any folder send from it, and each of their messages says its own (see
+    /// [`Request::Send`]).
     async fn mailbox(&self) -> Result<String> {
         on_here()?;
         let hook = HookCall {
@@ -537,7 +577,7 @@ impl ReasonNetworkMcp {
             agent: "cli".into(),
             event: "stop".into(),
             session_id: MAILBOX.into(),
-            cwd: Some(agent::cwd()),
+            cwd: Some("/".into()),
             pid: None,
             mail: false,
             transcript: None,
@@ -671,6 +711,13 @@ impl ReasonNetworkMcp {
 }
 
 /// Whether this session's folder is off the network (read each time: `folder` may have changed it since).
+/// What an Antigravity call gets when nothing says which conversation it comes from, or its hooks never named it.
+fn antigravity_unidentified() -> anyhow::Error {
+    anyhow::anyhow!(
+        "Antigravity conversation is not identified. Pass the session_id from this conversation's Reason Network hook; if absent, reload the configured hooks and start a new invocation."
+    )
+}
+
 fn off_here() -> bool {
     crate::config::Config::load().off_in(&agent::cwd())
 }
@@ -695,7 +742,7 @@ pub(crate) fn agent_files_in(paths: &[String], cwd: &str) -> Result<Vec<Attachme
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let root = crate::git::lookup(cwd).root.unwrap_or_else(|| cwd.to_string());
+    let root = crate::git::lookup(cwd).and_then(|g| g.root).unwrap_or_else(|| cwd.to_string());
     let confine =
         crate::files::Confine::new(std::path::Path::new(&root), &crate::paths::user_home(), &crate::paths::home())?
             .with_folders(crate::config::Config::load());

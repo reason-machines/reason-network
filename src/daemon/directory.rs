@@ -75,10 +75,24 @@ impl Daemon {
         let claude = self.shared(tokio::task::spawn_blocking(move || claude::scan_in(&dirs)).await?);
         let mut cwds: Vec<String> = self.inner.lock().unwrap().live.values().map(|l| l.reg.cwd.clone()).collect();
         cwds.extend(claude.iter().filter_map(|c| c.cwd.clone()));
+        cwds.sort();
+        cwds.dedup();
+        // All at once: each lookup has a deadline, and one slow folder mustn't add up with the others.
+        let lookups: Vec<_> = cwds
+            .into_iter()
+            .map(|cwd| {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    let info = this.git(&cwd).await;
+                    (cwd, info)
+                })
+            })
+            .collect();
         let mut gits: HashMap<String, GitInfo> = HashMap::new();
-        for cwd in cwds {
-            let info = self.git(&cwd).await;
-            gits.insert(cwd, info);
+        for lookup in lookups {
+            if let Ok((cwd, info)) = lookup.await {
+                gits.insert(cwd, info);
+            }
         }
 
         // With Claude Code on Reason Network, every open Claude session is on it: sessions started before Reason Network was set
@@ -293,9 +307,16 @@ impl Daemon {
         }
     }
 
-    /// Claude Code sessions outside the folders that are off.
+    /// Claude Code sessions outside the folders that are off, but none its `mcp --no-register` server keeps out of the
+    /// directory.
     fn shared(&self, mut claude: Vec<ClaudeSession>) -> Vec<ClaudeSession> {
         claude.retain(|c| !c.cwd.as_deref().is_some_and(|d| self.cfg.off_in(d)));
+        let (g, now) = (self.inner.lock().unwrap(), util::now_ms());
+        claude.retain(|c| {
+            let key = c.session_id.as_ref().map(|id| format!("{}:{id}", agent::CLAUDE_CODE)).unwrap_or_default();
+            !super::sessions::kept_out(&g, &key, agent::CLAUDE_CODE, Some(c.pid), now)
+        });
+        drop(g);
         claude
     }
 

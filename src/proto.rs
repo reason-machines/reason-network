@@ -142,6 +142,11 @@ pub enum Request {
         /// Small text files carried in the message (the client reads them from the sender's paths).
         #[serde(default)]
         files: Vec<Attachment>,
+        /// The folder the sender works in, when `from` is one of the person's mailboxes, which several agents send
+        /// from (`mcp --no-register`): the message names that folder's repository, not the mailbox's. Left out
+        /// otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     /// A session's unread messages. With `peek` nothing is marked read: the client acknowledges with `Delivered`
     /// after showing the messages, so nothing is lost if it goes away first.
@@ -193,12 +198,15 @@ pub enum Request {
         agent: String,
         cwd: String,
     },
-    /// `mcp --no-register`, which registers no session: refused (as registering would be) when the calling session's
-    /// hooks said its folder is off, or, with no session id, while a session of `agent` in an off folder is mid-turn.
-    OffFor {
+    /// `mcp --no-register`, which registers no session, saying whom it serves: the session `key` that called it (or
+    /// that it was started in), and its agent's process `pid`. While its connection lasts, and a little after, neither
+    /// that session nor any other of that process is made a session by its hooks or by Claude Code's registry, and one
+    /// they already made ends (Antigravity's aside: its tools go by the conversation its hooks registered). Refused, as
+    /// registering would be, when the calling session's hooks said its folder is off, or, with no key, while a session
+    /// of `agent` in an off folder is mid-turn (an agent known by its hooks, Gemini, is asked by its process).
+    Unlisted {
         agent: String,
         key: Option<String>,
-        /// With no key: the agent's process, for an agent known by its hooks (Gemini).
         #[serde(default)]
         pid: Option<u32>,
     },
@@ -610,6 +618,28 @@ mod tests {
         // Without one, nothing new goes to an older daemon.
         let v = serde_json::to_value(Request::Hook(HookCall { codex_home: None, ..h })).unwrap();
         assert!(v.get("codex_home").is_none());
+    }
+
+    #[test]
+    fn a_send_names_its_folder_only_from_a_shared_mailbox() {
+        let send = |cwd: Option<&str>| Request::Send {
+            idempotency_key: None,
+            purpose: None,
+            from: "cli:tasks".into(),
+            to: "alice/role".into(),
+            body: "hello".into(),
+            reply_to: None,
+            wake: true,
+            notify: false,
+            files: Vec::new(),
+            cwd: cwd.map(str::to_string),
+        };
+        // Unset, nothing new goes to an older daemon; and a send from an older client names none.
+        let plain = serde_json::to_value(send(None)).unwrap();
+        assert!(plain.get("cwd").is_none(), "{plain}");
+        assert!(matches!(serde_json::from_value(plain).unwrap(), Request::Send { cwd: None, .. }));
+        let named = serde_json::to_value(send(Some("/work/billing"))).unwrap();
+        assert_eq!(named["cwd"], "/work/billing");
     }
 
     #[test]

@@ -37,6 +37,10 @@ const HOOK_TTL_MS: i64 = HOOK_TTL.as_millis() as i64;
 pub(super) const FORGET_MS: i64 = 24 * 3_600_000;
 /// A session in a folder that is off counts as mid-turn this long after its last prompt or tool call.
 const OFF_TURN_MS: i64 = 10 * 60_000;
+/// How long after its `mcp --no-register` server's connection closes a session it named is still kept out of the
+/// directory: its last hooks can run a moment after the server has gone. (An agent process it served is kept out for
+/// as long as that process runs.)
+pub(super) const UNLISTED_LINGER_MS: i64 = 2 * 60_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rename {
@@ -528,6 +532,11 @@ impl Daemon {
                 let prefix = format!("{agent}:");
                 g.off.retain(|k, (_, _, op)| *op != Some(p) || !k.starts_with(&prefix));
             }
+            // Its `mcp --no-register` server keeps it out of the directory: never a session here, so no mail either.
+            if kept_out(&g, &key, agent, pid, now) {
+                self.end_unlisted(&mut g, vec![key], now);
+                return Ok(HookReply::default());
+            }
         }
         if event == "end" {
             let mut g = self.inner.lock().unwrap();
@@ -677,11 +686,54 @@ impl Daemon {
         Ok(HookReply { address: Some(address), text, ids, intro: Some(intro) })
     }
 
+    /// A `mcp --no-register` server on connection `conn` says whom it serves (see [`Request::Unlisted`]): from now on
+    /// that session, and every session of that agent process, is kept out of the directory, and one that its hooks or
+    /// Claude Code's registry already made ends. Then refuses as [`Daemon::off_for`] does.
+    pub(super) fn unlist(&self, conn: u64, agent: &str, key: Option<&str>, pid: Option<u32>) -> Result<()> {
+        // Antigravity's tools go by the conversation its hooks registered: those stay.
+        if agent != "antigravity" {
+            let mut g = self.inner.lock().unwrap();
+            let g = &mut *g;
+            let u = g.unlisted.entry(conn).or_default();
+            // Never one of the person's own mailboxes (`cli:tasks`, which these agents send from).
+            if let Some(k) = key.filter(|k| !k.starts_with("cli:")) {
+                u.keys.insert(k.to_string());
+            }
+            if let Some(p) = pid {
+                u.procs.insert((agent.to_string(), p));
+            }
+            let now = util::now_ms();
+            let listed: Vec<String> = g
+                .live
+                .iter()
+                .filter(|(k, l)| kept_out(g, k, &l.reg.agent, l.reg.pid, now))
+                .map(|(k, _)| k.clone())
+                .collect();
+            self.end_unlisted(g, listed, now);
+        }
+        self.off_for(agent, key, pid)
+    }
+
+    /// Ends sessions their `mcp --no-register` server keeps out of the directory, which were made before it said so (by
+    /// a hook, or a scan of Claude Code's registry). Each is forgotten at once, so it isn't listed as offline either,
+    /// unless mail waits for it: then it goes the way any session that left does.
+    fn end_unlisted(&self, g: &mut Inner, keys: Vec<String>, now: i64) {
+        for k in keys {
+            if let Some(l) = g.live.remove(&k) {
+                if !g.store.forget_without_mail(&l.name, &self.person).unwrap_or(false) {
+                    let _ = g.store.touch_session(&l.name, now);
+                }
+                log(&format!("session {} ended: its agent runs with --no-register", self.addr(&l.name)));
+                self.presence_changed();
+            }
+        }
+    }
+
     /// Refuses as registering `key` would for a folder that is off, without registering it (`mcp --no-register`). With
     /// no key, an agent known by its hooks (Gemini) is asked by its process `pid`, whose sessions in an off folder its
     /// hooks noted; an agent with one MCP server for all its sessions may be calling from one in an off folder: refused
     /// while one is mid-turn, as `attach` is. So is an agent known by its hooks whose process isn't known.
-    pub(super) fn off_for(&self, agent: &str, key: Option<&str>, pid: Option<u32>) -> Result<()> {
+    fn off_for(&self, agent: &str, key: Option<&str>, pid: Option<u32>) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         self.prune(&mut g);
         let (now, prefix) = (util::now_ms(), format!("{agent}:"));
@@ -808,6 +860,10 @@ impl Daemon {
         if g.antigravity_conn == Some(conn) {
             g.antigravity_conn = None;
         }
+        // What its `mcp --no-register` server kept out stays out a little longer (see `UNLISTED_LINGER_MS`).
+        if let Some(u) = g.unlisted.get_mut(&conn) {
+            u.closed = Some(now);
+        }
         let mine: Vec<String> = g.live.iter().filter(|(_, l)| l.conn == Some(conn)).map(|(k, _)| k.clone()).collect();
         for key in mine {
             let l = g.live.get_mut(&key).expect("listed above");
@@ -843,6 +899,7 @@ impl Daemon {
             }
         }
         g.off.retain(|_, (_, at, _)| now - *at <= HOOK_TTL_MS);
+        g.unlisted.retain(|_, u| u.holds(now));
         if self.forgetting() {
             g.seen_since_start.clear();
             let live: HashSet<&str> = g.live.values().map(|l| l.name.as_str()).collect();
@@ -859,6 +916,26 @@ impl Daemon {
                 log(&format!("sweeping the inbox folder: {e:#}"));
             }
         }
+    }
+}
+
+/// Whether a `mcp --no-register` server keeps session `key` of `agent`, in agent process `pid`, out of the directory:
+/// one named that key, or serves that process (see [`Request::Unlisted`]). Never a session an MCP server registered
+/// over its own connection: that one asked to be listed.
+pub(super) fn kept_out(g: &Inner, key: &str, agent: &str, pid: Option<u32>, now: i64) -> bool {
+    !g.live.get(key).is_some_and(|l| l.conn.is_some())
+        && g.unlisted
+            .values()
+            .filter(|u| u.holds(now))
+            .any(|u| u.keys.contains(key) || pid.is_some_and(|p| u.procs.iter().any(|(a, up)| a == agent && *up == p)))
+}
+
+impl super::Unlisted {
+    /// Whether it still keeps anything out: its server is connected, or closed only just now, or an agent process it
+    /// served still runs (a hook of that process would otherwise list it once its server has gone).
+    fn holds(&self, now: i64) -> bool {
+        self.closed.is_none_or(|at| now - at <= UNLISTED_LINGER_MS)
+            || self.procs.iter().any(|(_, pid)| util::pid_alive(*pid))
     }
 }
 
@@ -2690,6 +2767,98 @@ mod tests {
         d.register_quiet(Some(3), reg("codex:1", "codex"), GitInfo::default()).unwrap();
         d.register_quiet(Some(3), reg("codex:2", "codex"), GitInfo::default()).unwrap();
         assert_eq!(live(&d), ["claude-code:c", "claude-code:other", "codex:1", "codex:2"]);
+    }
+
+    /// `mcp --no-register` on connection 7 serves a Codex process: its hooks make no session of its conversations, and
+    /// one they made before it said so ends and is forgotten. Other sessions are left alone.
+    #[tokio::test]
+    async fn hooks_make_no_session_of_an_agent_whose_mcp_server_runs_with_no_register() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let pid = std::process::id();
+        let codex = |id: &str, pid: Option<u32>| HookCall { agent: "codex".into(), pid, ..gemini(id, "prompt") };
+        let live = |d: &Daemon| {
+            let mut keys: Vec<String> = d.inner.lock().unwrap().live.keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        // Its first hook came before its server said anything: listed, until then.
+        assert!(d.hook(codex("early", Some(pid))).await.unwrap().address.is_some());
+        // Another Codex, whose process isn't known, and one whose own MCP server registered it from the same process.
+        d.hook(codex("other", None)).await.unwrap();
+        let own = SessionReg { pid: Some(pid), ..named("codex:registered", "codex", None) };
+        d.register_quiet(Some(3), own, GitInfo::default()).unwrap();
+        assert_eq!(live(&d), ["codex:early", "codex:other", "codex:registered"]);
+
+        d.unlist(7, "codex", Some("codex:named"), Some(pid)).unwrap();
+        assert_eq!(live(&d), ["codex:other", "codex:registered"]);
+        assert!(d.inner.lock().unwrap().store.session_by_key("codex:early").unwrap().is_none(), "still remembered");
+        // Its later hooks, by its process or by the conversation its server named: no session, no address, no mail.
+        for (id, pid) in [("early", Some(pid)), ("late", Some(pid)), ("named", None)] {
+            let reply = d.hook(codex(id, pid)).await.unwrap();
+            assert!(reply.address.is_none() && reply.ids.is_empty(), "{id}");
+        }
+        assert_eq!(live(&d), ["codex:other", "codex:registered"]);
+        // Another agent's hooks from the same process number are another agent's.
+        d.hook(HookCall { agent: "cursor".into(), pid: Some(pid), ..gemini("c", "prompt") }).await.unwrap();
+        assert!(live(&d).contains(&"cursor:c".to_string()));
+
+        // Its server has gone: while its agent's process runs, that process's hooks still make no session, however
+        // long ago; the conversation it named only by key, for a while.
+        d.drop_conn(7);
+        let long_ago = util::now_ms() - UNLISTED_LINGER_MS - 1;
+        assert!(d.hook(codex("named", None)).await.unwrap().address.is_none());
+        d.inner.lock().unwrap().unlisted.get_mut(&7).unwrap().closed = Some(long_ago);
+        assert!(d.hook(codex("late", Some(pid))).await.unwrap().address.is_none());
+        // Once that process is gone too, nothing is kept out for it any more.
+        let dead = {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--list")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let id = child.id();
+            child.wait().unwrap();
+            id
+        };
+        d.unlist(9, "codex", Some("codex:brief"), Some(dead)).unwrap();
+        d.drop_conn(9);
+        assert!(d.hook(codex("brief", None)).await.unwrap().address.is_none());
+        d.inner.lock().unwrap().unlisted.get_mut(&9).unwrap().closed = Some(long_ago);
+        assert!(d.hook(codex("brief", None)).await.unwrap().address.is_some());
+        d.prune(&mut d.inner.lock().unwrap());
+        assert_eq!(d.inner.lock().unwrap().unlisted.keys().copied().collect::<Vec<_>>(), [7]);
+    }
+
+    /// A session that ends because its `mcp --no-register` server keeps it out stays remembered while mail waits for it.
+    #[tokio::test]
+    async fn a_session_kept_out_by_no_register_keeps_the_mail_that_waits_for_it() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let pid = std::process::id();
+        let codex = |id: &str| HookCall { agent: "codex".into(), pid: Some(pid), ..gemini(id, "prompt") };
+        let address = d.hook(codex("early")).await.unwrap().address.unwrap();
+        d.hook(HookCall { agent: "codex".into(), ..gemini("sender", "prompt") }).await.unwrap();
+        d.send("codex:sender".into(), &address, "for the early one", None, true, false, None, vec![]).await.unwrap();
+        d.unlist(7, "codex", None, Some(pid)).unwrap();
+        let g = d.inner.lock().unwrap();
+        assert!(!g.live.contains_key("codex:early"));
+        assert!(g.store.session_by_key("codex:early").unwrap().is_some());
+        assert_eq!(g.store.unread_count(&address).unwrap(), 1);
+    }
+
+    /// One of the person's own mailboxes is never kept out, and Antigravity's conversations, which its tools go by,
+    /// stay as its hooks registered them.
+    #[tokio::test]
+    async fn no_register_keeps_out_neither_a_mailbox_nor_an_antigravity_conversation() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let pid = std::process::id();
+        let tasks = HookCall { agent: "cli".into(), keep: true, name: Some("tasks".into()), ..gemini("tasks", "stop") };
+        d.unlist(7, "codex", Some("cli:tasks"), Some(pid)).unwrap();
+        assert!(d.hook(tasks).await.unwrap().address.is_some());
+        let ag = HookCall { agent: "antigravity".into(), pid: Some(pid), ..gemini("a1", "prompt") };
+        d.hook(ag.clone()).await.unwrap();
+        d.unlist(8, "antigravity", Some("antigravity:a1"), Some(pid)).unwrap();
+        assert!(d.hook(ag).await.unwrap().address.is_some());
+        assert!(d.inner.lock().unwrap().live.contains_key("antigravity:a1"));
     }
 
     #[tokio::test]

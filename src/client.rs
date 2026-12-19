@@ -79,6 +79,8 @@ pub struct Link {
     next_id: AtomicU64,
     /// Start the daemon when it isn't running.
     start: bool,
+    /// Said again to a daemon this reconnects to (see [`Link::keep`]).
+    kept: Mutex<Option<Request>>,
 }
 
 impl Link {
@@ -92,7 +94,20 @@ impl Link {
     }
 
     fn with(events: Option<mpsc::UnboundedSender<Event>>, start: bool) -> Arc<Self> {
-        Arc::new(Link { conn: Default::default(), regs: Default::default(), events, next_id: AtomicU64::new(1), start })
+        Arc::new(Link {
+            conn: Default::default(),
+            regs: Default::default(),
+            events,
+            next_id: AtomicU64::new(1),
+            start,
+            kept: Default::default(),
+        })
+    }
+
+    /// Keeps `req` to say again to a daemon this reconnects to (one that restarted has forgotten it), as sessions are
+    /// registered again: what a `mcp --no-register` server keeps out of the directory.
+    pub fn keep(&self, req: Request) {
+        *self.kept.lock().unwrap() = Some(req);
     }
 
     pub async fn call<T: DeserializeOwned>(self: &Arc<Self>, req: Request) -> Result<T> {
@@ -167,6 +182,11 @@ impl Link {
                 }
                 self.regs.lock().unwrap().remove(&reg.key);
             }
+        }
+        // Whatever it answers: the call that said it first got that answer.
+        let kept = self.kept.lock().unwrap().clone();
+        if let Some(req) = kept {
+            let _ = self.raw(&c, &req).await;
         }
         *slot = Some(c.clone());
         Ok(c)
