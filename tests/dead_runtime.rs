@@ -16,7 +16,10 @@ fn reason_network(home: &Path) -> Command {
         .env("REASON_NETWORK_NO_UPDATE", "1")
         .env("REASON_NETWORK_NO_TRAY", "1")
         .env("REASON_NETWORK_NO_MDNS", "1")
-        .env("REASON_NETWORK_NO_SERVICE", "1");
+        .env("REASON_NETWORK_NO_SERVICE", "1")
+        // Nor the sessions of whoever runs the test.
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME");
     c
 }
 
