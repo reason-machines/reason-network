@@ -96,6 +96,15 @@ impl Daemon {
         let now = util::now_ms();
         let mut g = self.inner.lock().unwrap();
         let g = &mut *g;
+        // Its connection hung up while it was under way (a `git` lookup can take a while): `drop_conn` has run and
+        // would never see it, so it would stay live. Connections get their ids in order, so one at or below
+        // `next_conn` that isn't in `conns` is gone.
+        if let Some(c) = conn
+            && c <= g.next_conn
+            && !g.conns.contains_key(&c)
+        {
+            bail!("the connection that registered this session has closed");
+        }
         let key = reg.key.clone();
         // Only a Claude Code session's own client can confirm what was pushed into it.
         reg.enqueue_ack &= conn.is_some() && reg.agent == agent::CLAUDE_CODE;
@@ -203,6 +212,7 @@ impl Daemon {
                     since: now,
                     status: None,
                     last_hook: None,
+                    busy_turns: Vec::new(),
                     push_failed: false,
                     transcript: None,
                     retry: None,
@@ -375,6 +385,10 @@ impl Daemon {
         let g = &mut *g;
         if from_title && !g.live.get(key).is_some_and(|l| title_may_name(g, key, l).unwrap_or(false)) {
             return Ok(None);
+        }
+        // Before anything is written: a session that isn't live here changes nothing.
+        if !g.live.contains_key(key) {
+            bail!("this session is not registered");
         }
         let new_name = name.as_deref().map(util::slug);
         let mut reclaim = false;
@@ -561,11 +575,12 @@ impl Daemon {
         }
 
         // Read a Codex rollout that is new here now, not later while holding the lock (see `deliver`).
-        if agent == "codex"
-            && let Some(t) = &transcript
-        {
-            crate::codex::turn_running(std::path::Path::new(t));
-        }
+        // How far it is read is where this hook is in it. One that can't be read never shows a turn's end.
+        let rollout = transcript.as_ref().filter(|_| agent == "codex").map(|t| {
+            let path = std::path::PathBuf::from(t);
+            let read = crate::codex::turn(&path).map_or(u64::MAX, |t| t.read);
+            (path, read)
+        });
         let mut g = self.inner.lock().unwrap();
         let g = &mut *g;
         // A Codex thread that starts again gets another try at `codex queue` once it is offline again.
@@ -599,6 +614,12 @@ impl Daemon {
         let status = if matches!(event, "prompt" | "tool") { "busy" } else { "idle" };
         if l.status.as_ref().is_none_or(|(s, _)| s != status) {
             l.status = Some((status.to_string(), now));
+        }
+        if status == "idle" {
+            l.busy_turns.clear();
+        } else if let Some((path, read)) = rollout {
+            l.busy_turns.retain(|(p, _)| *p != path);
+            l.busy_turns.push((path, read));
         }
         let address = self.addr(&l.name);
         let agent_kind = l.reg.agent.clone();
@@ -657,6 +678,39 @@ impl Daemon {
                 event == "start"
             };
         Ok(HookReply { address: Some(address), text, ids, intro: Some(intro) })
+    }
+
+    /// Codex runs no Stop hook when a turn fails or is interrupted, nor for an internal subagent: a Codex session its
+    /// hooks left busy is idle once every rollout those hooks named records a turn's end after the last of them
+    /// (`Live::busy_turns`). Until then it stays busy, however long a turn runs, and so does one whose rollout can't be
+    /// read. The rollouts are read without holding the lock (see `hook`).
+    pub(super) async fn end_codex_turns(&self) -> Result<()> {
+        type Turns = Vec<(std::path::PathBuf, u64)>;
+        let busy: Vec<(String, Turns)> = {
+            let g = self.inner.lock().unwrap();
+            let busy = g.live.iter().filter(|(_, l)| !l.busy_turns.is_empty());
+            busy.map(|(k, l)| (k.clone(), l.busy_turns.clone())).collect()
+        };
+        if busy.is_empty() {
+            return Ok(());
+        }
+        let ended = tokio::task::spawn_blocking(move || {
+            let ended = |(rollout, from): &(std::path::PathBuf, u64)| {
+                crate::codex::turn(rollout).is_some_and(|t| !t.running && t.since >= *from)
+            };
+            busy.into_iter().filter(|(_, turns)| turns.iter().all(ended)).collect::<Vec<_>>()
+        })
+        .await?;
+        let now = util::now_ms();
+        let mut g = self.inner.lock().unwrap();
+        for (key, turns) in ended {
+            // Not if a hook has said more since.
+            if let Some(l) = g.live.get_mut(&key).filter(|l| l.busy_turns == turns) {
+                l.status = Some(("idle".into(), now));
+                l.busy_turns.clear();
+            }
+        }
+        Ok(())
     }
 
     /// The hook-known session of `agent` that is calling a tool right now, when that is unambiguous: the only
@@ -1658,6 +1712,37 @@ mod tests {
         child.id()
     }
 
+    #[test]
+    fn a_registration_on_a_connection_that_has_closed_is_refused() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        // Connection 1 was handed out and has hung up since.
+        d.inner.lock().unwrap().next_conn = 1;
+        assert!(d.register(Some(1), claude("a"), GitInfo::default()).is_err());
+        assert!(!d.inner.lock().unwrap().live.contains_key("claude-code:a"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_registration_that_lands_after_its_client_hung_up_does_not_stay_live() {
+        use tokio::io::AsyncWriteExt;
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let serving = tokio::spawn(d.clone().serve(server));
+        // An MCP server registers on its agent's first tool call, and the agent exits before the answer comes.
+        let reg = SessionReg { pid: Some(gone_pid()), ..claude("a") };
+        let line = serde_json::to_string(&Frame { id: 1, body: Request::Register { session: reg } }).unwrap();
+        let (rd, mut wr) = client.into_split();
+        wr.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        drop((rd, wr));
+        serving.await.unwrap();
+        // Give a registration still under way time to land, as it would on its own task.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut g = d.inner.lock().unwrap();
+        d.prune(&mut g);
+        assert!(!g.live.contains_key("claude-code:a"), "its process is gone, but the session stays live");
+    }
+
     #[tokio::test]
     async fn geminis_mcp_server_goes_by_the_session_its_hooks_registered() {
         // Gemini gives its MCP servers no session id, only its hooks: its MCP server asks for the session the hooks of
@@ -2103,7 +2188,7 @@ mod tests {
         assert!(d.name_from_title("claude-code:a", TITLED.into()).unwrap().is_some());
         // Bob has sent all the files this machine takes from him in an hour.
         let hour = crate::files::QUOTA_SENDER_HOUR;
-        d.inner.lock().unwrap().quota.admit("bob", hour, 0, 0, std::time::Instant::now()).unwrap();
+        d.inner.lock().unwrap().quota.admit("bob", 0, hour, 0, 0, std::time::Instant::now()).unwrap();
         let file = crate::proto::Attachment { name: "log.txt".into(), content: "x".into(), path: None };
         let msg = Message { files: vec![file], ..from_bob(&d, "api-claude") };
         let (state, note, to) = d.receive_readdressed(bob.public(), msg).unwrap();
@@ -2665,5 +2750,23 @@ mod tests {
                 assert_eq!(e.to_string(), OFF_HERE);
             }
         }
+    }
+
+    #[test]
+    fn a_status_from_a_session_that_is_not_registered_changes_nothing() {
+        let d = super::super::test_daemon(Default::default());
+        assert_eq!(join(&d, claude("a")).name, "api-claude");
+        assert!(d.name_from_title("claude-code:a", TITLED.into()).unwrap().is_some());
+        leave(&d, "claude-code:a", 0);
+        let former = |d: &Daemon| d.inner.lock().unwrap().store.former("claude-code:a").unwrap().map(|f| f.0);
+        assert_eq!(former(&d).as_deref(), Some("api-claude"));
+
+        // `reason-network status --name api-claude` from a shell whose session isn't live here.
+        let e = d.set_status("gemini:g", None, Some("api-claude".into()), Rename::Explicit).unwrap_err();
+        assert_eq!(e.to_string(), "this session is not registered");
+        assert_eq!(former(&d).as_deref(), Some("api-claude"), "the titled chat lost its old name");
+        assert!(!d.inner.lock().unwrap().store.name_settled("gemini:g").unwrap());
+        // So a new chat in the folder doesn't get the titled chat's old name.
+        assert_eq!(join(&d, claude("z")).name, "api-claude-2");
     }
 }

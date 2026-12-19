@@ -204,7 +204,7 @@ pub async fn run() -> Result<()> {
 #[tool_router]
 impl ReasonNetworkMcp {
     #[tool(
-        description = "Check your outgoing messages without resending: queued, accepted, handed_to_agent, replied, rejected or expired. Remote agent handoff may be unobserved; accepted does not mean read. Receipts become unknown after seven days.",
+        description = "Check your outgoing messages without resending: queued, accepted, handed_to_agent, replied, rejected or expired. Remote agent handoff may be unobserved; accepted does not mean read. Any session on the sending machine can check a message; one another session sent names it as sentBy. Receipts become unknown after seven days.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn message_status(
