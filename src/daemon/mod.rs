@@ -9,6 +9,7 @@ mod directory;
 mod mail;
 mod notify;
 mod reason;
+pub mod runtime;
 mod sessions;
 mod teamops;
 mod update;
@@ -38,7 +39,7 @@ use tokio::{
 };
 
 const GIT_TTL: Duration = Duration::from_secs(30);
-const MAX_WAIT: u64 = 600;
+pub(crate) const MAX_WAIT: u64 = 600;
 
 /// Runs the daemon. Only one runs per state folder (`REASON_NETWORK_HOME`): a second one exits, or with `service` waits its turn.
 pub async fn run(service: bool) -> Result<()> {
@@ -79,14 +80,24 @@ pub async fn run(service: bool) -> Result<()> {
     if crate::managed() {
         tokio::spawn(daemon.clone().relay_loop());
     }
+    tokio::spawn(daemon.clone().notices_loop());
     tokio::spawn(crate::migrate::run(log));
     tokio::spawn(daemon.clone().relays_loop());
     if update::allowed(daemon.cfg.auto_update) {
         tokio::spawn(daemon.clone().update_loop());
     }
     loop {
-        let stream = listener.accept().await?;
-        tokio::spawn(daemon.clone().serve(stream));
+        match listener.accept().await {
+            Ok(stream) => {
+                tokio::spawn(daemon.clone().serve(stream));
+            }
+            // Out of file handles, say: that client is turned away, but the daemon (and every live session, wait and
+            // handoff it holds) carries on.
+            Err(e) => {
+                log(&format!("a local connection couldn't be accepted: {e}"));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
     }
 }
 
@@ -128,7 +139,7 @@ pub struct Daemon {
     inner: Mutex<Inner>,
     /// Woken on every new message, for `Inbox` long-polls.
     arrived: Notify,
-    git_cache: Mutex<HashMap<String, (Instant, GitInfo)>>,
+    git_cache: Mutex<HashMap<String, GitSeen>>,
     net: RwLock<Option<Arc<Net>>>,
     /// Held while the network starts, stops or is swapped, and while an invite is made: one at a time, so two networks
     /// never run on this machine's key, and an invite isn't made on one that is going away.
@@ -176,6 +187,8 @@ struct Inner {
     /// Codex sessions whose last `codex queue` failed: while they are offline, their mail waits for their hooks, until
     /// their next SessionStart or a `codex queue` that works.
     codex_failed: HashSet<String>,
+    /// Some mail kept from before notices doesn't say which machine it came from yet (see `find_sources`).
+    sourceless: bool,
 }
 
 /// A session running on this machine.
@@ -191,6 +204,11 @@ struct Live {
     /// From hooks: `busy`/`idle` and when it changed.
     status: Option<(String, i64)>,
     last_hook: Option<i64>,
+    /// The rollouts a Codex session's hooks named since they last said it is busy (its own and its subagents', whose
+    /// hooks run as its own), and how far each was read at the last such hook. No Stop hook runs when a turn fails or
+    /// is interrupted, nor for an internal subagent: the session is idle once each of these records a turn's end
+    /// after that (see `end_codex_turns`).
+    busy_turns: Vec<(std::path::PathBuf, u64)>,
     /// Its push channel failed (e.g. `codex queue`); stick to hooks from now on.
     push_failed: bool,
     /// The agent's transcript (from its hooks), which says what the session is doing.
@@ -221,15 +239,56 @@ struct Live {
 }
 
 pub fn load_key() -> Result<SecretKey> {
-    let path = paths::home().join("machine.key");
-    if let Ok(bytes) = std::fs::read(&path) {
-        let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| anyhow!("{} is corrupt", path.display()))?;
-        return Ok(SecretKey::from_bytes(&arr));
+    load_key_at(&paths::home().join("machine.key"))
+}
+
+/// The key in `path`; a new one, kept there, only when there is no such file yet. A file that is there but can't be
+/// read (held by a scanner for a moment, a permission) is an error and is left as it is: a new key in its place would
+/// make this a different machine, one that no team knows. The key is its owner's alone to read (mode 0600; on Windows,
+/// as the profile folder it is in): from the moment it is made, and one found readable by others is made so where it
+/// can be.
+fn load_key_at(path: &std::path::Path) -> Result<SecretKey> {
+    load_key_with(path, keep_private)
+}
+
+/// Makes a key that others on this computer can read its owner's alone.
+#[cfg(unix)]
+fn keep_private(key: &std::path::Path) -> std::io::Result<()> {
+    if std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(key)?) & 0o077 != 0 {
+        util::chmod(key, 0o600)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn keep_private(_: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// `load_key_at`, given what makes a key private: that can fail, and a test makes it.
+fn load_key_with(
+    path: &std::path::Path,
+    keep_private: impl Fn(&std::path::Path) -> std::io::Result<()>,
+) -> Result<SecretKey> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| anyhow!("{} is corrupt", path.display()))?;
+            // Where it can't be (the key is mounted read-only, or is another user's file, as for a bot), it is used
+            // as it is, as it was before keys were made private.
+            if let Err(e) = keep_private(path) {
+                log(&format!("{} may be readable by others, and couldn't be made private: {e}", path.display()));
+            }
+            return Ok(SecretKey::from_bytes(&arr));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow!("can't read {}: {e}", path.display())),
     }
     let key = SecretKey::generate();
-    std::fs::write(&path, key.to_bytes())?;
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
     #[cfg(unix)]
-    util::chmod(&path, 0o600)?;
+    std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+    std::io::Write::write_all(&mut new.open(path)?, &key.to_bytes())?;
     Ok(key)
 }
 
@@ -251,8 +310,27 @@ impl Daemon {
             log(&warning);
         }
         let mut daemon = Self::with(cfg, Store::open(&paths::db(), paths::inbox())?, load_key()?)?;
+        if let Some(note) = daemon.unused_machine_name() {
+            log(&note);
+        }
         daemon.usage = crate::usage::Usage::open(paths::home().join("usage.sqlite"));
         Ok(daemon)
+    }
+
+    /// What the log says when the config file names this machine and its team calls it something else: in a team the
+    /// roster's name stands (see `with`), so the setting does nothing until this machine leaves and joins again.
+    fn unused_machine_name(&self) -> Option<String> {
+        let set = self.cfg.machine.as_deref().map(util::slug).filter(|n| !n.is_empty())?;
+        let inner = self.inner.lock().unwrap();
+        let member = inner.team.as_ref()?.member(&self.key.public())?;
+        (member.machine != set).then(|| {
+            format!(
+                "`machine` in config.toml ({set}) is not used: this machine is in a team as {}, and a team's name for a \
+                 machine stands. To change it, run `{} leave` and join again",
+                member.machine,
+                crate::CLI
+            )
+        })
     }
 
     fn with(cfg: Config, store: Store, key: SecretKey) -> Result<Self> {
@@ -260,10 +338,10 @@ impl Daemon {
             store.get("team")?.and_then(|s| serde_json::from_str(&s).ok()).map(TeamState::without_odd_names);
         // In a team, who we are is what the signed roster says, whatever the config file says.
         let member = team.as_ref().and_then(|t| t.member(&key.public()).cloned());
-        Ok(Daemon {
+        let daemon = Daemon {
             usage: Default::default(),
             person: member.as_ref().map_or_else(|| cfg.person(), |m| m.person.clone()),
-            machine: member.map_or_else(util::hostname, |m| m.machine),
+            machine: member.map_or_else(|| util::hostname(cfg.machine.as_deref()), |m| m.machine),
             key,
             cfg,
             inner: Mutex::new(Inner {
@@ -282,6 +360,7 @@ impl Daemon {
                 off: HashMap::new(),
                 codex_watch: HashSet::new(),
                 codex_failed: HashSet::new(),
+                sourceless: false,
             }),
             arrived: Notify::new(),
             git_cache: Mutex::new(HashMap::new()),
@@ -290,12 +369,16 @@ impl Daemon {
             rate: Mutex::new(HashMap::new()),
             shown: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
-            startup_grace_ends: Instant::now() + sessions::HOOK_TTL,
+            startup_grace_ends: Instant::now() + sessions::startup_grace(),
             plain_until: Mutex::new(None),
             capped: Default::default(),
             #[cfg(test)]
             fake_bins: Default::default(),
-        })
+        };
+        if let Err(e) = daemon.find_sources(&mut daemon.inner.lock().unwrap()) {
+            log(&format!("finding where mail from before notices came from: {e:#}"));
+        }
+        Ok(daemon)
     }
 
     /// The agent's own CLI `bin` on this machine (in a test, its fake).
@@ -497,7 +580,7 @@ impl Daemon {
     /// Keeps Reason's relay list fresh, unless the team runs its own relay. A new list applies at the next start.
     async fn relays_loop(self: Arc<Self>) {
         loop {
-            if self.team_state().is_none_or(|t| t.meta.body.relay.is_none()) {
+            if self.team_state().is_none_or(|t| t.relay().is_none()) {
                 crate::relays::refresh().await;
             }
             tokio::time::sleep(crate::relays::EVERY).await;
@@ -526,28 +609,240 @@ impl Daemon {
     }
 
     async fn git(&self, cwd: &str) -> GitInfo {
-        if let Some((at, info)) = self.git_cache.lock().unwrap().get(cwd)
-            && at.elapsed() < GIT_TTL
-        {
-            return info.clone();
+        self.git_from(cwd, git::lookup).await
+    }
+
+    /// The checkout `cwd` is in, by `lookup` (`git::lookup`, or a test's stand-in), asked once per `GIT_TTL` and by
+    /// one caller at a time: the others wait for that answer. When git doesn't answer, the folder keeps what it last did.
+    async fn git_from(&self, cwd: &str, lookup: impl FnOnce(&str) -> Option<GitInfo> + Send + 'static) -> GitInfo {
+        let turn = {
+            let mut cache = self.git_cache.lock().unwrap();
+            let seen = cache.entry(cwd.to_string()).or_default();
+            if let Some(info) = seen.fresh() {
+                return info;
+            }
+            seen.turn.clone()
+        };
+        let turn = turn.lock_owned().await;
+        // Whoever had the turn before this may have just asked.
+        if let Some(info) = self.git_cache.lock().unwrap().get(cwd).and_then(GitSeen::fresh) {
+            return info;
         }
         let dir = cwd.to_string();
-        let info = tokio::task::spawn_blocking(move || git::lookup(&dir)).await.unwrap_or_default();
-        self.git_cache.lock().unwrap().insert(cwd.to_string(), (Instant::now(), info.clone()));
-        info
+        // The turn goes with the lookup and comes back with its answer: it lasts until git is done and what it said is
+        // kept, and not a moment less if this caller is gone by then.
+        let (answer, _turn) = tokio::task::spawn_blocking(move || (lookup(&dir), turn)).await.ok().unzip();
+        let mut cache = self.git_cache.lock().unwrap();
+        let seen = cache.entry(cwd.to_string()).or_default();
+        if seen.took(answer.flatten()) {
+            log(&format!(
+                "git didn't answer in {cwd} within {:?}: it keeps the repo and branch last seen there, if any",
+                git::BUDGET
+            ));
+        }
+        seen.info.clone()
+    }
+}
+
+/// What the daemon knows of one folder's checkout.
+#[derive(Default)]
+struct GitSeen {
+    /// Git's last answer here. A lookup git doesn't answer leaves it, so a session keeps its repo and branch while its
+    /// folder is slow, and a folder that is slow only sometimes doesn't come and go in presence.
+    info: GitInfo,
+    /// When git was last asked here, answered or not: not again within `GIT_TTL`.
+    asked: Option<Instant>,
+    /// Git didn't answer the last time. The log says so once, not at every lookup, until git answers again.
+    silent: bool,
+    /// Held for the length of a lookup: whoever else wants this folder waits for that answer rather than start git too.
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl GitSeen {
+    fn fresh(&self) -> Option<GitInfo> {
+        self.asked.is_some_and(|at| at.elapsed() < GIT_TTL).then(|| self.info.clone())
+    }
+
+    /// Takes what a lookup came back with. True when git has just stopped answering here, which the log should say.
+    fn took(&mut self, answer: Option<GitInfo>) -> bool {
+        self.asked = Some(Instant::now());
+        let was_silent = std::mem::replace(&mut self.silent, answer.is_none());
+        if let Some(info) = answer {
+            self.info = info;
+        }
+        self.silent && !was_silent
     }
 }
 
 /// A daemon on an in-memory store, outside any team, with `cfg`.
 #[cfg(test)]
-fn test_daemon(cfg: Config) -> Daemon {
+pub(crate) fn test_daemon(cfg: Config) -> Daemon {
     let inbox = std::env::temp_dir().join(format!("reason-network-inbox-{}", ulid::Ulid::generate()));
     let store = Store::open(std::path::Path::new(":memory:"), inbox).unwrap();
     Daemon::with(cfg, store, SecretKey::generate()).unwrap()
 }
 
 #[cfg(test)]
+impl Daemon {
+    /// Its store and its person, for tests outside the daemon.
+    pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store, &str) -> R) -> R {
+        f(&self.inner.lock().unwrap().store, &self.person)
+    }
+
+    /// Puts this machine in a team with `teammate`'s, for tests outside the daemon.
+    pub(crate) fn team_up(&self, teammate: iroh::EndpointId) {
+        let mut team = TeamState::found("acme", &self.person, &self.machine, &self.key);
+        team.put_member(&self.key, teammate, "bob", "xps", true);
+        self.inner.lock().unwrap().team = Some(team);
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A daemon whose stored team has this machine in it as `machine`.
+    fn in_team_as(machine: &str, cfg: Config) -> Daemon {
+        let key = SecretKey::generate();
+        let inbox = std::env::temp_dir().join(format!("reason-network-inbox-{}", ulid::Ulid::generate()));
+        let store = Store::open(std::path::Path::new(":memory:"), inbox).unwrap();
+        let team = TeamState::found("acme", "alex", machine, &key);
+        store.set("team", &serde_json::to_string(&team).unwrap()).unwrap();
+        Daemon::with(cfg, store, key).unwrap()
+    }
+
+    fn named(machine: &str) -> Config {
+        Config { machine: Some(machine.into()), ..Config::default() }
+    }
+
+    /// `util::hostname` owns the order and has its own test; this is that the daemon hands it the config's name.
+    #[test]
+    fn outside_a_team_the_machine_name_is_the_configs() {
+        let d = test_daemon(named("Studio Box"));
+        assert_eq!(d.machine, util::hostname(Some("Studio Box")));
+        // With `REASON_NETWORK_MACHINE` set where the tests run, that name wins over both.
+        if paths::env_var("MACHINE").is_err() {
+            assert_eq!(d.machine, "studio-box");
+        }
+    }
+
+    #[test]
+    fn in_a_team_the_rosters_machine_name_stands_whatever_the_config_says() {
+        assert_eq!(in_team_as("mbp", named("studio")).machine, "mbp");
+        assert_eq!(in_team_as("mbp", Config::default()).machine, "mbp");
+    }
+
+    #[test]
+    fn a_config_machine_name_the_team_overrides_is_noted_and_only_then() {
+        let note = in_team_as("mbp", named("Studio Box")).unused_machine_name().expect("a name the team overrides");
+        assert!(note.contains("(studio-box)") && note.contains("as mbp") && !note.contains('\n'), "{note}");
+        // The same name (as it would be taken: slugged), no name, or no team: nothing to say.
+        assert_eq!(in_team_as("mbp", named("MBP")).unused_machine_name(), None);
+        assert_eq!(in_team_as("mbp", named("!!!")).unused_machine_name(), None);
+        assert_eq!(in_team_as("mbp", Config::default()).unused_machine_name(), None);
+        assert_eq!(test_daemon(named("studio")).unused_machine_name(), None);
+    }
+
+    /// An empty folder of its own, for a test that writes files.
+    fn scratch_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("reason-network-key-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_machine_key_is_made_once_and_read_after() {
+        let dir = scratch_dir();
+        let path = dir.join("machine.key");
+        let first = load_key_at(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first.to_bytes());
+        assert_eq!(load_key_at(&path).unwrap().to_bytes(), first.to_bytes());
+        // A file of the wrong size is not a key, and not something to write over.
+        std::fs::write(&path, b"short").unwrap();
+        assert!(load_key_at(&path).unwrap_err().to_string().contains("is corrupt"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"short");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A key made by an earlier build, or copied here, may be readable by others on this computer.
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_key_is_only_its_owners_new_or_from_before() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir();
+        let path = dir.join("machine.key");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let key = load_key_at(&path).unwrap();
+        assert_eq!(mode(), 0o600);
+        util::chmod(&path, 0o644).unwrap();
+        assert_eq!(load_key_at(&path).unwrap().to_bytes(), key.to_bytes());
+        assert_eq!(mode(), 0o600);
+        // A file that is no key is left as it is found.
+        std::fs::write(&path, b"short").unwrap();
+        util::chmod(&path, 0o644).unwrap();
+        assert!(load_key_at(&path).is_err());
+        assert_eq!(mode(), 0o644);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A key this machine can read and can't change (mounted read-only for a bot, say) is used as it is, as it was
+    /// before keys were made private.
+    #[test]
+    fn a_machine_key_that_cant_be_made_private_still_loads() {
+        let dir = scratch_dir();
+        let path = dir.join("machine.key");
+        let key = load_key_at(&path).unwrap();
+        let denied = |_: &std::path::Path| Err(std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(load_key_with(&path, denied).unwrap().to_bytes(), key.to_bytes());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Makes `path` unreadable to this process, but still writable, until the returned value is dropped. None where
+    /// that can't be done. (A file that can't be read but can be written over is what the old code took for "no key".)
+    #[cfg(windows)]
+    fn block_reading(path: &std::path::Path) -> Option<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Another handle that lets others write but not read, as a virus scanner's is for a moment.
+        const FILE_SHARE_WRITE: u32 = 2;
+        std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_WRITE).open(path).ok()
+    }
+
+    #[cfg(unix)]
+    struct Unreadable(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for Unreadable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600)).ok();
+        }
+    }
+
+    /// A file its owner may write but not read.
+    #[cfg(unix)]
+    fn block_reading(path: &std::path::Path) -> Option<Unreadable> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o200)).ok()?;
+        let blocked = Unreadable(path.to_path_buf());
+        // Root reads anything: then there is no unreadable file to try.
+        std::fs::read(path).is_err().then_some(blocked)
+    }
+
+    /// The key file is there, and for the moment this process can't read it. It isn't gone, so it isn't made anew.
+    #[test]
+    fn a_machine_key_that_cant_be_read_is_not_replaced() {
+        let dir = scratch_dir();
+        let path = dir.join("machine.key");
+        let key = load_key_at(&path).unwrap();
+        if let Some(blocked) = block_reading(&path) {
+            let err = load_key_at(&path).expect_err("a key that can't be read is an error, not a new key");
+            assert!(err.to_string().contains("can't read"), "{err}");
+            drop(blocked);
+            assert_eq!(std::fs::read(&path).unwrap(), key.to_bytes(), "the key stays what it was");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_request_this_daemon_cant_read_is_answered_under_its_id() {
         let line = r#"{"id":42,"op":"something_newer","key":"x"}"#;
@@ -557,5 +852,100 @@ mod tests {
         assert!(r.error.unwrap().starts_with("bad request:"));
         let e = serde_json::from_str::<super::Frame<super::Request>>("not json").unwrap_err();
         assert_eq!(super::bad_request("not json", e).id, 0);
+    }
+
+    fn checkout(branch: &str) -> super::GitInfo {
+        super::GitInfo { root: Some("/work/api".into()), repo: Some("acme/api".into()), branch: Some(branch.into()) }
+    }
+
+    #[tokio::test]
+    async fn a_folder_git_stops_answering_in_keeps_its_last_repo_and_branch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let d = super::test_daemon(crate::config::Config::default());
+        // What git says in `/work/api`, where it is asked again only once `GIT_TTL` has passed.
+        let git = async |answer: Option<super::GitInfo>, ttl_passed: bool| {
+            if ttl_passed {
+                d.git_cache.lock().unwrap().get_mut("/work/api").unwrap().asked = None;
+            }
+            let lookup = move |_: &str| {
+                ASKED.fetch_add(1, Ordering::SeqCst);
+                answer
+            };
+            let info = d.git_from("/work/api", lookup).await;
+            (info.repo, info.branch, ASKED.load(Ordering::SeqCst))
+        };
+        let (acme, main, fix) = (Some("acme/api".to_string()), Some("main".to_string()), Some("fix".to_string()));
+        assert_eq!(git(Some(checkout("main")), false).await, (acme.clone(), main.clone(), 1));
+        assert_eq!(git(Some(checkout("fix")), false).await, (acme.clone(), main.clone(), 1));
+        // Git doesn't answer: the folder keeps what it had, and git isn't asked again within the TTL either.
+        assert_eq!(git(None, true).await, (acme.clone(), main.clone(), 2));
+        assert_eq!(git(Some(checkout("fix")), false).await, (acme.clone(), main.clone(), 2));
+        assert_eq!(git(None, true).await, (acme.clone(), main, 3));
+        // It answers again.
+        assert_eq!(git(Some(checkout("fix")), true).await, (acme, fix, 4));
+        // A folder git never answered in has neither.
+        assert!(d.git_from("/work/web", |_| None).await.repo.is_none());
+    }
+
+    #[test]
+    fn a_folder_git_doesnt_answer_in_is_logged_once_until_it_answers_again() {
+        let mut seen = super::GitSeen::default();
+        assert!(!seen.took(Some(checkout("main"))));
+        assert!(seen.took(None));
+        assert!(!seen.took(None));
+        assert!(!seen.took(None));
+        assert_eq!(seen.info.repo.as_deref(), Some("acme/api"));
+        assert!(!seen.took(Some(checkout("main"))));
+        assert!(seen.took(None));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn git_is_asked_once_in_a_folder_however_many_ask_at_once() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let d = Arc::new(super::test_daemon(crate::config::Config::default()));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let asking: Vec<_> = (0..20)
+            .map(|_| {
+                let (d, asked) = (d.clone(), asked.clone());
+                tokio::spawn(async move {
+                    let lookup = move |_: &str| {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        Some(checkout("main"))
+                    };
+                    d.git_from("/work/api", lookup).await
+                })
+            })
+            .collect();
+        for one in asking {
+            // Each has the answer the one lookup gave.
+            assert_eq!(one.await.unwrap().repo.as_deref(), Some("acme/api"));
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lookup_waits_for_its_own_folders_only() {
+        use std::{sync::mpsc::channel, time::Duration};
+        let d = std::sync::Arc::new(super::test_daemon(crate::config::Config::default()));
+        let ((started, begun), (release, held)) = (channel::<()>(), channel::<()>());
+        let slow = tokio::spawn({
+            let d = d.clone();
+            let lookup = move |_: &str| {
+                let _ = started.send(());
+                let _ = held.recv();
+                None
+            };
+            async move { d.git_from("/work/slow", lookup).await }
+        });
+        tokio::task::spawn_blocking(move || begun.recv()).await.unwrap().unwrap();
+        let other = tokio::time::timeout(Duration::from_secs(30), d.git_from("/work/api", |_| Some(checkout("main"))));
+        assert_eq!(other.await.expect("answered while git hangs elsewhere").repo.as_deref(), Some("acme/api"));
+        release.send(()).unwrap();
+        assert!(slow.await.unwrap().repo.is_none());
     }
 }
