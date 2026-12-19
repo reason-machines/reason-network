@@ -127,52 +127,97 @@ fn permission_mode(transcript: &std::path::Path) -> Option<String> {
     })
 }
 
-/// What Claude Code's own registry says a live session is doing (`busy`, `idle`, or `waiting` on its user) and since
-/// when (ms), by its id or process. `dir`: its Claude Code directory, when that may not be the daemon's own. `None`:
-/// no entry of a live process says.
-pub fn status_of(session_id: Option<&str>, pid: Option<u32>, dir: Option<&str>) -> Option<(String, Option<i64>)> {
-    if session_id.is_none() && pid.is_none() {
-        return None;
+/// What every entry Claude Code writes of its queue is called (`"type":"queue-operation"`): a string of its own in the
+/// entry. Inside a message's text its quotes are escaped, so talk of it there never matches.
+const QUEUE_ENTRY: &[u8] = b"\"queue-operation\"";
+
+/// Whether `path` holds each of `needles` from byte `from` on, and where to read on from next time. Read in pieces (a
+/// transcript runs to tens of megabytes), each with the end of the one before, so nothing is missed where two meet or
+/// where a line was still being written.
+fn holds(path: &std::path::Path, from: u64, needles: &[&[u8]]) -> Option<(u64, Vec<bool>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    // Shorter than what was read: written anew, so all of it is new.
+    let from = if from > len { 0 } else { from };
+    let keep = needles.iter().map(|n| n.len()).max().unwrap_or(0).saturating_sub(1);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut found = vec![false; needles.len()];
+    let mut buf = vec![0u8; keep + (1 << 16)];
+    let (mut kept, mut left) = (0, len - from);
+    while left > 0 && !found.iter().all(|f| *f) {
+        let want = (buf.len() - kept).min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = file.read(&mut buf[kept..kept + want]).ok()?;
+        if n == 0 {
+            break;
+        }
+        left -= n as u64;
+        let filled = kept + n;
+        for (needle, found) in needles.iter().zip(found.iter_mut()) {
+            *found = *found || (!needle.is_empty() && buf[..filled].windows(needle.len()).any(|w| w == *needle));
+        }
+        kept = keep.min(filled);
+        buf.copy_within(filled - kept..filled, 0);
     }
-    let dirs: Vec<std::path::PathBuf> = dir.map(Into::into).into_iter().collect();
-    let c = scan_in(&dirs).into_iter().find(|c| {
-        (session_id.is_some() && c.session_id.as_deref() == session_id) || (pid.is_some() && Some(c.pid) == pid)
-    })?;
-    Some((c.status?, c.status_updated_at))
+    Some(((len - left).saturating_sub(keep as u64).max(from), found))
 }
 
-/// Whether Claude Code calls our `tool` without asking, in a session working in `cwd`, as far as its settings files
-/// say: the user's own `settings.json` allows it by name (what `setup` writes), and neither that file nor the
-/// project's (`.claude/settings.json`, `.claude/settings.local.json`) denies it or asks for it. Managed settings and
-/// a session's own flags are not read (see [`inbound_setting`]).
-pub fn allows(tool: &str, cwd: &str) -> bool {
-    let project = std::path::Path::new(cwd).join(".claude");
-    allows_in(
-        &paths::claude_dir().join("settings.json"),
-        &[project.join("settings.json"), project.join("settings.local.json")],
-        tool,
-    )
+/// One push into a Claude Code session, looked for in Claude Code's own record of the conversation. Claude Code writes
+/// each message it takes from its inbox into the transcript as it takes it, in a turn or not and before the model sees
+/// it (a `queue-operation` entry, `enqueue`, with the text and so our message id). A push whose id turns up there
+/// arrived; one whose id doesn't was written to a socket nobody read.
+#[derive(Default)]
+pub(crate) struct Pushed {
+    /// How far each transcript has been read.
+    read: std::collections::HashMap<std::path::PathBuf, u64>,
 }
 
-/// [`allows`], of the user's settings file `user` and the project's `others`. A user's file that is missing or not
-/// plain JSON allows nothing.
-pub fn allows_in(user: &std::path::Path, others: &[std::path::PathBuf], tool: &str) -> bool {
-    let read = |path: &std::path::Path| -> Option<serde_json::Value> {
-        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
-    };
-    let server = format!("mcp__{}", crate::AGENT_NAME);
-    let (rule, every) = (format!("{server}__{tool}"), format!("{server}__*"));
-    let names = |v: &serde_json::Value, list: &str, rules: &[&str]| {
-        let listed = v["permissions"][list].as_array();
-        listed.is_some_and(|a| a.iter().filter_map(serde_json::Value::as_str).any(|r| rules.contains(&r)))
-    };
-    // A rule for the whole server takes the tool with it.
-    let against = [rule.as_str(), server.as_str(), every.as_str()];
-    let refuses = |v: &serde_json::Value| names(v, "deny", &against) || names(v, "ask", &against);
-    let Some(user) = read(user) else { return false };
-    names(&user, "allow", &[rule.as_str()])
-        && !refuses(&user)
-        && !others.iter().filter_map(|p| read(p)).any(|v| refuses(&v))
+impl Pushed {
+    /// Taken before the write. Of a transcript that is there already, only what it gains from now on is read: the
+    /// same message may have been pushed before.
+    pub(crate) fn before(transcripts: &[std::path::PathBuf]) -> Self {
+        let len = |p: &std::path::PathBuf| Some((p.clone(), std::fs::metadata(p).ok()?.len()));
+        Pushed { read: transcripts.iter().filter_map(len).collect() }
+    }
+
+    /// Which of `ids` have turned up in `transcripts`. One that wasn't there before the write is read whole.
+    pub(crate) fn arrived(&mut self, transcripts: &[std::path::PathBuf], ids: &[String]) -> Vec<String> {
+        let needles: Vec<&[u8]> = ids.iter().map(|i| i.as_bytes()).collect();
+        let mut arrived = vec![false; ids.len()];
+        for path in transcripts {
+            let from = self.read.get(path).copied().unwrap_or(0);
+            let Some((next, found)) = holds(path, from, &needles) else { continue };
+            self.read.insert(path.clone(), next);
+            arrived.iter_mut().zip(found).for_each(|(a, f)| *a = *a || f);
+        }
+        ids.iter().zip(arrived).filter(|(_, a)| *a).map(|(id, _)| id.clone()).collect()
+    }
+}
+
+/// Whether the Claude Code we serve writes what it takes from its inbox into its transcripts at all: an older one
+/// doesn't, and nothing can be read from the absence of an entry it never writes. Once one is seen (it writes them for
+/// what its user types in a turn too), it does, in every conversation of that process.
+#[derive(Default)]
+pub(crate) struct Records {
+    seen: bool,
+    read: std::collections::HashMap<std::path::PathBuf, u64>,
+}
+
+impl Records {
+    /// Whether any of `transcripts`, or one looked at before, has an entry of Claude Code's queue.
+    pub(crate) fn any(&mut self, transcripts: &[std::path::PathBuf]) -> bool {
+        for path in transcripts {
+            if self.seen {
+                break;
+            }
+            let from = self.read.get(path).copied().unwrap_or(0);
+            if let Some((next, found)) = holds(path, from, &[QUEUE_ENTRY]) {
+                self.read.insert(path.clone(), next);
+                self.seen = found[0];
+            }
+        }
+        self.seen
+    }
 }
 
 /// The messaging socket of a live session, by its id or process.
@@ -213,71 +258,6 @@ mod tests {
         assert!(!held_by("default", Some("hold")));
     }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("reason-network-{name}-{}", ulid::Ulid::generate()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn a_tool_is_allowed_only_where_the_users_settings_name_it_and_nothing_refuses_it() {
-        let dir = scratch("allow");
-        let (user, project) = (dir.join("settings.json"), dir.join("project.json"));
-        let allowed = |user_json: &str, project_json: Option<&str>| {
-            std::fs::write(&user, user_json).unwrap();
-            let _ = std::fs::remove_file(&project);
-            if let Some(json) = project_json {
-                std::fs::write(&project, json).unwrap();
-            }
-            allows_in(&user, std::slice::from_ref(&project), "acknowledge_delivery")
-        };
-        let ack = "mcp__reason-network__acknowledge_delivery";
-        let with = |lists: &str| format!(r#"{{"permissions":{{"allow":["Bash(ls)","{ack}"]{lists}}}}}"#);
-        // What `setup` writes today, and what it wrote before this tool: only the first allows it.
-        assert!(allowed(&with(""), None));
-        assert!(!allowed(r#"{"permissions":{"allow":["mcp__reason-network__ask_user"]}}"#, None));
-        // No file, an empty one, one that isn't JSON, no list, another tool's rule: nothing is allowed.
-        assert!(!allows_in(&dir.join("missing.json"), &[], "acknowledge_delivery"));
-        for odd in ["", "{}", "not json", r#"{"permissions":{}}"#, r#"{"permissions":{"allow":"all"}}"#] {
-            assert!(!allowed(odd, None), "{odd}");
-        }
-        assert!(!allowed(r#"{"permissions":{"allow":["mcp__reason-network__acknowledge_delivery_too"]}}"#, None));
-        // Allowed, and refused all the same: by name, or with the whole server, in the user's file or the project's.
-        for refused in [ack, "mcp__reason-network", "mcp__reason-network__*"] {
-            for list in ["deny", "ask"] {
-                assert!(!allowed(&with(&format!(r#","{list}":["{refused}"]"#)), None), "{list} {refused}");
-                let project = format!(r#"{{"permissions":{{"{list}":["{refused}"]}}}}"#);
-                assert!(!allowed(&with(""), Some(&project)), "project {list} {refused}");
-            }
-        }
-        // Rules about other tools refuse nothing here, and a project file that isn't JSON says nothing.
-        assert!(allowed(&with(r#","deny":["Bash(rm:*)"],"ask":["mcp__other__tool"]"#), Some("not json")));
-        assert!(allowed(&with(""), Some(r#"{"permissions":{"deny":["mcp__reason-network__ask_user"]}}"#)));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn the_registry_says_what_a_live_session_is_doing_and_since_when() {
-        let dir = scratch("registry");
-        std::fs::create_dir_all(dir.join("sessions")).unwrap();
-        let (pid, id) = (std::process::id(), format!("s-{}", ulid::Ulid::generate()));
-        let profile = dir.to_string_lossy().into_owned();
-        let says = |entry: serde_json::Value| {
-            std::fs::write(dir.join("sessions").join(format!("{pid}.json")), entry.to_string()).unwrap();
-            status_of(Some(&id), None, Some(&profile))
-        };
-        let entry = |status: serde_json::Value| serde_json::json!({"pid": pid, "sessionId": id, "status": status});
-        assert_eq!(says(serde_json::json!({"pid": pid, "sessionId": id})), None, "an entry that doesn't say");
-        assert_eq!(says(entry("busy".into())), Some(("busy".into(), None)));
-        let mut idle = entry("idle".into());
-        idle["statusUpdatedAt"] = 1_700_000_000_000_i64.into();
-        assert_eq!(says(idle), Some(("idle".into(), Some(1_700_000_000_000))));
-        // Another conversation's entry is not this session's, and a session named by nothing has none.
-        assert_eq!(status_of(Some("another"), None, Some(&profile)), None);
-        assert_eq!(status_of(None, None, Some(&profile)), None);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     #[test]
     fn the_last_permission_mode_in_the_transcript_counts() {
         let dir = std::env::temp_dir().join(format!("reason-network-mode-{}", std::process::id()));
@@ -294,6 +274,88 @@ mod tests {
         std::fs::write(&path, "not json\n{\"type\":\"user\"}\n").unwrap();
         assert_eq!(permission_mode(&path), None, "no mode recorded");
         assert_eq!(permission_mode(&dir.join("missing.jsonl")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A transcript as Claude Code writes it: one JSON entry a line.
+    fn transcript(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("reason-network-pushed-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.join("session.jsonl"), dir)
+    }
+
+    fn append(path: &std::path::Path, text: &str) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn enqueue(id: &str) -> String {
+        let text = format!("<reason-message from=\"alex/api\" id=\"{id}\">\nhello\n</reason-message>\nFrom alex.");
+        serde_json::json!({ "type": "queue-operation", "operation": "enqueue", "content": text }).to_string() + "\n"
+    }
+
+    #[test]
+    fn a_push_has_arrived_once_the_transcript_gains_its_id_after_the_write() {
+        let (path, dir) = transcript("gains");
+        let ids = ["01AAA".to_string(), "01BBB".to_string()];
+        // The same message, pushed once before: what the transcript held before this write says nothing of it.
+        append(&path, &enqueue("01AAA"));
+        let mut pushed = Pushed::before(std::slice::from_ref(&path));
+        assert!(pushed.arrived(std::slice::from_ref(&path), &ids).is_empty());
+        append(&path, "{\"type\":\"user\",\"message\":\"something else\"}\n");
+        assert!(pushed.arrived(std::slice::from_ref(&path), &ids).is_empty());
+        // An entry still being written when it is read is found once the rest is there.
+        let entry = enqueue("01BBB");
+        let cut = entry.find("01BBB").unwrap() + 3;
+        append(&path, &entry[..cut]);
+        assert!(pushed.arrived(std::slice::from_ref(&path), &ids).is_empty());
+        append(&path, &entry[cut..]);
+        assert_eq!(pushed.arrived(std::slice::from_ref(&path), &ids), ["01BBB"]);
+        append(&path, &enqueue("01AAA"));
+        assert_eq!(pushed.arrived(std::slice::from_ref(&path), &ids), ["01AAA"]);
+        // A transcript that wasn't there before the write (the conversation after `/clear`) is read whole.
+        let other = dir.join("next.jsonl");
+        append(&other, &enqueue("01BBB"));
+        assert_eq!(pushed.arrived(&[dir.join("missing.jsonl"), other], &ids), ["01BBB"]);
+        assert!(pushed.arrived(std::slice::from_ref(&path), &[String::new()]).is_empty(), "no id is never found");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_id_is_found_wherever_the_pieces_a_long_transcript_is_read_in_meet() {
+        let (path, dir) = transcript("pieces");
+        let id = "01JX7Q2M9ZK4T8W3R6V5N0P1AB";
+        let entry = enqueue(id);
+        let at = entry.find(id).unwrap();
+        // The id across the end of the first piece, at each place it can be cut.
+        for cut in 0..=id.len() {
+            let filler = "x".repeat((1 << 16) + id.len() - 1 - at - cut - 1);
+            std::fs::write(&path, format!("{filler}\n{entry}{}", "y".repeat(1 << 17))).unwrap();
+            let mut pushed = Pushed::default();
+            assert_eq!(pushed.arrived(std::slice::from_ref(&path), &[id.to_string()]), [id], "cut at {cut}");
+            assert!(pushed.arrived(std::slice::from_ref(&path), &[id.to_string()]).is_empty(), "read once");
+        }
+        // Written anew, shorter than what was read: read again from its start.
+        let mut pushed = Pushed::before(std::slice::from_ref(&path));
+        std::fs::write(&path, enqueue(id)).unwrap();
+        assert_eq!(pushed.arrived(std::slice::from_ref(&path), &[id.to_string()]), [id]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_an_entry_of_claude_codes_queue_says_it_records_what_it_takes_from_its_inbox() {
+        let (path, dir) = transcript("records");
+        let mut records = Records::default();
+        assert!(!records.any(&[dir.join("missing.jsonl")]), "no transcript");
+        // Talk of such an entry, in a message, is not one: its quotes are escaped there.
+        let talk = serde_json::json!({ "type": "user", "message": { "content": "{\"type\":\"queue-operation\"}" } });
+        append(&path, &format!("{talk}\n{{\"type\":\"assistant\"}}\n"));
+        assert!(!records.any(std::slice::from_ref(&path)), "an older Claude Code's transcript");
+        append(&path, &enqueue("01AAA"));
+        assert!(records.any(std::slice::from_ref(&path)));
+        // Its Claude Code writes them: so it does in a conversation that has none yet.
+        assert!(records.any(&[dir.join("missing.jsonl")]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

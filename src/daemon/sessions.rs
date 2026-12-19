@@ -61,12 +61,8 @@ impl Daemon {
     pub(super) fn register(self: &Arc<Self>, conn: Option<u64>, reg: SessionReg, git: GitInfo) -> Result<Registered> {
         let (registered, pending) = self.register_quiet(conn, reg, git)?;
         let key = pending.0;
-        let mut g = self.inner.lock().unwrap();
-        // What was pushed into it before and never confirmed is not pushed afresh.
-        if registered.enqueue_ack {
-            self.resume_enqueue(&mut g, &key);
-        }
         if !pending.1.is_empty() {
+            let mut g = self.inner.lock().unwrap();
             self.deliver(&mut g, &key, pending.1, true);
         }
         Ok(registered)
@@ -106,8 +102,6 @@ impl Daemon {
             bail!("the connection that registered this session has closed");
         }
         let key = reg.key.clone();
-        // Only a Claude Code session's own client can confirm what was pushed into it.
-        reg.enqueue_ack &= conn.is_some() && reg.agent == agent::CLAUDE_CODE;
         if reg.agent == "antigravity" && conn.is_some() && reg.tier == Tier::Push {
             let allowed =
                 g.store.native_app_roots(&key)?.is_some_and(|roots| roots.iter().all(|root| !self.cfg.off_in(root)));
@@ -153,9 +147,6 @@ impl Daemon {
                 l.conn = conn;
                 l.attached = true;
                 l.mcp_push = reg.tier == Tier::Push;
-                // The client that serves it now says how its pushes are confirmed, and is pushed to again.
-                l.reg.enqueue_ack = reg.enqueue_ack;
-                l.ack_missed = false;
             }
             // A hosted assistant the relay carries stays `pull`, whatever tier it is registered with again.
             if !l.relayed() {
@@ -219,8 +210,6 @@ impl Daemon {
                     stop_gen: 0,
                     attached,
                     mcp_push,
-                    pushed: HashMap::new(),
-                    ack_missed: false,
                     mailbox: key == TERMINAL,
                     codex_home: None,
                     introduced: false,
@@ -232,12 +221,12 @@ impl Daemon {
         }
         let l = &g.live[&key];
         g.store.upsert_session(&remembered(l, now), &self.person)?;
-        let (name, enqueue_ack) = (l.name.clone(), l.reg.enqueue_ack);
+        let name = l.name.clone();
         let address = self.addr(&name);
         let pending: Vec<Message> = g.pending(&address)?;
         let wake: Vec<Message> = pending.iter().filter(|m| m.wake).cloned().collect();
         log(&format!("session {address} registered"));
-        Ok((Registered { name, address, unread: pending.len() as u32, enqueue_ack }, (key, wake)))
+        Ok((Registered { name, address, unread: pending.len() as u32 }, (key, wake)))
     }
 
     /// My session names on my other machines, so my addresses stay unique across them (see [`names_elsewhere`]).
@@ -461,7 +450,7 @@ impl Daemon {
         g.store.upsert_session(&remembered(live, now), &self.person)?;
         g.store.set_former(&live.name, live.former.as_deref(), live.told_renamed)?;
         let address = self.addr(&live.name);
-        let (name, enqueue_ack) = (live.name.clone(), live.reg.enqueue_ack);
+        let name = live.name.clone();
         let unread = if reclaim {
             self.arrived.notify_waiters();
             self.presence_changed();
@@ -469,7 +458,7 @@ impl Daemon {
         } else {
             g.store.unread_count(&address)?
         };
-        Ok(Some((Registered { name, unread, address, enqueue_ack }, reclaim)))
+        Ok(Some((Registered { name, unread, address }, reclaim)))
     }
 
     pub(super) fn unread(&self, key: &str) -> Result<Unread> {
@@ -565,7 +554,6 @@ impl Daemon {
                 tier: Tier::Pull,
                 name,
                 claude_dir: None,
-                enqueue_ack: false,
             };
             self.register_quiet(None, reg, git)?;
         }
@@ -785,9 +773,6 @@ impl Daemon {
                         && l.last_hook.is_some_and(|at| now - at < HOOK_TTL_MS))
             {
                 l.conn = None;
-                // Its client is gone, and with it the tool that confirms a push: as for a session that never had one.
-                l.reg.enqueue_ack = false;
-                l.ack_missed = false;
                 if l.reg.agent == "antigravity" {
                     l.reg.tier = Tier::Turn;
                     l.mcp_push = false;
@@ -1001,7 +986,6 @@ mod tests {
             tier: Tier::Push,
             name: None,
             claude_dir: None,
-            enqueue_ack: false,
         }
     }
 
@@ -1015,7 +999,6 @@ mod tests {
             tier: Tier::Pull,
             name: name.map(str::to_string),
             claude_dir: None,
-            enqueue_ack: false,
         }
     }
 
@@ -2605,7 +2588,6 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
-            enqueue_ack: false,
         };
         let err = d.register_quiet(None, reg("codex:1", "/work/private/notes"), GitInfo::default()).unwrap_err();
         assert_eq!(err.to_string(), OFF_HERE);
@@ -2628,7 +2610,6 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
-            enqueue_ack: false,
         };
         // Claude Code's `/clear`: its MCP server now registers the new conversation.
         assert_eq!(
@@ -2701,7 +2682,6 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
-            enqueue_ack: false,
         };
         assert_eq!(d.register_quiet(Some(1), reg, GitInfo::default()).unwrap_err().to_string(), OFF_HERE);
         // Another session, mid-turn: while c1 is mid-turn too, a call naming no session can't be handed its key.
