@@ -262,6 +262,21 @@ pub fn locked(path: &Path) -> bool {
     File::options().write(true).open(path).is_err_and(|e| e.raw_os_error() == Some(held))
 }
 
+/// Lets this process open as many files as it may, up to a number every system takes. launchd starts a service with 256,
+/// and the daemon holds one for every agent session, besides its own.
+#[cfg(unix)]
+pub fn raise_open_files() {
+    const ENOUGH: libc::rlim_t = 10_240; // macOS's OPEN_MAX, the most it promises to take
+    // SAFETY: both calls only read or write `limit`, which outlives them.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max.min(ENOUGH) {
+            limit.rlim_cur = limit.rlim_max.min(ENOUGH);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
 #[cfg(unix)]
 pub fn chmod(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -377,6 +392,21 @@ impl NoWindow for tokio::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_open_file_limit_is_raised_as_far_as_it_may_be_and_never_lowered() {
+        let limit = || unsafe {
+            let mut l: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut l), 0);
+            l
+        };
+        let before = limit();
+        raise_open_files();
+        let after = limit();
+        assert!(after.rlim_cur >= before.rlim_cur.max(before.rlim_max.min(10_240)));
+        assert_eq!(after.rlim_max, before.rlim_max);
+    }
 
     /// An empty folder of its own, and the names in it, for the tests of `write_atomic`.
     fn folder() -> std::path::PathBuf {
