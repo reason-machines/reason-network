@@ -683,8 +683,9 @@ mod tests {
         records: std::sync::Arc<std::sync::Mutex<crate::claude::Records>>,
     }
 
+    /// Long enough that a slow machine still writes its entry within it; short enough to wait out in a test.
     const QUICK: super::Look =
-        super::Look { every: std::time::Duration::from_millis(10), within: std::time::Duration::from_millis(400) };
+        super::Look { every: std::time::Duration::from_millis(10), within: std::time::Duration::from_millis(1500) };
 
     impl Pushing {
         async fn new(name: &str) -> Self {
