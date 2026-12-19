@@ -631,9 +631,14 @@ impl Daemon {
             "queued: delivered within seconds once the session is idle"
         } else if l.reg.agent == "cli" {
             "queued: it gets it the next time it listens"
-        } else if !codex_turn && l.status.as_ref().is_some_and(|(s, _)| s == "idle") {
-            // No turn is running, and its hooks only run inside one: nothing here starts the session.
-            "queued: the session is idle and nothing wakes it; it sees it in its next turn, once its user prompts it"
+        } else if !codex_turn
+            && l.status.as_ref().is_some_and(|(s, _)| s == "idle")
+            && !(l.reg.agent == "antigravity" && g.antigravity_conn.is_some())
+        {
+            // Its hooks only run inside a turn, and nothing here starts one. "idle" is only the last
+            // hook's word (a Stop that handed over mail, or an agent with no prompt hook, also reads
+            // idle), so the note says "looks". The Antigravity App's sidecar delivers by itself.
+            "queued: the session looks idle; if it is, it sees it in its next turn, once its user prompts it"
         } else {
             "queued: it sees it at its next tool call or when its turn ends"
         };
@@ -1466,7 +1471,29 @@ mod tests {
         set("idle");
         let res = d.send("codex:1".into(), &to, "while idle", None, true, false, None, Vec::new()).await.unwrap();
         assert_eq!(res.recipients[0].state, "queued");
-        assert!(res.recipients[0].note.contains("idle and nothing wakes it"), "{}", res.recipients[0].note);
+        assert!(res.recipients[0].note.contains("looks idle"), "{}", res.recipients[0].note);
+    }
+
+    #[tokio::test]
+    async fn mail_for_an_idle_antigravity_session_with_its_sidecar_attached_does_not_say_it_waits_for_a_prompt() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let agy =
+            SessionReg { agent: "antigravity".into(), tier: Tier::Turn, cwd: "/work/web".into(), ..codex("agy:1") };
+        let to = d.register(Some(2), agy, crate::git::GitInfo::default()).unwrap().address;
+        {
+            let mut g = d.inner.lock().unwrap();
+            g.antigravity_conn = Some(99);
+            let l = g.live.get_mut("agy:1").unwrap();
+            l.last_hook = Some(util::now_ms());
+            l.status = Some(("idle".into(), util::now_ms()));
+        }
+        let res = d.send("codex:1".into(), &to, "while idle", None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!(res.recipients[0].state, "queued");
+        assert!(!res.recipients[0].note.contains("looks idle"), "the sidecar delivers it: {}", res.recipients[0].note);
+        d.inner.lock().unwrap().antigravity_conn = None;
+        let res = d.send("codex:1".into(), &to, "no sidecar", None, true, false, None, Vec::new()).await.unwrap();
+        assert!(res.recipients[0].note.contains("looks idle"), "{}", res.recipients[0].note);
     }
 
     const HOUR: i64 = 3_600_000;
