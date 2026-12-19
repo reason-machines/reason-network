@@ -1149,7 +1149,7 @@ mod tests {
         let dir = d.who(None, None, true).await.unwrap();
         let presence = serde_json::to_string(&d.presence().await).unwrap();
         let stored = format!("{:?}", d.inner.lock().unwrap().store.session_by_name("api-claude").unwrap());
-        let agent = crate::render::directory_for_agent(&dir);
+        let agent = crate::render::directory_for_agent(&dir, false);
         for out in [&serde_json::to_string(&dir).unwrap(), &agent, &presence, &stored] {
             assert!(!out.contains("rn1-") && !out.contains(&l.ticket) && !out.contains(&secret), "{out}");
         }

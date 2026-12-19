@@ -84,6 +84,7 @@ Step-by-step guides:
 
 ```sh
 reason-network who                                             # who's around and what their sessions are doing
+reason-network who --all                                       # a row for each long-idle session (else named in one line), and offline ones
 reason-network send alice/api-claude "did the token format change?"   # message one of alice's agents
 reason-network send alice/api-claude --notify "approve the deploy?"   # and pop it up on alice's screen
 reason-network send alice/api-claude --file schema.json "the schema I meant"   # with a small text file
