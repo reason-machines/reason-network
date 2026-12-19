@@ -8,18 +8,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The binary, keeping its state in `home` and starting no service, updater, tray or mDNS.
+/// The binary, keeping its state in `home` and starting no service, updater, tray or mDNS. It gets no other
+/// environment, so no variable (CLAUDE_CONFIG_DIR, CODEX_HOME, …) points it at the agent folders of whoever runs it.
 fn reason_network(home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_reason-network"));
-    c.env("HOME", home)
+    c.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
         .env("REASON_NETWORK_HOME", home)
         .env("REASON_NETWORK_NO_UPDATE", "1")
         .env("REASON_NETWORK_NO_TRAY", "1")
         .env("REASON_NETWORK_NO_MDNS", "1")
-        .env("REASON_NETWORK_NO_SERVICE", "1")
-        // Nor the sessions of whoever runs the test.
-        .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("CODEX_HOME");
+        .env("REASON_NETWORK_NO_SERVICE", "1");
     c
 }
 
