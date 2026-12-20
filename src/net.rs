@@ -1769,6 +1769,31 @@ mod tests {
         assert!(joined.unreachable);
     }
 
+    #[tokio::test]
+    async fn trusting_the_system_store_binds_and_still_reaches_a_teammate() {
+        // Binding builds the operating system's verifier, as the daemon does with `relay_tls = "system"`.
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let (net, addr) = on_loopback(&daemon).await;
+        let bound = bind(SecretKey::generate(), Some("https://relay.example.com"), false, None, RelayTls::System)
+            .await
+            .unwrap();
+        assert_eq!(bound.relay_tls, RelayTls::System);
+        // Teammates are authenticated by their keys, not by those roots: a teammate on the compiled-in ones answers.
+        let req = JoinRequest {
+            team: "0".repeat(32),
+            secret: "0".repeat(32),
+            person: "alex".into(),
+            machine: "mini".into(),
+            proof: None,
+            owner_only: false,
+        };
+        let joined =
+            tokio::time::timeout(JOIN_WAIT * 2, join(&bound.endpoint, &[], &[addr], &req)).await.expect("answered");
+        assert!(!joined.unreachable, "{:?}", joined.result.err());
+        bound.endpoint.close().await;
+        net.shutdown().await;
+    }
+
     /// A network for `daemon`, and where to dial it on this machine.
     async fn on_loopback(daemon: &Arc<Daemon>) -> (Arc<Net>, EndpointAddr) {
         let relay = "https://relay.example.com";
