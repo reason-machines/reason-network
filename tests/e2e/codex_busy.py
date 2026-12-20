@@ -1,4 +1,8 @@
-"""Codex delivery routing against an isolated daemon, a queue-accepting fake CLI and fake rollouts.
+"""Codex busy/idle and delivery routing against an isolated daemon, a queue-accepting fake CLI and fake rollouts.
+
+The directory says a thread is busy while its turn runs, however long, and idle once its rollout records the turn's
+end, also when no Stop hook said so (#274): the turn was interrupted or failed, or it was an internal subagent's, whose
+hooks run as the thread's own.
 
 Mail to a Codex turn that is still running waits for its next PostToolUse (or Stop), however long the turn runs.
 Mail to a thread whose last turn ended (completed, interrupted or failed: the last two run no Stop hook) wakes it
@@ -13,7 +17,6 @@ Codex does (`task_started`, then `task_complete` or `turn_aborted`); the fake CL
 import json
 import os
 import queue
-import shutil
 import socket
 import sqlite3
 import subprocess
@@ -42,9 +45,7 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
     off_dir = os.path.join(d, "personal")
     fake = os.path.join(d, "codex")
     with open(fake, "w") as f:
-        # A current Codex: its `codex queue --help` names `--resume` (the daemon asks it, not logged here).
-        f.write('#!/bin/sh\n[ "$*" = "queue --help" ] && { echo "  --resume"; exit 0; }\n'
-                'printf "%s\\n" "$3" >> "$CODEX_ATTEMPT_LOG"\n'
+        f.write('#!/bin/sh\nprintf "%s\\n" "$3" >> "$CODEX_ATTEMPT_LOG"\n'
                 'case "$*" in *"refuse this"*) echo "no app-server" >&2; exit 1;; esac\n'
                 'printf "%s\\n" "$*" >> "$CODEX_QUEUE_LOG"\n'
                 'printf "%s %s\\n" "${CODEX_HOME:-default}" "$3" >> "$CODEX_HOME_LOG"\n')
@@ -54,19 +55,6 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
                REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_MACHINE="box",
                REASON_NETWORK_CODEX_BIN=fake, CODEX_QUEUE_LOG=queue_log, CODEX_HOME_LOG=home_log,
                CODEX_ATTEMPT_LOG=attempt_log)
-
-    # Codex homes with an app-server daemon answering on their control socket, which `codex queue --resume` loads a
-    # thread through: offline wake mail goes to Codex only then. Short paths: a socket's path must fit ~100 bytes.
-    short = tempfile.mkdtemp(prefix="rnc-", dir="/tmp")
-    app_servers = []
-
-    def app_server(home):
-        os.makedirs(os.path.join(home, "app-server-control"), exist_ok=True)
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.bind(os.path.join(home, "app-server-control", "app-server-control.sock"))
-        s.listen(64)
-        app_servers.append(s)
-        return s
 
     def run(*args, payload=None, cwd=d, home=None):
         e = dict(env, CODEX_HOME=home) if home else env
@@ -96,10 +84,10 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
             with open(self.rollout, "a") as f:
                 f.write(json.dumps(line) + "\n")
 
-        def hook(self, event, cwd=None):
+        def hook(self, event, cwd=None, rollout=None):
             payload = {"session_id": f"thread-{self.name}", "cwd": cwd or self.cwd}
-            if self.rollout:
-                payload["transcript_path"] = self.rollout
+            if rollout or self.rollout:
+                payload["transcript_path"] = rollout or self.rollout
             return run("hook", "codex", event, payload=payload, cwd=cwd or self.cwd, home=self.home)
 
         def start_turn(self):
@@ -108,6 +96,11 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
 
         def send(self, body, *flags):
             return run("send", self.name, *flags, body)
+
+        def status(self):
+            """What the directory says the thread is: busy or idle."""
+            sessions = json.loads(run("who", "--json"))["sessions"]
+            return next((s["status"] for s in sessions if s["name"] == self.name), None)
 
     def queued(body=None):
         """How many queue commands carried `body`; without one, the bodies queued so far (for failure details)."""
@@ -164,8 +157,6 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         out = t.send("idle message")
         check("idle: the sender hears it is queued into Codex", "queued into the Codex session" in out, out)
         check("idle: woken through codex queue", queued_within("idle message", 5), queued())
-        # A live session's thread is loaded: queued into as it is, never with --resume (that is for an offline one).
-        check("idle: …without --resume", f"queue --thread thread-{t.name} --message" in open(queue_log).read(), queued())
         check("idle: the queue's success counts as delivered", read("idle message"))
         check("idle: …and no hook shows it again", t.hook("post-tool-use") == "")
         check("idle: run against the daemon's own CODEX_HOME", f"default thread-{t.name}" in homes(), homes())
@@ -186,7 +177,9 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         t = Thread("interrupted")
         t.start_turn()
         t.hook("post-tool-use")
+        check("interrupted: busy while the turn runs", t.status() == "busy", t.status())
         t.record("turn_aborted", turn_id="t", reason="interrupted")  # no Stop
+        check("interrupted: idle once the rollout records it, with no Stop hook", t.status() == "idle", t.status())
         t.send("after interrupt")
         check("interrupted: new mail wakes through codex queue right away", queued_within("after interrupt", 10),
               queued())
@@ -264,6 +257,7 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         t = Thread("norollout", transcript=False)
         t.hook("user-prompt-submit")
         t.hook("post-tool-use")
+        check("no rollout known: busy as its hooks said", t.status() == "busy", t.status())
         t.send("no rollout message")
         check("no rollout known: woken through codex queue, as before", queued_within("no rollout message", 5),
               queued())
@@ -291,18 +285,13 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
 
     def resumed():
         # #197: mail for a thread seen within the day starts its turn when it is resumed; its hooks don't show it too.
-        # Codex unloads an idle thread (SessionEnd) though the app is still running: the mail asks Codex to resume
-        # that same thread (`codex queue --resume`), never a new chat.
-        home = os.path.join(short, "c")
+        home = os.path.join(d, "codex-c")
         t = offline("resumed", home=home)
-        app_server(home)
         out = t.send("while you were away")
-        check("offline, seen recently: the sender hears Codex is asked to resume it",
-              "Codex is asked to load that same thread again" in out, out)
-        check("offline, seen recently: queued into the thread while an app-server answers",
-              queued_within("while you were away", 5), queued())
-        check("offline, seen recently: …with --resume, by its own id",
-              f"queue --thread thread-{t.name} --resume --message" in open(queue_log).read(), queued())
+        check("offline, seen recently: the sender hears it starts a turn now or on resume",
+              "starts a turn now if Codex can load the thread, or else when the thread is resumed" in out, out)
+        check("offline, seen recently: queued into the thread", queued_within("while you were away", 5), queued())
+        check("offline, seen recently: …with Codex asked to load it", queued(f"--thread thread-{t.name} --resume ") == 1)
         check("offline, seen recently: …against its CODEX_HOME", f"{os.path.realpath(home)} thread-{t.name}" in homes(),
               homes())
         check("offline, seen recently: counts as delivered", read("while you were away"))
@@ -313,44 +302,9 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         out = t.send("now that you're back")
         check("offline, seen recently: back online at its first turn", "queued into the Codex session" in out, out)
 
-    def no_app_server():
-        # Review of #218: with no app-server on its home's control socket (Codex Desktop runs its own over stdio, so
-        # there this is the usual case), the mail goes to `codex queue` without --resume, as before #218: Codex holds
-        # it and starts a turn when the person opens the thread.
-        home = os.path.join(short, "n")
-        t = offline("desktop", home=home)
-        out = t.send("desktop away")
-        check("offline, no app-server: the sender hears it starts a turn when the thread is opened",
-              "it starts when they open it" in out, out)
-        check("offline, no app-server: queued into the thread", queued_within("desktop away", 5), queued())
-        check("offline, no app-server: …without --resume",
-              f"queue --thread thread-{t.name} --message" in open(queue_log).read(), queued())
-        check("offline, no app-server: counts as delivered", read("desktop away"))
-        t.send("desktop again")
-        check("offline, no app-server: later mail goes alone; what Codex took is not queued again",
-              queued_within("desktop again", 5) and queued("desktop away") == 1, queued())
-
-    def archived():
-        # A thread the person archived in Codex (its rollout moved to archived_sessions/): never brought back.
-        home = os.path.join(d, "codex-d")
-        t = offline("archived", home=home)
-        os.makedirs(os.path.join(home, "archived_sessions"), exist_ok=True)
-        open(os.path.join(home, "archived_sessions", f"rollout-2026-11-10T09-00-00-thread-{t.name}.jsonl"), "w").close()
-        out = t.send("archived thread message")
-        check("offline, archived: the sender hears an archived one waits for the person",
-              "If the person archived it, it waits here" in out, out)
-        # Real Codex refuses to queue into an archived thread ("session ... is archived"): nothing is run for it, and the
-        # mail waits here, unread, for the thread's hooks once the person unarchives and uses it.
-        time.sleep(3)
-        check("offline, archived: no codex queue runs for it",
-              f"--thread thread-{t.name} " not in (open(queue_log).read() if os.path.exists(queue_log) else ""), queued())
-        check("offline, archived: the mail is still unread here", not read("archived thread message", secs=1))
-
     def refused():
         # `codex queue` fails: the mail stays unread and the first hook of the resumed thread shows it, once.
-        home = os.path.join(short, "r")
-        app_server(home)
-        t = offline("refused", home=home)
+        t = offline("refused")
         t.send("refuse this message")
         time.sleep(2)
         check("offline, codex queue fails: the mail stays unread", not read("refuse this message", secs=1))
@@ -399,8 +353,51 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         t.hook("post-tool-use")
         t.record("task_complete", turn_id="t", last_agent_message=None,
                  error={"message": "stream disconnected"})  # a failed turn: no Stop
+        check("failed turn: idle once the rollout records it, with no Stop hook", t.status() == "idle", t.status())
         t.send("after failure")
         check("failed turn: mail wakes through codex queue right away", queued_within("after failure", 10), queued())
+
+    def starting():
+        # The next prompt's hook runs before Codex has written that turn's start: the rollout still ends with the
+        # turn before, which says nothing of this one.
+        t = Thread("starting")
+        t.start_turn()
+        t.hook("stop")
+        t.record("task_complete", turn_id="t")
+        check("turn starting: idle after Stop", t.status() == "idle", t.status())
+        t.hook("user-prompt-submit")
+        time.sleep(3)
+        check("turn starting: busy before the rollout records its start", t.status() == "busy", t.status())
+        t.record("task_started", turn_id="u")
+        check("turn starting: busy once it does", t.status() == "busy", t.status())
+        t.record("task_complete", turn_id="u", error={"message": "stream disconnected"})  # no Stop
+        check("turn starting: idle once the rollout records its end", t.status() == "idle", t.status())
+
+    def subagent():
+        # A subagent's hooks run under its thread's session id and name the subagent's own rollout; no Stop hook runs
+        # for an internal one.
+        t = Thread("subagent")
+        sub = os.path.join(d, "rollout-subagent-child.jsonl")
+
+        def record(kind):
+            with open(sub, "a") as f:
+                f.write(json.dumps({"type": "event_msg", "payload": {"type": kind, "turn_id": "s"}}) + "\n")
+
+        t.start_turn()
+        record("task_started")
+        t.hook("post-tool-use", rollout=sub)
+        record("task_complete")
+        check("subagent done: busy while the turn that started it runs", t.status() == "busy", t.status())
+        t.hook("post-tool-use")
+        t.hook("stop")
+        t.record("task_complete", turn_id="t")
+        check("subagent: idle after Stop", t.status() == "idle", t.status())
+        # One still at work after the thread's own turn ended.
+        record("task_started")
+        t.hook("post-tool-use", rollout=sub)
+        check("subagent after the turn: busy while it runs", t.status() == "busy", t.status())
+        record("task_complete")
+        check("subagent after the turn: idle once its rollout records the end", t.status() == "idle", t.status())
 
     def continued():
         # Stop hands over mail (decision: block), so the turn goes on; mail for it still waits for the hook.
@@ -423,6 +420,7 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         t.start_turn()
         t.hook("post-tool-use")
         time.sleep(LONG)
+        check("long tool call: still busy, with no hook since it began", t.status() == "busy", t.status())
         t.send("during the long call")
         time.sleep(3)
         check("long tool call: mail during it is not queued behind the turn", queued("during the long call") == 0,
@@ -502,8 +500,9 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
             cx.kill()
             cx.wait()
 
-        scenarios = [busy, idle, ending, interrupted, interrupted_pending, unconfirmed, failed, continued, no_rollout,
-                     other_home, resumed, no_app_server, archived, refused, off_folder, stale, long_call, long_gap, long_turn]
+        scenarios = [busy, idle, ending, interrupted, interrupted_pending, unconfirmed, failed, starting, subagent,
+                     continued, no_rollout, other_home, resumed, refused, off_folder, stale, long_call, long_gap,
+                     long_turn]
         print(f"Running {len(scenarios)} scenarios at once; the long ones wait {LONG} seconds", flush=True)
         threads = [threading.Thread(target=s) for s in scenarios]
         for th in threads:
@@ -522,9 +521,6 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         check("restart: …and is not queued", queued("across a restart") == 0, queued())
     finally:
         run("stop")
-        for s in app_servers:
-            s.close()
-        shutil.rmtree(short, ignore_errors=True)
 
     failed_count = results.count(False)
     print(f"\n{len(results) - failed_count}/{len(results)} passed")
