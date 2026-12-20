@@ -1,6 +1,7 @@
 //! Keeps a standalone install up to date: every few hours the daemon looks for a newer release and, if there is one,
 //! installs it over its own binary (with the install.sh, or install.ps1 on Windows, it shipped with, which checks the
-//! archive's checksum before running it) and restarts on it.
+//! archive's checksum before running it, taking that from the release's signed manifest where this build can check one,
+//! see [`crate::release`]) and restarts on it.
 //! Off with `auto_update = false`; never for builds run from a source tree, nor for the build the Reason CLI pins
 //! (in `~/.reason/bin`), which updates with the CLI.
 
@@ -39,6 +40,9 @@ async fn update() -> Result<Option<String>> {
     if !newer(&latest, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
+    // The release's signed manifest, where this build can check one: it settles what the archives must be, and a
+    // release that isn't what it is signed to be is not installed. Before anything is downloaded.
+    let checked = crate::release::check_release(&latest, env!("CARGO_PKG_VERSION")).await?;
     let dir = crate::util::current_exe()?.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let exe = dir.join(format!("{}{}", crate::AGENT_NAME, std::env::consts::EXE_SUFFIX));
     let waiting = crate::migrate::waiting(&exe);
@@ -50,6 +54,17 @@ async fn update() -> Result<Option<String>> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    match checked {
+        // That release's files, whichever release is the latest by the time the script downloads them, and the
+        // checksums from the manifest: the script takes none from the `.sha256` files next to the archives.
+        crate::release::Checked::Signed(sums) => {
+            cmd.env("REASON_NETWORK_VERSION", format!("v{latest}")).env("REASON_NETWORK_SHA256SUMS", sums);
+        }
+        crate::release::Checked::Unchecked(why) => {
+            log(&format!("installing {latest} without its signed manifest: {why}"));
+            cmd.env_remove("REASON_NETWORK_SHA256SUMS");
+        }
+    }
     // In its own process group, so a timeout kills the whole install (its curls too). (On Windows the installer is
     // one PowerShell, which `kill_on_drop` ends.)
     #[cfg(unix)]
@@ -114,7 +129,7 @@ async fn latest_version() -> Result<String> {
 }
 
 /// `a` is a later version than `b` (`major.minor.patch`).
-fn newer(a: &str, b: &str) -> bool {
+pub(crate) fn newer(a: &str, b: &str) -> bool {
     let parse = |v: &str| -> Vec<u64> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
     parse(a) > parse(b)
 }

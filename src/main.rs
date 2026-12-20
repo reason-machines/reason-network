@@ -20,6 +20,7 @@ mod paths;
 mod proof;
 mod proto;
 mod relays;
+mod release;
 mod render;
 mod setup;
 mod store;
@@ -1006,19 +1007,26 @@ Add-Type -TypeDefinition $env:RN_TEST_SOURCE -OutputAssembly $env:RN_TEST_BUILD 
         let archive = std::fs::read(&archive).unwrap();
         let sum = data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, &archive).as_ref());
 
-        // Each case: whether the checksum is right, the release's version, the version the update says is running
-        // (None: `upgrade` by hand), and whether it is installed.
-        for (name, right_sum, version, running, installs) in [
-            ("right", true, "1.0.1", None, true),
-            ("wrong", false, "1.0.1", None, false),
-            ("later", true, "1.0.1", Some("1.0.0"), true),
-            ("same", true, "1.0.1", Some("1.0.1"), false),
+        // Each case: whether the checksum file next to the archive is right, whether the update has the release's signed
+        // checksums (`REASON_NETWORK_SHA256SUMS`: None without them, else whether they are right: they count, and the
+        // file doesn't), the release's version, the version the update says is running (None: `upgrade` by hand), and
+        // whether it is installed.
+        for (name, right_sum, signed, version, running, installs) in [
+            ("right", true, None, "1.0.1", None, true),
+            ("wrong", false, None, "1.0.1", None, false),
+            ("later", true, None, "1.0.1", Some("1.0.0"), true),
+            ("same", true, None, "1.0.1", Some("1.0.1"), false),
             // By number, not by letter.
-            ("older", true, "1.0.9", Some("1.0.10"), false),
+            ("older", true, None, "1.0.9", Some("1.0.10"), false),
             // By the numbers alone: what follows them makes a version neither later nor earlier.
-            ("later-rc", true, "1.0.2-rc1", Some("1.0.1"), true),
-            ("same-rc", true, "1.0.1-rc1", Some("1.0.1"), false),
+            ("later-rc", true, None, "1.0.2-rc1", Some("1.0.1"), true),
+            ("same-rc", true, None, "1.0.1-rc1", Some("1.0.1"), false),
+            ("signed", true, Some(true), "1.0.1", Some("1.0.0"), true),
+            ("signed-file-wrong", false, Some(true), "1.0.1", Some("1.0.0"), true),
+            ("signed-wrong", true, Some(false), "1.0.1", Some("1.0.0"), false),
         ] {
+            let right_sum_counts = signed.unwrap_or(right_sum);
+            let real_sum = sum.clone();
             let sum = if right_sum { sum.clone() } else { "0".repeat(64) };
             // The release's download address: the archive and its checksum, to whatever asks, one at a time.
             let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1058,9 +1066,15 @@ Add-Type -TypeDefinition $env:RN_TEST_SOURCE -OutputAssembly $env:RN_TEST_BUILD 
                 .env("TMP", &temp)
                 .env_remove("REASON_NETWORK_VERSION")
                 .env_remove("REASON_NETWORK_NEWER_THAN")
+                .env_remove("REASON_NETWORK_SHA256SUMS")
                 .stdin(std::process::Stdio::null());
             if let Some(running) = running {
                 cmd.env("REASON_NETWORK_NEWER_THAN", running);
+            }
+            if let Some(right) = signed {
+                let arch = if std::env::consts::ARCH == "aarch64" { "aarch64" } else { "x86_64" };
+                let sum = if right { real_sum } else { "1".repeat(64) };
+                cmd.env("REASON_NETWORK_SHA256SUMS", format!("{sum}  reason-network-{arch}-pc-windows-msvc.zip\n"));
             }
             // On its own thread, so that an install that never ends fails the test.
             let (done, ended) = std::sync::mpsc::channel();
@@ -1076,7 +1090,7 @@ Add-Type -TypeDefinition $env:RN_TEST_SOURCE -OutputAssembly $env:RN_TEST_BUILD 
                 let left = Command::new(&exe).env("RN_TEST_VERSION", version).output().unwrap();
                 assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), format!("reason-network {version}"), "{name}");
                 assert!(ran.exists(), "{name}: the installer asks the build for its version");
-            } else if right_sum {
+            } else if right_sum_counts {
                 // It is run to ask its version, and not installed.
                 let running = running.unwrap_or_default();
                 assert!(!out.status.success(), "{name}");

@@ -10,7 +10,9 @@
 #
 # Environment: REASON_NETWORK_BIN_DIR (default ~/.local/bin), REASON_NETWORK_VERSION (a tag like v0.10.4; default latest), REASON_NETWORK_REPO,
 # REASON_NETWORK_DOWNLOAD_BASE (a mirror serving the release files), REASON_NETWORK_NO_PROMPT (never ask anything: updates),
-# REASON_NETWORK_NEWER_THAN (the version that is running: install only a later one, as the daemon's own updates do).
+# REASON_NETWORK_NEWER_THAN (the version that is running: install only a later one, as the daemon's own updates do),
+# REASON_NETWORK_SHA256SUMS (the archives' checksums, as lines of "<sha256>  <archive>", which the daemon's updates take
+# from the release's signed manifest: the archive is checked against these, and its .sha256 file isn't downloaded).
 set -eu
 
 repo="${REASON_NETWORK_REPO:-reason-machines/reason-network}"
@@ -72,10 +74,23 @@ fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
+archive="reason-network-$target.tar.gz"
 say "Downloading reason-network for $target..."
-curl -fsSL "$base/reason-network-$target.tar.gz" -o "$tmp/reason-network.tar.gz" || die "download failed ($base/reason-network-$target.tar.gz)"
-curl -fsSL "$base/reason-network-$target.tar.gz.sha256" -o "$tmp/sum" || die "checksum download failed; not installing"
-want="$(cut -d' ' -f1 < "$tmp/sum")"
+curl -fsSL "$base/$archive" -o "$tmp/reason-network.tar.gz" || die "download failed ($base/$archive)"
+if [ -n "${REASON_NETWORK_SHA256SUMS:-}" ]; then
+  # The checksums the release's signed manifest gives (the daemon's updates check that): not the file next to the
+  # archive, which whoever can change the archive can change too. Lines of "<sha256>  <archive>", as such a file has.
+  want=""
+  while read -r sum name; do
+    if [ "$name" = "$archive" ]; then want="$sum"; fi
+  done <<EOF
+$REASON_NETWORK_SHA256SUMS
+EOF
+  [ -n "$want" ] || die "$archive isn't in the release's signed checksums; not installing"
+else
+  curl -fsSL "$base/$archive.sha256" -o "$tmp/sum" || die "checksum download failed; not installing"
+  want="$(cut -d' ' -f1 < "$tmp/sum")"
+fi
 if command -v shasum >/dev/null 2>&1; then
   got="$(shasum -a 256 "$tmp/reason-network.tar.gz" | cut -d' ' -f1)"
 else

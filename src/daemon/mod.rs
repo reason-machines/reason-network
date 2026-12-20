@@ -12,7 +12,7 @@ mod reason;
 pub mod runtime;
 mod sessions;
 mod teamops;
-mod update;
+pub(crate) mod update;
 
 use crate::{
     config::Config,

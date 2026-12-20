@@ -8,7 +8,9 @@
 # From cmd or another shell, wrap it: powershell -c "<the line>".
 # Environment: REASON_NETWORK_BIN_DIR (default ~\.local\bin), REASON_NETWORK_VERSION (default latest), REASON_NETWORK_REPO,
 # REASON_NETWORK_DOWNLOAD_BASE (a mirror serving the release files), REASON_NETWORK_NO_PROMPT (never ask anything: updates),
-# REASON_NETWORK_NEWER_THAN (the version that is running: install only a later one, as the daemon's own updates do).
+# REASON_NETWORK_NEWER_THAN (the version that is running: install only a later one, as the daemon's own updates do),
+# REASON_NETWORK_SHA256SUMS (the archives' checksums, as lines of "<sha256>  <archive>", which the daemon's updates take
+# from the release's signed manifest: the archive is checked against these, and its .sha256 file isn't downloaded).
 & {
   $ErrorActionPreference = 'Stop'
   $ProgressPreference = 'SilentlyContinue'
@@ -32,9 +34,17 @@
     Write-Host "Downloading reason-network for $target..."
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $zip = Join-Path $tmp 'reason-network.zip'
-    try { Invoke-WebRequest -UseBasicParsing "$base/reason-network-$target.zip" -OutFile $zip } catch { die "download failed ($base/reason-network-$target.zip)" }
-    try { Invoke-WebRequest -UseBasicParsing "$base/reason-network-$target.zip.sha256" -OutFile "$zip.sha256" } catch { die 'checksum download failed; not installing' }
-    $want = ([IO.File]::ReadAllText("$zip.sha256") -split '\s+')[0].ToLower()
+    $archive = "reason-network-$target.zip"
+    try { Invoke-WebRequest -UseBasicParsing "$base/$archive" -OutFile $zip } catch { die "download failed ($base/$archive)" }
+    if ($env:REASON_NETWORK_SHA256SUMS) {
+      # The checksums the release's signed manifest gives (the daemon's updates check that): not the file next to the
+      # archive, which whoever can change the archive can change too. Lines of "<sha256>  <archive>", as such a file has.
+      $want = $env:REASON_NETWORK_SHA256SUMS -split '\r?\n' | ForEach-Object { $f = $_ -split '\s+', 2; if ($f[1] -ceq $archive) { $f[0].ToLower() } } | Select-Object -First 1
+      if (-not $want) { die "$archive isn't in the release's signed checksums; not installing" }
+    } else {
+      try { Invoke-WebRequest -UseBasicParsing "$base/$archive.sha256" -OutFile "$zip.sha256" } catch { die 'checksum download failed; not installing' }
+      $want = ([IO.File]::ReadAllText("$zip.sha256") -split '\s+')[0].ToLower()
+    }
     $file = [IO.File]::OpenRead($zip)
     try { $got = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($file) | ForEach-Object { $_.ToString('x2') }) } finally { $file.Dispose() }
     if (-not $want -or $want -ne $got) { die 'checksum mismatch; not installing' }
