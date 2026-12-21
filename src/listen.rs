@@ -38,6 +38,13 @@ impl Drop for Running {
     }
 }
 
+/// Whether this process has a console (a window, or the hidden one a console program started without one gets).
+#[cfg(windows)]
+fn has_console() -> bool {
+    // SAFETY: GetConsoleWindow takes no arguments and only reads this process's console.
+    !unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null()
+}
+
 async fn run(command: &str, text: &str, timeout: Duration) -> Result<Outcome> {
     #[cfg(unix)]
     let mut cmd = Command::new("sh");
@@ -49,7 +56,13 @@ async fn run(command: &str, text: &str, timeout: Duration) -> Result<Outcome> {
     // /S strips the outer quotes and leaves the command's own quotes intact.
     cmd.args(["/S", "/C"]).raw_arg(format!("\"{command}\""));
     cmd.stdin(Stdio::piped()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).kill_on_drop(true);
-    let mut child = Running(util::no_window(cmd).spawn().context("starting listen command")?);
+    // In a console, the command shares it, so its output shows there. A command started with CREATE_NO_WINDOW gets
+    // a hidden console of its own instead. Without a console (started by a service), hide it so no window flashes.
+    #[cfg(windows)]
+    let mut cmd = if has_console() { cmd } else { util::no_window(cmd) };
+    #[cfg(unix)]
+    let mut cmd = util::no_window(cmd);
+    let mut child = Running(cmd.spawn().context("starting listen command")?);
     let mut stdin = child.0.stdin.take().unwrap();
     let result = tokio::time::timeout(timeout, async {
         // A command may exit without reading all of it (a broken pipe here): its exit status alone decides.
