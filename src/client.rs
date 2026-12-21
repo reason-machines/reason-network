@@ -124,16 +124,16 @@ impl Link {
         {
             let mut pending = conn.pending.lock().unwrap();
             if !conn.alive.load(Ordering::Relaxed) {
-                bail!("network daemon connection closed");
+                bail!(CLOSED);
             }
             pending.insert(id, PendingCall { tx, diagnostics });
         }
         if conn.tx.send(line).is_err() {
             conn.pending.lock().unwrap().remove(&id);
-            bail!("network daemon connection closed");
+            bail!(CLOSED);
         }
         let reply = match tokio::time::timeout(patience, rx).await {
-            Ok(reply) => reply.map_err(|_| anyhow!("network daemon connection closed"))?,
+            Ok(reply) => reply.map_err(|_| anyhow!(CLOSED))?,
             Err(_) => {
                 conn.pending.lock().unwrap().remove(&id);
                 let said =
@@ -263,6 +263,9 @@ fn holder(path: &std::path::Path) -> Option<u32> {
     }
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
+
+/// A call's connection to the daemon went away (it restarted, as it does after each update); the next call reconnects.
+pub const CLOSED: &str = "network daemon connection closed";
 
 /// No daemon is listening on the local socket (or named pipe), rather than replying with an error.
 pub fn daemon_not_running(e: &anyhow::Error) -> bool {

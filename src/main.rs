@@ -331,7 +331,7 @@ enum Cmd {
         #[arg(long)]
         exec: Option<String>,
         /// Command timeout in seconds; commands run one at a time, and a timeout leaves mail unread
-        #[arg(long, default_value_t = 60, requires = "exec")]
+        #[arg(long, default_value_t = 60, requires = "exec", value_parser = clap::value_parser!(u64).range(1..))]
         exec_timeout: u64,
     },
     /// Run the MCP server on stdio (what agents launch)
@@ -664,6 +664,9 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 bail!("a session name needs letters or digits");
             }
             if let Some(command) = exec {
+                if command.trim().is_empty() {
+                    bail!("--exec needs a command");
+                }
                 return tokio::select! {
                     result = listen::listen(&link, &id, wait, &command, std::time::Duration::from_secs(exec_timeout)) => result,
                     result = tokio::signal::ctrl_c() => { result?; Ok(()) }
@@ -1122,6 +1125,7 @@ Add-Type -TypeDefinition $env:RN_TEST_SOURCE -OutputAssembly $env:RN_TEST_BUILD 
         assert!(Cli::try_parse_from(["reason-network", "listen", "--exec-timeout", "1"]).is_err());
         let cli = Cli::try_parse_from(["reason-network", "listen", "--exec", "cat"]).unwrap();
         assert!(matches!(cli.cmd, Some(Cmd::Listen { exec: Some(_), exec_timeout: 60, wait: 600, .. })));
+        assert!(Cli::try_parse_from(["reason-network", "listen", "--exec", "cat", "--exec-timeout", "0"]).is_err());
     }
 
     #[test]

@@ -1,4 +1,9 @@
-use crate::{cli_session, client::Link, proto::*, render, util};
+use crate::{
+    cli_session,
+    client::{self, Link},
+    proto::*,
+    render, util,
+};
 use anyhow::{Context, Result, bail};
 use std::{future::Future, process::Stdio, sync::Arc, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command};
@@ -10,30 +15,12 @@ enum Outcome {
     Timeout,
 }
 
-struct Running {
-    child: tokio::process::Child,
-    reaped: bool,
-}
-
-impl Running {
-    fn new(child: tokio::process::Child) -> Self {
-        Self { child, reaped: false }
-    }
-
-    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        let status = self.child.wait().await?;
-        self.reaped = true;
-        Ok(status)
-    }
-}
+struct Running(tokio::process::Child);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        // After wait() the pid can be reused; only kill a process still running.
-        if self.reaped {
-            return;
-        }
-        if let Some(pid) = self.child.id() {
+        // `id()` is None once the command was waited for, so a reused pid is never killed.
+        if let Some(pid) = self.0.id() {
             #[cfg(unix)]
             // SAFETY: this child owns the process group and hasn't been reaped.
             unsafe {
@@ -62,17 +49,14 @@ async fn run(command: &str, text: &str, timeout: Duration) -> Result<Outcome> {
     // /S strips the outer quotes and leaves the command's own quotes intact.
     cmd.args(["/S", "/C"]).raw_arg(format!("\"{command}\""));
     cmd.stdin(Stdio::piped()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).kill_on_drop(true);
-    let mut child = Running::new(util::no_window(cmd).spawn().context("starting listen command")?);
-    let mut stdin = child.child.stdin.take().unwrap();
+    let mut child = Running(util::no_window(cmd).spawn().context("starting listen command")?);
+    let mut stdin = child.0.stdin.take().unwrap();
     let result = tokio::time::timeout(timeout, async {
-        let written = stdin.write_all(text.as_bytes()).await;
+        // A command may exit without reading all of it (a broken pipe here): its exit status alone decides.
+        let _ = stdin.write_all(text.as_bytes()).await;
         drop(stdin);
-        let status = child.wait().await?;
-        if !status.success() {
-            return Ok(Outcome::Failed);
-        }
-        written.context("writing message to listen command")?;
-        Ok(Outcome::Success)
+        let status = child.0.wait().await?;
+        Ok(if status.success() { Outcome::Success } else { Outcome::Failed })
     })
     .await;
     match result {
@@ -101,21 +85,50 @@ where
     Ok(())
 }
 
+/// How long a daemon call waits between tries while the daemon restarts, and how many tries it gets.
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
+const TRIES: u32 = 60;
+
+/// A daemon call that waits out a restart (the daemon restarts at each update): its lost connection comes back on the
+/// next call. Any other error, or a daemon still gone after a minute, ends `listen`.
+async fn again<T, F, Fut>(mut call: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut tries = 1;
+    loop {
+        match call().await {
+            Err(e) if tries < TRIES && (e.to_string() == client::CLOSED || client::daemon_not_running(&e)) => {
+                tries += 1;
+                tokio::time::sleep(PAUSE).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) async fn listen(link: &Arc<Link>, id: &str, wait: u64, command: &str, timeout: Duration) -> Result<()> {
     let key = format!("cli:{id}");
     loop {
-        cli_session(link, id, "stop").await?;
-        let inbox: Inbox = link.call(Request::Inbox { key: key.clone(), wait_secs: wait, peek: true }).await?;
+        again(|| cli_session(link, id, "stop")).await?;
+        let inbox: Inbox =
+            again(|| link.call(Request::Inbox { key: key.clone(), wait_secs: wait, peek: true })).await?;
         if inbox.messages.is_empty() {
             if wait == 0 {
                 return Ok(());
             }
             continue;
         }
-        cli_session(link, id, "prompt").await?;
-        deliver(&inbox.messages, command, timeout, |id| async {
-            link.call::<serde_json::Value>(Request::Delivered { key: key.clone(), ids: vec![id] }).await?;
-            Ok(())
+        again(|| cli_session(link, id, "prompt")).await?;
+        deliver(&inbox.messages, command, timeout, |id| {
+            let ids = vec![id];
+            let key = key.clone();
+            async move {
+                again(|| link.call::<serde_json::Value>(Request::Delivered { key: key.clone(), ids: ids.clone() }))
+                    .await?;
+                Ok(())
+            }
         })
         .await?;
     }
@@ -152,6 +165,39 @@ mod tests {
                 .unwrap()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_is_tried_again_and_any_other_error_is_not() {
+        let tries = Mutex::new(0);
+        let call = |fail: &'static str, times: u32| {
+            *tries.lock().unwrap() = 0;
+            let tries = &tries;
+            move || {
+                let mut n = tries.lock().unwrap();
+                *n += 1;
+                let result = if *n <= times { Err(anyhow::anyhow!(fail)) } else { Ok(*n) };
+                async move { result }
+            }
+        };
+        assert_eq!(again(call(client::CLOSED, 2)).await.unwrap(), 3);
+        assert!(again(call("not in a team", 2)).await.is_err());
+        assert_eq!(*tries.lock().unwrap(), 1);
+        assert!(again(call(client::CLOSED, TRIES)).await.is_err());
+        assert_eq!(*tries.lock().unwrap(), TRIES);
+    }
+
+    #[tokio::test]
+    async fn the_exit_status_decides_when_a_command_does_not_read_everything() {
+        let long = "x".repeat(1 << 20);
+        #[cfg(unix)]
+        let (ok, failed) = ("exit 0", "exit 3");
+        #[cfg(windows)]
+        let (ok, failed) = ("exit /b 0", "exit /b 3");
+        assert_eq!(run(ok, &long, Duration::from_secs(5)).await.unwrap(), Outcome::Success);
+        assert_eq!(run(failed, &long, Duration::from_secs(5)).await.unwrap(), Outcome::Failed);
+        #[cfg(unix)]
+        assert_eq!(run("head -c 1 >/dev/null", &long, Duration::from_secs(5)).await.unwrap(), Outcome::Success);
     }
 
     #[cfg(unix)]
