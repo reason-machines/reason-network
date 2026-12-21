@@ -1,5 +1,5 @@
 use crate::{
-    cli_session,
+    cli_hook,
     client::{self, Link},
     proto::*,
     render, util,
@@ -89,8 +89,8 @@ where
 const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
 const TRIES: u32 = 60;
 
-/// A daemon call that waits out a restart (the daemon restarts at each update): its lost connection comes back on the
-/// next call. Any other error, or a daemon still gone after a minute, ends `listen`.
+/// A daemon call that waits out a restart (the daemon restarts at each update): the next call reconnects, and the
+/// session is introduced again first (`Link::keep`). Any other error, or a daemon still away after a minute, ends `listen`.
 async fn again<T, F, Fut>(mut call: F) -> Result<T>
 where
     F: FnMut() -> Fut,
@@ -99,7 +99,7 @@ where
     let mut tries = 1;
     loop {
         match call().await {
-            Err(e) if tries < TRIES && (e.to_string() == client::CLOSED || client::daemon_not_running(&e)) => {
+            Err(e) if tries < TRIES && client::daemon_away(&e) => {
                 tries += 1;
                 tokio::time::sleep(PAUSE).await;
             }
@@ -109,9 +109,18 @@ where
 }
 
 pub(super) async fn listen(link: &Arc<Link>, id: &str, wait: u64, command: &str, timeout: Duration) -> Result<()> {
+    // The CLI dies quietly on a closed pipe; here a command that doesn't read all its message must not end `listen`:
+    // its exit status decides. (Commands start with the default again.)
+    #[cfg(unix)]
+    // SAFETY: setting a signal's disposition; nothing else in this process relies on SIGPIPE.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
     let key = format!("cli:{id}");
+    let (stop, prompt) = (cli_hook(id, "stop")?, cli_hook(id, "prompt")?);
     loop {
-        again(|| cli_session(link, id, "stop")).await?;
+        // Kept, so a restarted daemon knows this session before the next call (it starts with none).
+        again(|| link.keep::<HookReply>(stop.clone())).await?;
         let inbox: Inbox =
             again(|| link.call(Request::Inbox { key: key.clone(), wait_secs: wait, peek: true })).await?;
         if inbox.messages.is_empty() {
@@ -120,7 +129,7 @@ pub(super) async fn listen(link: &Arc<Link>, id: &str, wait: u64, command: &str,
             }
             continue;
         }
-        again(|| cli_session(link, id, "prompt")).await?;
+        again(|| link.keep::<HookReply>(prompt.clone())).await?;
         deliver(&inbox.messages, command, timeout, |id| {
             let ids = vec![id];
             let key = key.clone();
@@ -176,15 +185,24 @@ mod tests {
             move || {
                 let mut n = tries.lock().unwrap();
                 *n += 1;
-                let result = if *n <= times { Err(anyhow::anyhow!(fail)) } else { Ok(*n) };
+                let result = if *n > times {
+                    Ok(*n)
+                } else if fail == "away" {
+                    Err(client::Away::Closed.into())
+                } else {
+                    Err(anyhow::anyhow!(fail))
+                };
                 async move { result }
             }
         };
-        assert_eq!(again(call(client::CLOSED, 2)).await.unwrap(), 3);
+        assert_eq!(again(call("away", 2)).await.unwrap(), 3);
         assert!(again(call("not in a team", 2)).await.is_err());
         assert_eq!(*tries.lock().unwrap(), 1);
-        assert!(again(call(client::CLOSED, TRIES)).await.is_err());
+        assert!(again(call("away", TRIES)).await.is_err());
         assert_eq!(*tries.lock().unwrap(), TRIES);
+        // Matched by type, not by its words.
+        assert!(again(call(client::CLOSED, 2)).await.is_err());
+        assert_eq!(*tries.lock().unwrap(), 1);
     }
 
     #[tokio::test]

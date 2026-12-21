@@ -409,11 +409,16 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
 /// A session driven from the command line (`reason network listen --as <id>`, or `terminal` for plain-terminal sends): kept
 /// alive like a hook-known session, so it stays reachable between commands.
 async fn cli_session(link: &std::sync::Arc<Link>, id: &str, event: &str) -> Result<HookReply> {
+    link.call(cli_hook(id, event)?).await
+}
+
+/// The hook call that introduces `<you>/<id>` to the daemon, as `event`.
+fn cli_hook(id: &str, event: &str) -> Result<Request> {
     let mut cwd = agent::cwd();
     if id == "terminal" {
         cwd = terminal_cwd(cwd, here_off(), agent_shell())?;
     }
-    let req = Request::Hook(HookCall {
+    Ok(Request::Hook(HookCall {
         through_reason: Some(false),
         agent: "cli".into(),
         event: event.into(),
@@ -427,8 +432,7 @@ async fn cli_session(link: &std::sync::Arc<Link>, id: &str, event: &str) -> Resu
         dirs: Vec::new(),
         keep: true,
         codex_home: None,
-    });
-    link.call(req).await
+    }))
 }
 
 /// The folder `<you>/terminal` goes by. Folders that are off are about agent sessions, not the person at the terminal:
