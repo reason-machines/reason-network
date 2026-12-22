@@ -7,7 +7,8 @@
 #
 # From cmd or another shell, wrap it: powershell -c "<the line>".
 # Environment: REASON_NETWORK_BIN_DIR (default ~\.local\bin), REASON_NETWORK_VERSION (default latest), REASON_NETWORK_REPO,
-# REASON_NETWORK_DOWNLOAD_BASE (a mirror serving the release files), REASON_NETWORK_NO_PROMPT (never ask anything: updates).
+# REASON_NETWORK_DOWNLOAD_BASE (a mirror serving the release files), REASON_NETWORK_NO_PROMPT (never ask anything: updates),
+# REASON_NETWORK_NEWER_THAN (the version that is running: install only a later one, as the daemon's own updates do).
 & {
   $ErrorActionPreference = 'Stop'
   $ProgressPreference = 'SilentlyContinue'
@@ -41,8 +42,14 @@
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp)
 
     $new = Join-Path $tmp 'reason-network.exe'
-    & $new --version | Out-Null
+    $is = ("$(& $new --version)" -split ' ')[-1]
     if ($LASTEXITCODE) { die "the downloaded binary doesn't run here; not installing" }
+    # An update takes only a later version than the one running, as in install.sh: by their first three numbers, each
+    # as far as it is digits ("0.12.18-rc1" is 0.12.18; one that is left out is 0).
+    if ($env:REASON_NETWORK_NEWER_THAN) {
+      $numbers = { param($v) [version]((("$v.0.0" -split '\.')[0..2] | ForEach-Object { if ($_ -match '^[0-9]+') { $Matches[0] } else { '0' } }) -join '.') }
+      if ((& $numbers $is) -le (& $numbers $env:REASON_NETWORK_NEWER_THAN)) { die "the release is $is, which is not newer than $($env:REASON_NETWORK_NEWER_THAN); keeping that one" }
+    }
     New-Item -ItemType Directory -Force $bin | Out-Null
     $exe = Join-Path $bin 'reason-network.exe'
     # Windows can't replace a program that is running, but it can rename it: move the old one aside, and delete
