@@ -79,8 +79,6 @@ What differs from signing in:
 
 - **Names are unverified.** You are whoever `--as` says, and `reason-network team --json` shows `"verified": false`.
 - **Join with the link, in a terminal.** Pasted to an agent, the invite line takes the sign-in route above.
-  `reason-network invite --code` gives a four-word code instead of the link: it works once, within a day, while your
-  computer is online.
 - **The relay and address lookup are the same** as in [How it works](#how-it-works): Reason's relay and n0's lookup,
   unless you start with `init <team> --as <you> --relay <url>` or set `reason-network relay <url>` later.
 
