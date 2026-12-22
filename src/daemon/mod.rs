@@ -83,7 +83,7 @@ pub async fn run(service: bool) -> Result<()> {
     tokio::spawn(daemon.clone().notices_loop());
     tokio::spawn(crate::migrate::run(log));
     tokio::spawn(daemon.clone().relays_loop());
-    if update::allowed(daemon.cfg.auto_update) {
+    if update::allowed(daemon.cfg.auto_update, daemon.team_state().is_some()) {
         tokio::spawn(daemon.clone().update_loop());
     }
     loop {
