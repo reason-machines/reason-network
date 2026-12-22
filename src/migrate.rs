@@ -94,8 +94,8 @@ pub async fn run(log: fn(&str)) {
     }
     #[cfg(unix)]
     if swap {
-        setup::unregister_legacy_service(&exe);
-        setup::stop_legacy_service();
+        let gone = setup::unregister_legacy_service(&exe);
+        setup::stop_legacy_service(&gone);
     }
 }
 

@@ -1057,11 +1057,9 @@ fn remove_legacy_service(exe: &Path, dry: bool) -> bool {
     if dry {
         return legacy_service(exe);
     }
-    let had = unregister_legacy_service(exe);
-    if had {
-        stop_legacy_service();
-    }
-    had
+    let gone = unregister_legacy_service(exe);
+    stop_legacy_service(&gone);
+    !gone.is_empty()
 }
 
 /// Whether such a service is registered here, for this binary or the tincan it replaced.
@@ -1075,13 +1073,13 @@ fn is_ours(service: &Path, exe: &Path, only_this: bool) -> bool {
     std::fs::read_to_string(service).is_ok_and(|t| !only_this || ours(&t, exe))
 }
 
-/// Takes those services off the login items without stopping them: one may be what runs this very process. True if
-/// there was one.
+/// Takes those services off the login items without stopping them: one may be what runs this very process. The
+/// names it took off.
 #[cfg(unix)]
-pub fn unregister_legacy_service(exe: &Path) -> bool {
+pub fn unregister_legacy_service(exe: &Path) -> Vec<String> {
     let systemctl =
         |args: &[&str]| Command::new("systemctl").arg("--user").args(args).stdin(std::process::Stdio::null()).output();
-    let mut had = false;
+    let mut gone = Vec::new();
     for (name, only_this) in legacy_service_names() {
         let path = service_path_for(&name);
         if !is_ours(&path, exe, only_this) {
@@ -1091,18 +1089,19 @@ pub fn unregister_legacy_service(exe: &Path) -> bool {
             let _ = systemctl(&["disable", &format!("{name}.service")]);
         }
         let _ = std::fs::remove_file(&path);
-        had = true;
+        gone.push(name);
     }
-    if had && !cfg!(target_os = "macos") {
+    if !gone.is_empty() && !cfg!(target_os = "macos") {
         let _ = systemctl(&["daemon-reload"]);
     }
-    had
+    gone
 }
 
-/// Stops those services, unregistered or not.
+/// Stops the services under `names` (those `unregister_legacy_service` took off), and no other: a tincan of someone's
+/// own is left running.
 #[cfg(unix)]
-pub fn stop_legacy_service() {
-    for (name, _) in legacy_service_names() {
+pub fn stop_legacy_service(names: &[String]) {
+    for name in names {
         let _ = if cfg!(target_os = "macos") {
             let uid = unsafe { libc::getuid() };
             Command::new("launchctl")

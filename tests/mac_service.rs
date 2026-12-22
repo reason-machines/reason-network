@@ -79,6 +79,10 @@ impl Drop for Home {
     }
 }
 
+fn uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
 const OLD: &str = "com.reasonmachines.network";
 const NEW: &str = "com.reasonmachines.reason-network";
 
@@ -101,11 +105,14 @@ fn the_service_moves_to_its_new_name_once_the_reason_app_is_there() {
     // 2. The app arrives; the old plist runs another path (the Reason CLI taking over a standalone install).
     fs::create_dir_all(home.reason_app()).unwrap();
     let exe = fs::canonicalize(env!("CARGO_BIN_EXE_reason-network")).unwrap();
-    fs::write(home.plist(OLD), old.replace(exe.to_str().unwrap(), "/elsewhere/reason-network")).unwrap();
+    let elsewhere = old.replace(exe.to_str().unwrap(), "/elsewhere/reason-network");
+    assert_ne!(elsewhere, old);
+    fs::write(home.plist(OLD), elsewhere).unwrap();
     assert!(installed(&home), "still installed under the old name until it moves");
     let (before, calls) = (home.plists(), home.calls());
     home.run(&["setup", "--dry-run"]);
     assert_eq!((home.plists(), home.calls()), (before, calls), "a dry run changes nothing");
+    let earlier = home.calls().len();
     home.run(&["setup"]);
     assert!(!home.plist(OLD).exists(), "the old name is taken away whatever path it ran");
     let new = fs::read_to_string(home.plist(NEW)).unwrap();
@@ -117,9 +124,9 @@ fn the_service_moves_to_its_new_name_once_the_reason_app_is_there() {
         "{new}"
     );
     assert!(new.contains("<key>REASON_NETWORK_HOME</key>"), "{new}");
-    let calls = home.calls();
-    assert!(calls.contains("bootout gui/") && calls.contains(&home.label(OLD)), "{calls}");
-    assert!(calls.contains("bootstrap gui/") && calls.contains(&format!("{}.plist", home.label(NEW))));
+    let calls = home.calls()[earlier..].to_string();
+    assert!(calls.contains(&format!("bootout gui/{}/{}\n", uid(), home.label(OLD))), "{calls}");
+    assert!(calls.contains(&format!("{}.plist", home.label(NEW))) && calls.contains("bootstrap gui/"), "{calls}");
     assert!(installed(&home));
 
     // 3. The app goes again: the service keeps its new name; nothing moves back.
@@ -132,6 +139,7 @@ fn the_service_moves_to_its_new_name_once_the_reason_app_is_there() {
     home.run(&["setup", "--remove"]);
     assert!(!home.plist(NEW).exists() && !home.plist(OLD).exists(), "{:?}", home.plists());
 
-    // 5. The tincan of someone's own was left alone throughout.
+    // 5. The tincan of someone's own was left alone throughout: its plist, and its service never stopped.
     assert_eq!(fs::read_to_string(&tincan).unwrap(), tincan_plist);
+    assert!(!home.calls().contains("dev.tincan.daemon"), "{}", home.calls());
 }
