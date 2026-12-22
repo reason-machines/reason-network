@@ -20,15 +20,25 @@ mod hermes;
 mod zcode;
 
 /// The service's name. A non-default `REASON_NETWORK_HOME` gets its own, so a second instance (or a test) can never
-/// replace the real one.
+/// replace the real one. On macOS it changed once, when the plist began naming the Reason app (`NAMES_REASON_APP`):
+/// macOS decides which app a login item belongs to the first time it sees its name, and keeps that, reboots included.
 fn service_name() -> String {
-    service_label("com.reasonmachines.network")
+    service_label(if cfg!(target_os = "macos") {
+        "com.reasonmachines.reason-network"
+    } else {
+        "com.reasonmachines.network"
+    })
 }
 
-/// The upstream engine's service name, which this binary ran under before.
+/// The names this binary's service ran under before: the upstream engine's, and on macOS the one from before the plist
+/// named the Reason app. A service still under one is moved to `service_name` (`migrate::move_service`, setup).
 #[cfg(unix)]
-fn legacy_service_name() -> String {
-    service_label("dev.tincan.daemon")
+fn legacy_service_names() -> Vec<String> {
+    let mut names = vec![service_label("dev.tincan.daemon")];
+    if cfg!(target_os = "macos") {
+        names.push(service_label("com.reasonmachines.network"));
+    }
+    names
 }
 
 fn service_label(base: &str) -> String {
@@ -1028,49 +1038,58 @@ fn remove_legacy_service(exe: &Path, dry: bool) -> bool {
     had
 }
 
-/// Whether that service is registered here, for this binary or the tincan it replaced.
+/// Whether such a service is registered here, for this binary or the tincan it replaced.
 #[cfg(unix)]
 pub fn legacy_service(exe: &Path) -> bool {
-    std::fs::read_to_string(service_path_for(&legacy_service_name())).is_ok_and(|t| ours(&t, exe))
+    legacy_service_names().iter().any(|n| is_ours(&service_path_for(n), exe))
 }
 
-/// Takes that service off the login items without stopping it: it may be what runs this very process. True if there
-/// was one.
+#[cfg(unix)]
+fn is_ours(service: &Path, exe: &Path) -> bool {
+    std::fs::read_to_string(service).is_ok_and(|t| ours(&t, exe))
+}
+
+/// Takes those services off the login items without stopping them: one may be what runs this very process. True if
+/// there was one.
 #[cfg(unix)]
 pub fn unregister_legacy_service(exe: &Path) -> bool {
-    let name = legacy_service_name();
-    let path = service_path_for(&name);
-    if !legacy_service(exe) {
-        return false;
-    }
     let systemctl =
         |args: &[&str]| Command::new("systemctl").arg("--user").args(args).stdin(std::process::Stdio::null()).output();
-    if !cfg!(target_os = "macos") {
-        let _ = systemctl(&["disable", &format!("{name}.service")]);
+    let mut had = false;
+    for name in legacy_service_names() {
+        let path = service_path_for(&name);
+        if !is_ours(&path, exe) {
+            continue;
+        }
+        if !cfg!(target_os = "macos") {
+            let _ = systemctl(&["disable", &format!("{name}.service")]);
+        }
+        let _ = std::fs::remove_file(&path);
+        had = true;
     }
-    let _ = std::fs::remove_file(&path);
-    if !cfg!(target_os = "macos") {
+    if had && !cfg!(target_os = "macos") {
         let _ = systemctl(&["daemon-reload"]);
     }
-    true
+    had
 }
 
-/// Stops that service, unregistered or not.
+/// Stops those services, unregistered or not.
 #[cfg(unix)]
 pub fn stop_legacy_service() {
-    let name = legacy_service_name();
-    let _ = if cfg!(target_os = "macos") {
-        let uid = unsafe { libc::getuid() };
-        Command::new("launchctl")
-            .args(["bootout", &format!("gui/{uid}/{name}")])
-            .stdin(std::process::Stdio::null())
-            .output()
-    } else {
-        Command::new("systemctl")
-            .args(["--user", "stop", &format!("{name}.service")])
-            .stdin(std::process::Stdio::null())
-            .output()
-    };
+    for name in legacy_service_names() {
+        let _ = if cfg!(target_os = "macos") {
+            let uid = unsafe { libc::getuid() };
+            Command::new("launchctl")
+                .args(["bootout", &format!("gui/{uid}/{name}")])
+                .stdin(std::process::Stdio::null())
+                .output()
+        } else {
+            Command::new("systemctl")
+                .args(["--user", "stop", &format!("{name}.service")])
+                .stdin(std::process::Stdio::null())
+                .output()
+        };
+    }
 }
 
 /// A PATH for the daemon that includes where agents usually live (it runs `codex queue`).
@@ -1126,6 +1145,7 @@ async fn install_service(exe: &Path, remove: bool, dry: bool, stop: bool) -> Res
 <plist version="1.0">
 <dict>
   <key>Label</key><string>{}</string>
+  {NAMES_REASON_APP}
   <key>ProgramArguments</key>
   <array><string>{}</string><string>daemon</string><string>--service</string></array>
   <key>RunAtLoad</key><true/>
@@ -1227,6 +1247,14 @@ async fn install_service(exe: &Path, remove: bool, dry: bool, stop: bool) -> Res
         Ok(if did { "installed the login service (systemd --user)".into() } else { "login service already set".into() })
     }
 }
+
+/// The plist's line that ties the service to the Reason app, so Login Items and the "Background Items Added" notice
+/// show it as Reason. A launch agent that names no app is shown under whoever holds the certificate its binary is
+/// signed with. The Reason CLI puts that app (Reason.app, signed by the same team as this binary, which macOS insists
+/// on) in place and registers it, and its own login items name it the same way; the second id is the one the CLI is
+/// moving it to. Where no such app is installed, macOS shows the service as before.
+#[cfg(unix)]
+const NAMES_REASON_APP: &str = "<key>AssociatedBundleIdentifiers</key><array><string>so.ara.cli</string><string>com.reasonmachines.cli</string></array>";
 
 #[cfg(unix)]
 fn xml(s: &str) -> String {
@@ -2008,5 +2036,25 @@ mod tests {
         let exe = Path::new(r"C:\Users\Jörg\reason-network.exe");
         assert!(ours(r"command = 'C:\USERS\JÖRG\reason-network.exe'", exe));
         assert!(same_path(r"C:\USERS\JÖRG\reason-network.exe", exe));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_macos_the_service_is_tied_to_the_reason_app_under_its_new_name() {
+        let names = legacy_service_names();
+        assert_eq!(names[0], service_label("dev.tincan.daemon"));
+        if cfg!(target_os = "macos") {
+            // macOS keeps whom a login item belongs to by its name: the old one stays on the list to be moved away.
+            assert_eq!(service_name(), service_label("com.reasonmachines.reason-network"));
+            assert_eq!(names[1], service_label("com.reasonmachines.network"));
+        } else {
+            // Only macOS: systemd units keep their name.
+            assert_eq!(service_name(), service_label("com.reasonmachines.network"));
+            assert_eq!(names.len(), 1);
+        }
+        assert!(!names.contains(&service_name()));
+        assert!(
+            NAMES_REASON_APP.starts_with("<key>AssociatedBundleIdentifiers</key><array><string>so.ara.cli</string>")
+        );
     }
 }

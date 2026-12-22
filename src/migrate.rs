@@ -98,3 +98,23 @@ pub async fn run(log: fn(&str)) {
         setup::stop_legacy_service();
     }
 }
+
+/// On macOS the login service changed its name once (`setup::service_name`). An update brings the new binary to the
+/// service under the old name: its daemon puts the new service in, whose daemon waits for this one's lock, and then
+/// takes the old one away, which ends this daemon.
+#[cfg(target_os = "macos")]
+pub async fn move_service(log: fn(&str)) {
+    let Ok(exe) = setup::exe() else { return };
+    if util::from_source() || paths::env_var_os("NO_SERVICE").is_some() || !setup::legacy_service(&exe) {
+        return;
+    }
+    match setup::install_service_from_daemon(&exe).await {
+        Ok(s) => log(&format!("login service moved to its new name: {s}")),
+        Err(e) => {
+            log(&format!("login service kept its old name, the new one didn't install: {e:#}"));
+            return;
+        }
+    }
+    setup::unregister_legacy_service(&exe);
+    setup::stop_legacy_service();
+}

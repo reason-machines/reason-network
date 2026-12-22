@@ -82,6 +82,10 @@ pub async fn run(service: bool) -> Result<()> {
     }
     tokio::spawn(daemon.clone().notices_loop());
     tokio::spawn(crate::migrate::run(log));
+    #[cfg(target_os = "macos")]
+    if service {
+        tokio::spawn(crate::migrate::move_service(log));
+    }
     tokio::spawn(daemon.clone().relays_loop());
     if update::allowed(daemon.cfg.auto_update) {
         tokio::spawn(daemon.clone().update_loop());
