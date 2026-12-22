@@ -214,9 +214,9 @@ enum Cmd {
         /// A one-time four-word code instead of the link
         #[arg(long)]
         code: bool,
-        /// Hours until it expires
-        #[arg(long, default_value_t = 24)]
-        hours: u64,
+        /// Hours until the one-time code expires (24 if not given; the team link doesn't expire)
+        #[arg(long)]
+        hours: Option<u64>,
     },
     /// Show the team link (anyone with it can join)
     Link {
@@ -325,7 +325,7 @@ enum Cmd {
         /// The session's name; reachable as <you>/<name>
         #[arg(long = "as", default_value = "agent")]
         name: String,
-        /// Give up after this many seconds
+        /// Give up after this many seconds (at most 600)
         #[arg(long, default_value_t = 600)]
         wait: u64,
     },
@@ -341,10 +341,13 @@ enum Cmd {
     Tray,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
+    daemon::runtime::build(matches!(cmd, Some(Cmd::Daemon { .. }))).block_on(command(cmd))
+}
+
+async fn command(cmd: Option<Cmd>) -> Result<()> {
     if !matches!(cmd, Some(Cmd::Doctor | Cmd::RefreshWiring)) {
         paths::migrate();
     }
@@ -510,6 +513,10 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 Ok(())
             };
             let explicit = from.is_some();
+            // `--from <you>/terminal`, as the group-send hint above says: the terminal is a session once registered.
+            if from.as_deref().is_some_and(|f| f == "terminal" || f == "cli:terminal" || f.ends_with("/terminal")) {
+                cli_session(&link, "terminal", "stop").await?;
+            }
             let r: SendResult = match from.or_else(current_session) {
                 Some(f) => match link.call(send(f)).await {
                     Err(e) if !explicit && e.to_string().contains("isn't registered") => {
@@ -541,6 +548,9 @@ async fn cli(cmd: Cmd) -> Result<()> {
         }
         Cmd::Join { invite, person, no_setup: false, proof: None, json: false } if wizard::interactive() => {
             wizard::guided(wizard::onboard(Some(false), None, invite, person)).await?
+        }
+        Cmd::Invite { me: false, code: false, hours: Some(_) } => {
+            bail!("--hours is for a one-time code (--me or --code); the team link doesn't expire")
         }
         Cmd::Invite { me: false, code: false, .. } if wizard::interactive() => wizard::guided(wizard::invite()).await?,
         Cmd::Link { new, json } => {
@@ -615,7 +625,7 @@ async fn cli(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Invite { me, hours, .. } => {
-            let i: InviteInfo = link.call(Request::Invite { me, hours: hours.clamp(1, 24 * 30) }).await?;
+            let i: InviteInfo = link.call(Request::Invite { me, hours: hours.unwrap_or(24).clamp(1, 24 * 30) }).await?;
             let who = if me { "another machine of yours" } else { "a teammate" };
             println!("One-time code for {who}: {}\n", i.code);
             let [unix, windows] = install_lines(&i.code);
@@ -643,6 +653,8 @@ async fn cli(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Listen { name, wait } => {
+            // The daemon waits no longer than this, so say how long it really was.
+            let wait = wait.min(daemon::MAX_WAIT);
             let id = util::slug(&name);
             if id.is_empty() {
                 bail!("a session name needs letters or digits");

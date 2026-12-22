@@ -1,4 +1,5 @@
-//! Native contracts: antigravity.google/docs/{hooks,mcp,sidecars}. PostTool cannot inject messages.
+//! Native contracts: antigravity.google/docs/{hooks,mcp,sidecars}. No PostToolUse hook: it cannot inject messages, and
+//! PreInvocation already runs before the model call that follows every tool call.
 use super::*;
 
 fn config_dir() -> PathBuf {
@@ -40,7 +41,6 @@ pub(super) fn apply(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report
             json!({
                 "enabled":enabled, "SessionStart":[handler("session-start")],
                 "PreInvocation":[handler("user-prompt-submit")],
-                "PostToolUse":[{"matcher":"*","hooks":[handler("post-tool-use")]}],
                 "Stop":[handler("stop")],
             }),
         );
