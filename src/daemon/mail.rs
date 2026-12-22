@@ -701,6 +701,17 @@ impl Daemon {
             "queued: delivered within seconds once the session is idle"
         } else if l.reg.agent == "cli" {
             "queued: it gets it the next time it listens"
+        } else if !codex_turn
+            && l.status.as_ref().is_some_and(|(s, _)| s == "idle")
+            && !(l.reg.agent == "antigravity"
+                && g.antigravity_conn.is_some()
+                && matches!(g.store.native_app_roots(&l.reg.key), Ok(Some(_))))
+        {
+            // Its hooks only run inside a turn, and nothing here starts one. "idle" is only the last
+            // hook's word (a Stop that handed over mail, or an agent with no prompt hook, also reads
+            // idle), so the note says "looks". The Antigravity App's sidecar delivers by itself, to the App's
+            // own conversations only: one in its CLI waits for its hooks.
+            "queued: the session looks idle; if it is, it sees this in its next turn, once its user prompts it"
         } else {
             "queued: it sees it at its next tool call or when its turn ends"
         };
@@ -1631,6 +1642,88 @@ mod tests {
         }
         // The limits themselves are what they were.
         assert_eq!((LOOP_LIMIT, LOOP_WINDOW, LOOP_WARN), (12, Duration::from_secs(600), 2));
+    }
+
+    #[tokio::test]
+    async fn mail_for_an_idle_hook_session_says_only_its_next_prompt_shows_it() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let cursor =
+            SessionReg { agent: "cursor".into(), tier: Tier::Turn, cwd: "/work/web".into(), ..codex("cursor:1") };
+        let to = d.register(Some(2), cursor, crate::git::GitInfo::default()).unwrap().address;
+        let set = |status: &str| {
+            let mut g = d.inner.lock().unwrap();
+            let l = g.live.get_mut("cursor:1").unwrap();
+            l.last_hook = Some(util::now_ms());
+            l.status = Some((status.into(), util::now_ms()));
+        };
+        set("busy");
+        let res = d.send("codex:1".into(), &to, "mid-turn", None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!(res.recipients[0].state, "queued");
+        assert!(res.recipients[0].note.contains("next tool call"), "{}", res.recipients[0].note);
+        set("idle");
+        let res = d.send("codex:1".into(), &to, "while idle", None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!(res.recipients[0].state, "queued");
+        assert!(res.recipients[0].note.contains("looks idle"), "{}", res.recipients[0].note);
+    }
+
+    /// A Stop that hands over mail keeps the turn going, and no hook says so: the session reads idle while it works. The
+    /// note must hold then too.
+    #[tokio::test]
+    async fn mail_after_a_stop_that_handed_over_mail_says_the_session_only_looks_idle() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let hook = |event: &str| HookCall {
+            through_reason: Some(false),
+            agent: "cursor".into(),
+            event: event.into(),
+            session_id: "1".into(),
+            cwd: Some("/work/web".into()),
+            pid: None,
+            mail: true,
+            transcript: None,
+            doing: None,
+            name: None,
+            dirs: Vec::new(),
+            keep: false,
+            codex_home: None,
+        };
+        let to = d.hook(hook("tool")).await.unwrap().address.unwrap();
+        let res = d.send("codex:1".into(), &to, "first", None, true, false, None, Vec::new()).await.unwrap();
+        assert!(res.recipients[0].note.contains("next tool call"), "{}", res.recipients[0].note);
+        assert!(d.hook(hook("stop")).await.unwrap().text.unwrap().contains("first"));
+        let res = d.send("codex:1".into(), &to, "second", None, true, false, None, Vec::new()).await.unwrap();
+        assert!(res.recipients[0].note.contains("looks idle; if it is"), "{}", res.recipients[0].note);
+        // It was still working: its next tool call shows the second.
+        assert!(d.hook(hook("tool")).await.unwrap().text.unwrap().contains("second"));
+    }
+
+    #[tokio::test]
+    async fn mail_for_an_idle_antigravity_session_with_its_sidecar_attached_does_not_say_it_waits_for_a_prompt() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let agy =
+            SessionReg { agent: "antigravity".into(), tier: Tier::Turn, cwd: "/work/web".into(), ..codex("agy:1") };
+        let to = d.register(Some(2), agy, crate::git::GitInfo::default()).unwrap().address;
+        {
+            let mut g = d.inner.lock().unwrap();
+            g.antigravity_conn = Some(99);
+            let l = g.live.get_mut("agy:1").unwrap();
+            l.last_hook = Some(util::now_ms());
+            l.status = Some(("idle".into(), util::now_ms()));
+        }
+        // A conversation in Antigravity's CLI: the App's sidecar doesn't serve it.
+        let res = d.send("codex:1".into(), &to, "to its CLI", None, true, false, None, Vec::new()).await.unwrap();
+        assert!(res.recipients[0].note.contains("looks idle"), "{}", res.recipients[0].note);
+        // One of the App's own.
+        let roots = ["/work/web".to_string()];
+        d.inner.lock().unwrap().store.remember_native_app("agy:1", Some(util::now_ms()), &roots).unwrap();
+        let res = d.send("codex:1".into(), &to, "while idle", None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!(res.recipients[0].state, "queued");
+        assert!(!res.recipients[0].note.contains("looks idle"), "the sidecar delivers it: {}", res.recipients[0].note);
+        d.inner.lock().unwrap().antigravity_conn = None;
+        let res = d.send("codex:1".into(), &to, "no sidecar", None, true, false, None, Vec::new()).await.unwrap();
+        assert!(res.recipients[0].note.contains("looks idle"), "{}", res.recipients[0].note);
     }
 
     const HOUR: i64 = 3_600_000;
