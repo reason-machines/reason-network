@@ -11,6 +11,7 @@ use crate::paths;
 use anyhow::{Result, bail};
 use std::{
     path::{Path, PathBuf},
+    process::Stdio,
     sync::Arc,
     time::Duration,
 };
@@ -59,7 +60,7 @@ fn installed_exe() -> Result<PathBuf> {
 
 async fn finish_update(exe: &Path, version: &str, agents: &[String], log: impl Fn(&str), restart: impl FnOnce()) {
     if !agents.is_empty()
-        && let Err(e) = wiring(exe, agents).await
+        && let Err(e) = wiring(exe, agents, Stdio::null()).await
     {
         log(&format!("agent wiring: refresh failed: {e:#}"));
     }
@@ -67,10 +68,11 @@ async fn finish_update(exe: &Path, version: &str, agents: &[String], log: impl F
     restart();
 }
 
-/// Runs `refresh-wiring` of the binary at `exe` with `args` and returns what it printed. Its stderr goes to the daemon log.
-async fn wiring(exe: &Path, args: &[String]) -> Result<String> {
+/// Runs `refresh-wiring` of the binary at `exe` with `args` and returns what it printed, if `stdout` is a pipe. Its stderr
+/// goes to the daemon log.
+async fn wiring(exe: &Path, args: &[String], stdout: Stdio) -> Result<String> {
     let mut cmd = crate::util::no_window(tokio::process::Command::new(exe));
-    cmd.arg("refresh-wiring").args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped());
+    cmd.arg("refresh-wiring").args(args).stdin(Stdio::null()).stdout(stdout);
     cmd.kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
@@ -103,7 +105,7 @@ async fn update() -> Result<Option<(PathBuf, String, Vec<String>)>> {
     }
     let exe = installed_exe()?;
     // Asked of this build, before the new one takes its place: only it knows what it writes.
-    let agents = match wiring(&exe, &["--unchanged".into()]).await {
+    let agents = match wiring(&exe, &["--unchanged".into()], Stdio::piped()).await {
         Ok(ids) => ids.lines().map(str::to_string).collect(),
         Err(e) => {
             log(&format!("agent wiring: not refreshed: {e:#}"));
@@ -116,9 +118,9 @@ async fn update() -> Result<Option<(PathBuf, String, Vec<String>)>> {
     // The install script then leaves this binary in place unless the release's is newer. (`upgrade`, run by hand,
     // may put the same version back.)
     cmd.env("REASON_NETWORK_NEWER_THAN", env!("CARGO_PKG_VERSION"))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     // In its own process group, so a timeout kills the whole install (its curls too). (On Windows the installer is
     // one PowerShell, which `kill_on_drop` ends.)
@@ -172,7 +174,7 @@ async fn latest_version() -> Result<String> {
             "%{url_effective}",
             &format!("https://github.com/{repo}/releases/latest"),
         ])
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
     let out = tokio::time::timeout(Duration::from_secs(60), out).await??;

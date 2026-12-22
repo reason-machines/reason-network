@@ -574,8 +574,8 @@ run (Codex before `/hooks` trusts them) is judged by the MCP process's folder.
 - **`reason-network doctor`** checks the daemon, the team connection (direct or relayed, per machine) and every agent.
   After a standalone auto-update, the newly installed binary refreshes the wiring of agents already set up where it was
   still exactly what the build before it writes. Anything else in it is taken as the person's own change (an approval
-  taken back, a hook removed) and stays. The daemon restarts even if a refresh fails. `doctor` checks whether wiring is
-  out of date; `reason-network setup` refreshes by hand.
+  taken back, a hook removed) and stays; so does wiring an older build left, until `setup` runs once. The daemon restarts
+  even if a refresh fails. `doctor` checks whether wiring is out of date; `reason-network setup` refreshes by hand.
 - **An agent doesn't have the Reason Network tools:** restart that session; agents load MCP servers at startup.
 - **A teammate shows as offline:** their machine is asleep or Reason Network isn't running there (`reason-network doctor` on
   their side). Messages wait in your outbox and go out when they're back. If it was off while the team changed

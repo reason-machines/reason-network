@@ -282,12 +282,22 @@ impl Report {
     fn would_change(&self, exe: &Path) -> bool {
         self.other || self.writes.iter().any(|(path, new)| differs(path, new, exe))
     }
+
+    /// Whether the dry run that made this found the wiring to be what setup writes, the state folder it names too.
+    fn as_written(&self, exe: &Path) -> bool {
+        !self.other && !self.writes.iter().any(|(path, new)| differs_from(path, new, exe, true))
+    }
 }
 
 /// Whether the file at `path` says something other than `new`. A config another tool rewrote says the same (its own
 /// formatting, a `660` it made `660.0`), as does a path in another case on Windows. `REASON_NETWORK_HOME` is the
 /// home `setup` was run with: `doctor` may be run with another, and isn't asking for it to change.
 fn differs(path: &Path, new: &str, exe: &Path) -> bool {
+    differs_from(path, new, exe, false)
+}
+
+/// [`differs`], with another `REASON_NETWORK_HOME` a difference if `home`.
+fn differs_from(path: &Path, new: &str, exe: &Path, home: bool) -> bool {
     let Ok(old) = std::fs::read_to_string(path) else { return true };
     let parse = |text: &str| -> Option<Value> {
         match path.extension().and_then(|e| e.to_str()) {
@@ -299,7 +309,7 @@ fn differs(path: &Path, new: &str, exe: &Path) -> bool {
     match (parse(&old), parse(new)) {
         (Some(mut old), Some(mut new)) => {
             let exe = exe.display().to_string();
-            [&mut old, &mut new].into_iter().for_each(|v| settle(v, &exe));
+            [&mut old, &mut new].into_iter().for_each(|v| settle(v, &exe, home));
             old != new
         }
         // Code and YAML are compared as written, but for line ends.
@@ -308,14 +318,16 @@ fn differs(path: &Path, new: &str, exe: &Path) -> bool {
 }
 
 /// `v` as agents read it: numbers are numbers, a string with our path in it is the same in any case on Windows, and
-/// there is no `REASON_NETWORK_HOME`.
-fn settle(v: &mut Value, exe: &str) {
+/// there is no `REASON_NETWORK_HOME` unless `home`.
+fn settle(v: &mut Value, exe: &str, home: bool) {
     match v {
         Value::Object(o) => {
-            o.remove("REASON_NETWORK_HOME");
-            o.values_mut().for_each(|v| settle(v, exe));
+            if !home {
+                o.remove("REASON_NETWORK_HOME");
+            }
+            o.values_mut().for_each(|v| settle(v, exe, home));
         }
-        Value::Array(a) => a.iter_mut().for_each(|v| settle(v, exe)),
+        Value::Array(a) => a.iter_mut().for_each(|v| settle(v, exe, home)),
         Value::Number(n) => *v = json!(n.as_f64()),
         Value::String(s) if cfg!(windows) && contains(s, exe) => *s = s.to_lowercase(),
         _ => {}
@@ -1535,7 +1547,7 @@ pub fn detect(exe: &Path) -> Vec<Found> {
 pub fn print_unchanged() -> Result<()> {
     let exe = exe()?;
     for a in AGENTS.iter().filter(|a| (a.installed)() && wired_for_refresh(a, &exe)) {
-        if matches!((a.apply)(&exe, false, true), Ok(Some(r)) if !r.would_change(&exe)) {
+        if matches!((a.apply)(&exe, false, true), Ok(Some(r)) if r.as_written(&exe)) {
             println!("{}", a.id);
         }
     }

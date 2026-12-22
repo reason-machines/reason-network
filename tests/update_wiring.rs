@@ -200,3 +200,19 @@ fn an_update_leaves_wiring_the_person_changed() {
     edit(".grok/config.toml", "[mcp_servers", "[mine]\nkept = true\n\n[mcp_servers");
     assert_eq!(home.unchanged(), ["grok"]);
 }
+
+/// `doctor` overlooks another state folder in an entry; an update must not drop it.
+#[test]
+fn an_update_leaves_an_entry_with_a_state_folder_the_person_added() {
+    let home = Home::new();
+    fs::create_dir(home.0.join(".cursor")).unwrap();
+    let out = home.run(&["setup", "--no-service"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(home.unchanged(), ["cursor"]);
+
+    let path = home.0.join(".cursor/mcp.json");
+    let mut entry = config(&path);
+    entry["mcpServers"]["reason-network"]["env"]["REASON_NETWORK_HOME"] = "/second".into();
+    fs::write(&path, entry.to_string()).unwrap();
+    assert!(home.unchanged().is_empty());
+}
