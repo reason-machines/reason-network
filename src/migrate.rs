@@ -99,9 +99,9 @@ pub async fn run(log: fn(&str)) {
     }
 }
 
-/// On macOS the login service changed its name once (`setup::service_name`). An update brings the new binary to the
-/// service under the old name: its daemon puts the new service in, whose daemon waits for this one's lock, and then
-/// takes the old one away, which ends this daemon.
+/// On macOS the login service takes a new name once the Reason app is there (`setup::service_name`). An update brings
+/// the new binary to the service under the old name: its daemon puts the new service in, whose daemon waits for this
+/// one's lock, and then takes the old one away, which ends this daemon.
 #[cfg(target_os = "macos")]
 pub async fn move_service(log: fn(&str)) {
     let Ok(exe) = setup::exe() else { return };
