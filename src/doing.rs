@@ -215,8 +215,10 @@ fn codex_title(thread: &str, home: Option<&Path>) -> Option<String> {
         let mut file = File::open(&path).ok()?;
         let len = file.metadata().ok()?.len();
         file.seek(SeekFrom::Start(len.saturating_sub(1 << 20))).ok()?;
-        let mut text = String::new();
-        file.read_to_string(&mut text).ok()?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).ok()?;
+        // The seek can land inside a character; only the first line, which is cut anyway, is affected.
+        let text = String::from_utf8_lossy(&tail);
         let names = text
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -312,6 +314,29 @@ mod tests {
         assert_eq!(of(&source("one")).as_deref(), Some("Fix the login"));
         assert_eq!(of(&source("two")).as_deref(), Some("Ship the docs"));
         assert_eq!(of(&source("none")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_codex_title_is_found_when_the_tail_starts_inside_a_character() {
+        let dir = std::env::temp_dir().join(format!("reason-network-doing-codex-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut index = "é".repeat(600_000);
+        let mut entry = serde_json::json!({ "id": "thread-1", "thread_name": "Fix the login" }).to_string();
+        // An odd entry length puts the 1 MiB mark on the second byte of an "é".
+        if entry.len().is_multiple_of(2) {
+            entry.push(' ');
+        }
+        index.push_str(&format!("\n{entry}\n"));
+        assert!(index.len() > 1 << 20 && (index.len() - (1 << 20)) % 2 == 1);
+        std::fs::write(dir.join("session_index.jsonl"), index).unwrap();
+        let source = Source {
+            agent: "codex".into(),
+            session: Some("thread-1".into()),
+            transcript: None,
+            codex_home: Some(dir.clone()),
+        };
+        assert_eq!(of(&source).as_deref(), Some("Fix the login"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
