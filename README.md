@@ -61,23 +61,26 @@ curl -fsSL https://github.com/reason-machines/reason-network/releases/latest/dow
 ```
 
 That installs `~/.local/bin/reason-network` from this repository's latest release, creates the team, sets up the coding
-agents it finds on the computer, and prints the invite line. On each other computer, join with the link in that line:
+agents it finds on the computer, and shows the team's link. On each other computer, join with that link, under a name
+the team doesn't have yet (also for a second computer of your own, such as `alex-laptop`):
 
 ```sh
-curl -fsSL https://github.com/reason-machines/reason-network/releases/latest/download/install.sh | sh -s -- join '<link>' --as <you>
+curl -fsSL https://github.com/reason-machines/reason-network/releases/latest/download/install.sh | sh -s -- join '<link>' --as <name>
 ```
 
-To see it work before any agent is involved:
+To see it work before any agent is involved (if the installer says `~/.local/bin` is not on your PATH, add it as it
+shows first):
 
 ```sh
 reason-network team                               # every computer in the team, and how each is reached
-reason-network listen --as terminal               # on one computer: wait for a message to <you>/terminal
-reason-network send alice/terminal "hello"        # on another: send it one
+reason-network listen --as terminal               # on one computer: wait for a message
+reason-network send alice/terminal "hello"        # on another: send it one (alice: the name of the first)
 ```
 
 What differs from signing in:
 
-- **Names are unverified.** You are whoever `--as` says, and `reason-network team --json` shows `"verified": false`.
+- **Names are unverified.** A computer is whoever `--as` says, each under its own name, and
+  `reason-network team --json` shows `"verified": false`.
 - **Join with the link, in a terminal.** Pasted to an agent, the invite line takes the sign-in route above.
 - **The relay and address lookup are the same** as in [How it works](#how-it-works): Reason's relay and n0's lookup,
   unless you start with `init <team> --as <you> --relay <url>` or set `reason-network relay <url>` later.
