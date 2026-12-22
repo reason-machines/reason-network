@@ -328,7 +328,8 @@ impl ServerHandler for ReasonNetworkMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let mut tools = self.tool_router.list_all();
-        if self.pushed(self.agent(&ctx.peer, None)) {
+        // The first request that names a client which skips the handshake: kept for the registration at start-up.
+        if self.pushed(self.agent(&ctx.peer, Some(&ctx.meta))) {
             tools.retain(|t| t.name != "check_inbox");
         }
         Ok(ListToolsResult::with_all_items(tools))
