@@ -22,7 +22,7 @@ mod zcode;
 /// The service's name. A non-default `REASON_NETWORK_HOME` gets its own, so a second instance (or a test) can never
 /// replace the real one.
 ///
-/// On macOS a second name goes with the plist naming the Reason app (`NAMES_REASON_APP`): macOS decides which app a
+/// On macOS a second name goes with the plist naming the Reason app (`names_reason_app`): macOS decides which app a
 /// login item belongs to the first time it sees its name, and keeps that through reloads and reboots, so a service
 /// first seen under the old name stays under the certificate holder's. The new name is used only once the app is
 /// there, or already in use: a Mac that first saw it without the app would keep the holder's name for it for good.
@@ -1170,8 +1170,7 @@ async fn install_service(exe: &Path, remove: bool, dry: bool, stop: bool) -> Res
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>{}</string>
-  {NAMES_REASON_APP}
+  <key>Label</key><string>{}</string>{}
   <key>ProgramArguments</key>
   <array><string>{}</string><string>daemon</string><string>--service</string></array>
   <key>RunAtLoad</key><true/>
@@ -1185,6 +1184,7 @@ async fn install_service(exe: &Path, remove: bool, dry: bool, stop: bool) -> Res
 </plist>
 "#,
             xml(&service_name()),
+            names_reason_app(),
             xml(&exe.display().to_string()),
             xml(&paths::log().display().to_string()),
             xml(&service_path_env()),
@@ -1277,10 +1277,33 @@ async fn install_service(exe: &Path, remove: bool, dry: bool, stop: bool) -> Res
 /// The plist's line that ties the service to the Reason app, so Login Items and the "Background Items Added" notice
 /// show it as Reason. A launch agent that names no app is shown under whoever holds the certificate its binary is
 /// signed with. The Reason CLI puts that app (Reason.app, signed by the same team as this binary, which macOS insists
-/// on) in place and registers it, and its own login items name it the same way; the second id is the one the CLI is
-/// moving it to. Where no such app is installed, macOS shows the service as before.
+/// on) in place and registers it, and its own login items name it the same way, by either of its ids. Only under the
+/// new name (`service_name`): under the old one it would change nothing macOS shows.
 #[cfg(unix)]
-const NAMES_REASON_APP: &str = "<key>AssociatedBundleIdentifiers</key><array><string>so.ara.cli</string><string>com.reasonmachines.cli</string></array>";
+fn names_reason_app() -> &'static str {
+    if service_name() == service_label("com.reasonmachines.network") {
+        return "";
+    }
+    "\n  <key>AssociatedBundleIdentifiers</key><array><string>so.ara.cli</string><string>com.reasonmachines.cli</string></array>"
+}
+
+/// The name before `MAC_SERVICE`, if the service is still under it while the new one is due.
+#[cfg(target_os = "macos")]
+pub fn service_to_move() -> Option<String> {
+    let before = service_label("com.reasonmachines.network");
+    (service_name() != before && service_path_for(&before).exists()).then_some(before)
+}
+
+/// Takes the service under `name` off the login items and stops it: when it is what runs this process, that ends it.
+#[cfg(target_os = "macos")]
+pub fn retire_service(name: &str) {
+    let _ = std::fs::remove_file(service_path_for(name));
+    let uid = unsafe { libc::getuid() };
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("gui/{uid}/{name}")])
+        .stdin(std::process::Stdio::null())
+        .output();
+}
 
 #[cfg(unix)]
 fn xml(s: &str) -> String {
@@ -2076,11 +2099,9 @@ mod tests {
             assert_eq!(names.len(), 1);
         } else {
             // A Mac with the Reason app: the old name is moved away whatever path its plist runs.
-            assert_eq!(names[1], (before, false));
+            assert_eq!(names[1], (before.clone(), false));
         }
         assert!(!names.iter().any(|(n, _)| *n == service_name()));
-        assert!(
-            NAMES_REASON_APP.starts_with("<key>AssociatedBundleIdentifiers</key><array><string>so.ara.cli</string>")
-        );
+        assert_eq!(names_reason_app().is_empty(), service_name() == before);
     }
 }

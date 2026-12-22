@@ -105,16 +105,13 @@ pub async fn run(log: fn(&str)) {
 #[cfg(target_os = "macos")]
 pub async fn move_service(log: fn(&str)) {
     let Ok(exe) = setup::exe() else { return };
-    if util::from_source() || paths::env_var_os("NO_SERVICE").is_some() || !setup::legacy_service(&exe) {
+    if util::from_source() || paths::env_var_os("NO_SERVICE").is_some() {
         return;
     }
+    let Some(before) = setup::service_to_move() else { return };
     match setup::install_service_from_daemon(&exe).await {
         Ok(s) => log(&format!("login service moved to its new name: {s}")),
-        Err(e) => {
-            log(&format!("login service kept its old name, the new one didn't install: {e:#}"));
-            return;
-        }
+        Err(e) => return log(&format!("login service kept its old name, the new one didn't install: {e:#}")),
     }
-    setup::unregister_legacy_service(&exe);
-    setup::stop_legacy_service();
+    setup::retire_service(&before);
 }
