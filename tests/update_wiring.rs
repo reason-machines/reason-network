@@ -34,6 +34,14 @@ impl Home {
         self.command(Some("state")).args(args).output().unwrap()
     }
 
+    /// The agents an update may refresh, as the daemon asks for them before it installs a new build. Not Claude Code:
+    /// setup finds one installed on the machine that runs this, whatever the PATH.
+    fn unchanged(&self) -> Vec<String> {
+        let out = self.run(&["refresh-wiring", "--unchanged"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().lines().filter(|id| *id != "claude").map(str::to_string).collect()
+    }
+
     fn mcp_config(&self, path: &str, name: &str) -> PathBuf {
         let path = self.0.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -81,7 +89,7 @@ fn refresh_leaves_an_unwired_agent_file_byte_for_byte() {
     let stale = home.mcp_config(".copilot/mcp-config.json", "reason-network");
     let before = fs::read(&unwired).unwrap();
 
-    let out = home.run(&["refresh-wiring"]);
+    let out = home.run(&["refresh-wiring", "cursor", "copilot"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(fs::read(unwired).unwrap(), before);
     assert!(!home.0.join(".cursor/hooks.json").exists());
@@ -105,7 +113,8 @@ fn refresh_does_not_rewrite_current_wiring() {
     }
     let modified = [&mcp, &hooks].map(|path| fs::metadata(path).unwrap().modified().unwrap());
 
-    let out = home.run(&["refresh-wiring"]);
+    assert_eq!(home.unchanged(), ["cursor"]);
+    let out = home.run(&["refresh-wiring", "cursor"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(fs::read(&mcp).unwrap(), before);
     assert_eq!([&mcp, &hooks].map(|path| fs::metadata(path).unwrap().modified().unwrap()), modified);
@@ -120,7 +129,7 @@ fn refresh_logs_a_write_failure_and_continues_with_other_agents() {
     // A directory where setup needs its temporary file fails on every platform, even as root.
     fs::create_dir(blocked.with_extension("json.tmp-reason")).unwrap();
 
-    let out = home.run(&["refresh-wiring"]);
+    let out = home.run(&["refresh-wiring", "cursor", "copilot"]);
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{log}");
     assert!(log.contains("agent wiring: Cursor: skipped ("), "{log}");
@@ -137,7 +146,7 @@ fn refresh_leaves_codex_and_grok_for_another_state_folder_byte_for_byte() {
         let files = configs.iter().chain(&hooks);
         let before: Vec<_> = files.clone().map(|path| fs::read(path).unwrap()).collect();
 
-        let out = home.command(daemon_state).arg("refresh-wiring").output().unwrap();
+        let out = home.command(daemon_state).args(["refresh-wiring", "codex", "grok"]).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         for (path, before) in files.zip(before) {
             assert!(
@@ -154,7 +163,7 @@ fn refresh_updates_codex_and_grok_for_the_same_state_folder_and_keeps_it() {
     let home = Home::new();
     let configs = home.stale_toml_wiring(Some("state"));
 
-    let out = home.run(&["refresh-wiring"]);
+    let out = home.run(&["refresh-wiring", "codex", "grok"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     for path in configs {
         let config: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
@@ -162,4 +171,32 @@ fn refresh_updates_codex_and_grok_for_the_same_state_folder_and_keeps_it() {
         assert_eq!(server["tool_timeout_sec"].as_integer(), Some(660));
         assert_eq!(server["env"]["REASON_NETWORK_HOME"].as_str(), home.0.join("state").to_str());
     }
+}
+
+/// An update must not give back an approval the person took away, nor turn on a tool or a hook they turned off.
+#[test]
+fn an_update_leaves_wiring_the_person_changed() {
+    let home = Home::new();
+    for dir in [".codex", ".grok", ".gemini", ".copilot", ".cursor"] {
+        fs::create_dir(home.0.join(dir)).unwrap();
+    }
+    let out = home.run(&["setup", "--no-service"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(home.unchanged(), ["codex", "grok", "cursor", "gemini", "copilot"]);
+
+    let edit = |path: &str, from: &str, to: &str| {
+        let path = home.0.join(path);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{}: {text}", path.display());
+        fs::write(&path, text.replacen(from, to, 1)).unwrap();
+    };
+    edit(".codex/config.toml", "default_tools_approval_mode = \"approve\"", "default_tools_approval_mode = \"prompt\"");
+    edit(".gemini/settings.json", "\"trust\": true", "\"trust\": false");
+    edit(".copilot/mcp-config.json", "\"*\"", "\"list_team\"");
+    fs::remove_file(home.0.join(".cursor/hooks.json")).unwrap();
+    assert_eq!(home.unchanged(), ["grok"]);
+
+    // Something of the person's own beside our entry is no change to it.
+    edit(".grok/config.toml", "[mcp_servers", "[mine]\nkept = true\n\n[mcp_servers");
+    assert_eq!(home.unchanged(), ["grok"]);
 }

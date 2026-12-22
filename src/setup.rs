@@ -1529,12 +1529,26 @@ pub fn detect(exe: &Path) -> Vec<Found> {
         .collect()
 }
 
-/// Refreshes wiring owned by this binary, leaving the login service alone.
-pub async fn refresh_wiring() -> Result<()> {
+/// Prints the agents whose wiring is exactly what this build's `setup` writes, one per line. Before an update, that is the
+/// wiring the new build may bring up to date: in any other, the person changed something (an approval taken back, a tool
+/// turned off, a hook removed), or an older build wrote it. Nothing tells those two apart, so it stays as it is.
+pub fn print_unchanged() -> Result<()> {
+    let exe = exe()?;
+    for a in AGENTS.iter().filter(|a| (a.installed)() && wired_for_refresh(a, &exe)) {
+        if matches!((a.apply)(&exe, false, true), Ok(Some(r)) if !r.would_change(&exe)) {
+            println!("{}", a.id);
+        }
+    }
+    Ok(())
+}
+
+/// Refreshes the wiring of these agents (see `print_unchanged`) where it is owned by this binary, leaving the login
+/// service alone.
+pub async fn refresh_wiring(agents: &[String]) -> Result<()> {
     let exe = exe()?;
     let ids: Vec<_> = AGENTS
         .iter()
-        .filter(|a| (a.installed)() && wired_for_refresh(a, &exe))
+        .filter(|a| agents.iter().any(|id| id == a.id) && (a.installed)() && wired_for_refresh(a, &exe))
         .filter(|a| match (a.apply)(&exe, false, true) {
             Ok(Some(report)) => report.would_change(&exe),
             Ok(None) => false,

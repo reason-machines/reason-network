@@ -296,9 +296,14 @@ enum Cmd {
     Doctor,
     /// Update to the latest release (with the Reason CLI, `reason update` does it)
     Upgrade,
-    /// Re-apply agent wiring after the daemon installs this release.
+    /// Re-apply agent wiring after the daemon installs this release: that of these agents
     #[command(hide = true)]
-    RefreshWiring,
+    RefreshWiring {
+        /// Print the agents whose wiring is exactly what this build writes, and change nothing
+        #[arg(long)]
+        unchanged: bool,
+        agents: Vec<String>,
+    },
     /// Called by agents' hooks
     #[command(hide = true)]
     Hook {
@@ -348,7 +353,7 @@ fn main() -> Result<()> {
 }
 
 async fn command(cmd: Option<Cmd>) -> Result<()> {
-    if !matches!(cmd, Some(Cmd::Doctor | Cmd::RefreshWiring)) {
+    if !matches!(cmd, Some(Cmd::Doctor | Cmd::RefreshWiring { .. })) {
         paths::migrate();
     }
     match cmd {
@@ -357,7 +362,8 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
             debuglog::flush();
             r
         }
-        Some(Cmd::RefreshWiring) => setup::refresh_wiring().await,
+        Some(Cmd::RefreshWiring { unchanged: true, .. }) => setup::print_unchanged(),
+        Some(Cmd::RefreshWiring { agents, .. }) => setup::refresh_wiring(&agents).await,
         Some(Cmd::Mcp) => mcp::run().await,
         Some(Cmd::AntigravitySidecar) => antigravity::run().await,
         Some(Cmd::Bridge) => bridge::run().await,
@@ -753,7 +759,7 @@ async fn cli(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Daemon { .. }
-        | Cmd::RefreshWiring
+        | Cmd::RefreshWiring { .. }
         | Cmd::Mcp
         | Cmd::Bridge
         | Cmd::AntigravitySidecar

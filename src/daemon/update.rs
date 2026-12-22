@@ -1,7 +1,7 @@
 //! Keeps a standalone install up to date. Every few hours the daemon looks for a newer release. When it finds one,
 //! it uses the installer it shipped with (`install.sh` or `install.ps1` on Windows) to verify the archive's checksum
-//! and replace its own binary. The daemon asks the new binary to refresh what `setup` wrote into agents that are
-//! already wired, then restarts on the new binary.
+//! and replace its own binary. The daemon asks the new binary to refresh what `setup` wrote into the agents where it is
+//! still as this one writes it (a person's own change to it stays), then restarts on the new binary.
 //! Off with `auto_update = false`. A folder set by `REASON_NETWORK_HOME` (or `TINCAN_HOME`) also needs a `config.toml`
 //! or team membership. Never for builds run from a source tree, nor for the build the Reason CLI pins (in
 //! `~/.reason/bin`), which updates with the CLI.
@@ -22,8 +22,8 @@ impl Daemon {
         tokio::time::sleep(Duration::from_secs(90)).await;
         loop {
             match update().await {
-                Ok(Some((exe, v))) => {
-                    finish_update(&exe, &v, log, || self.restart_soon()).await;
+                Ok(Some((exe, v, agents))) => {
+                    finish_update(&exe, &v, &agents, log, || self.restart_soon()).await;
                     return;
                 }
                 Ok(None) => {}
@@ -57,45 +57,59 @@ fn installed_exe() -> Result<PathBuf> {
     Ok(dir.join(format!("{}{}", crate::AGENT_NAME, std::env::consts::EXE_SUFFIX)))
 }
 
-async fn finish_update(exe: &Path, version: &str, log: impl Fn(&str), restart: impl FnOnce()) {
-    if let Err(e) = refresh_with(exe).await {
+async fn finish_update(exe: &Path, version: &str, agents: &[String], log: impl Fn(&str), restart: impl FnOnce()) {
+    if !agents.is_empty()
+        && let Err(e) = wiring(exe, agents).await
+    {
         log(&format!("agent wiring: refresh failed: {e:#}"));
     }
     log(&format!("updated to {version}; restarting on it"));
     restart();
 }
 
-/// Run the installed release's wiring code. Its stderr goes to the daemon log.
-async fn refresh_with(exe: &Path) -> Result<()> {
+/// Runs `refresh-wiring` of the binary at `exe` with `args` and returns what it printed. Its stderr goes to the daemon log.
+async fn wiring(exe: &Path, args: &[String]) -> Result<String> {
     let mut cmd = crate::util::no_window(tokio::process::Command::new(exe));
-    cmd.arg("refresh-wiring").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).kill_on_drop(true);
+    cmd.arg("refresh-wiring").args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd.spawn()?;
-    let status = match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
-        Ok(status) => status?,
+    let child = cmd.spawn()?;
+    #[cfg(unix)]
+    let group = child.id();
+    let out = match tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await {
+        Ok(out) => out?,
         Err(_) => {
             #[cfg(unix)]
-            if let Some(pgid) = child.id() {
+            if let Some(pgid) = group {
                 // SAFETY: signals the process group just created for the refresh and any agent CLIs it started.
                 unsafe { libc::killpg(pgid as libc::pid_t, libc::SIGKILL) };
             }
             bail!("refresh timed out");
         }
     };
-    if !status.success() {
-        bail!("refresh exited with {status}");
+    if !out.status.success() {
+        bail!("refresh exited with {}", out.status);
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Installs the latest release if it is newer than this one; returns the installed path and version.
-async fn update() -> Result<Option<(PathBuf, String)>> {
+/// Installs the latest release if it is newer than this one; returns the installed path, its version and the agents
+/// whose wiring it may refresh.
+async fn update() -> Result<Option<(PathBuf, String, Vec<String>)>> {
     let latest = latest_version().await?;
     if !newer(&latest, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
     let exe = installed_exe()?;
+    // Asked of this build, before the new one takes its place: only it knows what it writes.
+    let agents = match wiring(&exe, &["--unchanged".into()]).await {
+        Ok(ids) => ids.lines().map(str::to_string).collect(),
+        Err(e) => {
+            log(&format!("agent wiring: not refreshed: {e:#}"));
+            Vec::new()
+        }
+    };
     let waiting = crate::migrate::waiting(&exe);
     let dir = exe.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let mut cmd = crate::util::no_window(tokio::process::Command::from(crate::installer(&dir)));
@@ -140,7 +154,7 @@ async fn update() -> Result<Option<(PathBuf, String)>> {
     if !newer(&installed, env!("CARGO_PKG_VERSION")) {
         bail!("the latest release installed as {installed:?}, which is not newer than this one; not restarting");
     }
-    Ok(Some((exe, installed)))
+    Ok(Some((exe, installed, agents)))
 }
 
 /// The newest release's version, from where GitHub's "latest release" link redirects.
@@ -193,12 +207,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rn-update-{}", ulid::Ulid::generate()));
         fs::create_dir(&dir).unwrap();
         let exe = dir.join("reason-network");
-        fs::write(&exe, "#!/bin/sh\n[ \"$1\" = refresh-wiring ] || exit 2\nexit 7\n").unwrap();
+        fs::write(&exe, "#!/bin/sh\n[ \"$*\" = \"refresh-wiring codex\" ] || exit 2\nexit 7\n").unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
         let events = RefCell::new(Vec::new());
         super::finish_update(
             &exe,
             "42.0.0",
+            &["codex".into()],
             |line| events.borrow_mut().push(line.to_string()),
             || events.borrow_mut().push("restart".into()),
         )
