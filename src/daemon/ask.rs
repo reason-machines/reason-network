@@ -720,8 +720,9 @@ $script:choice = ''; $script:picked = ''; $script:said = ''
 # Fades out, unless animations are off in Windows. The first click counts: one while it fades doesn't.
 $fade = New-Object Windows.Forms.Timer; $fade.Interval = 15
 $fade.Add_Tick({ if ($f.Opacity -gt 0.1) { $f.Opacity -= 0.1 } else { $fade.Stop(); $f.Close() } })
-$close = { $f.Enabled = $false; if ([Windows.Forms.SystemInformation]::IsMenuAnimationEnabled) { $fade.Start() } else { $f.Close() } }
-$end = { param($choice) $script:choice = $choice; $script:said = $note.Text; & $close }
+$script:closing = $false
+$close = { if ($script:closing) { return }; $script:closing = $true; $f.Enabled = $false; if ([Windows.Forms.SystemInformation]::IsMenuAnimationEnabled) { $fade.Start() } else { $f.Close() } }
+$end = { param($choice) if ($script:closing) { return }; $script:choice = $choice; $script:said = $note.Text; & $close }
 if ($hint) {
   $yes.Text = 'Send'; $no.Text = 'Not now'; $f.AcceptButton = $yes
   $add = New-Object Windows.Forms.Button; $add.Text = 'Add image...'; $add.Width = 180; $add.AutoEllipsis = $true; $add.UseMnemonic = $false
