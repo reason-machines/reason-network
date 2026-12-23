@@ -623,7 +623,8 @@ impl Daemon {
             _ if l.last_hook.is_some() => Channel::Hook,
             _ => Channel::Pull,
         };
-        if matches!(channel, Channel::ClaudeDirect(_))
+        if (matches!(channel, Channel::ClaudeDirect(_))
+            || (matches!(channel, Channel::ClaudeSocket(_)) && l.reg.unsigned_push))
             && let Some(asked) = self.ask_first(g, key, &msgs)
         {
             return asked;
@@ -1451,6 +1452,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         d.register(Some(1), reg("codex:1", "/work/api"), crate::git::GitInfo::default()).unwrap();
         let to = d.register(Some(2), reg("codex:2", "/work/web"), crate::git::GitInfo::default()).unwrap().address;
@@ -1472,6 +1474,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         }
     }
 
@@ -2383,6 +2386,7 @@ mod tests {
             tier: Tier::Push,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         let from = d.register(Some(7), claude, Default::default()).unwrap().address;
         for body in ["one", "two", "three"] {
@@ -2853,6 +2857,7 @@ mod tests {
             tier,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         let to = d.register(Some(7), claude(Tier::Pull), crate::git::GitInfo::default()).unwrap().address;
         let send = |body: &'static str| d.send("codex:1".into(), &to, body, None, true, false, None, Vec::new());

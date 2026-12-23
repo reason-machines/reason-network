@@ -57,6 +57,10 @@ pub struct SessionReg {
     /// names it. The daemon may run with another's (one started by another profile, or by no Claude at all).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_dir: Option<String>,
+    /// It pushes into Claude Code without the session's own token, which Claude Code gave it none of: Claude Code takes
+    /// what it posts as a stranger's, and holds that for its user when the session skips permission prompts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsigned_push: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

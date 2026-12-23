@@ -35,8 +35,14 @@ pub async fn run(agent_name: &str, event: &str, session: Option<String>, state: 
 /// or with a prompt, as context. As a turn ends (`stop`, run in the background), it waits for one and wakes the session
 /// with it: Claude Code reads stderr when such a hook exits with 2.
 async fn claude(event: &str) {
+    // Says, as every hook does, when the settings can't be read.
+    let cfg = crate::config::Config::load();
     let v: Value = serde_json::from_str(&read_stdin(Duration::from_secs(3))).unwrap_or(Value::Null);
     let Some(session_id) = claude_session(&v) else { return };
+    // In a folder that is off, it hears nothing.
+    if v["cwd"].as_str().is_some_and(|d| cfg.off_in(d)) {
+        return;
+    }
     let (wait, name) = match event {
         "stop" => (true, ""),
         "post-tool-use" => (false, "PostToolUse"),

@@ -405,6 +405,7 @@ mod tests {
             tier: crate::proto::Tier::Pull,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         let mut regs = super::HashMap::new();
         super::remember(&mut regs, reg("claude-code:before-clear", "claude-code"));

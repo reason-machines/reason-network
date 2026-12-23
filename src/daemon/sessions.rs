@@ -147,6 +147,7 @@ impl Daemon {
                 l.conn = conn;
                 l.attached = true;
                 l.mcp_push = reg.tier == Tier::Push;
+                l.reg.unsigned_push = reg.unsigned_push;
             }
             // A hosted assistant the relay carries stays `pull`, whatever tier it is registered with again.
             if !l.relayed() {
@@ -555,6 +556,7 @@ impl Daemon {
                 tier: Tier::Pull,
                 name,
                 claude_dir: None,
+                unsigned_push: false,
             };
             self.register_quiet(None, reg, git)?;
         }
@@ -987,6 +989,7 @@ mod tests {
             tier: Tier::Push,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         }
     }
 
@@ -1000,6 +1003,7 @@ mod tests {
             tier: Tier::Pull,
             name: name.map(str::to_string),
             claude_dir: None,
+            unsigned_push: false,
         }
     }
 
@@ -2589,6 +2593,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         let err = d.register_quiet(None, reg("codex:1", "/work/private/notes"), GitInfo::default()).unwrap_err();
         assert_eq!(err.to_string(), OFF_HERE);
@@ -2611,6 +2616,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         // Claude Code's `/clear`: its MCP server now registers the new conversation.
         assert_eq!(
@@ -2683,6 +2689,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         assert_eq!(d.register_quiet(Some(1), reg, GitInfo::default()).unwrap_err().to_string(), OFF_HERE);
         // Another session, mid-turn: while c1 is mid-turn too, a call naming no session can't be handed its key.

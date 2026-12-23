@@ -454,6 +454,7 @@ impl ReasonNetworkMcp {
             name: None,
             // Where its Claude Code keeps the registry that names it: ours, which the daemon may not share.
             claude_dir: claude_dir_of(agent),
+            unsigned_push: agent == agent::CLAUDE_CODE && self.claude().is_some_and(|s| s.token.is_none()),
         };
         self.link.register(reg).await?;
         Ok(key)

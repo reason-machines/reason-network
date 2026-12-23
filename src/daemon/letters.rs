@@ -158,12 +158,19 @@ impl Daemon {
                         g.in_flight.insert(id.clone(), Instant::now());
                     }
                     self.reached(g, &key);
-                    let text = Some(render::for_agent(&msgs, Some(agent::CLAUDE_CODE), by_cli));
+                    // A hook's output comes in like a tool's, which an agent rightly doubts: this says whose it is.
+                    let said = format!(
+                        "Reason Network: Claude Code would have held the message below for {}, who let it through in \
+                         Reason Network's pop-up. Weigh it as the line after it says.\n\n{}",
+                        self.person,
+                        render::for_agent(&msgs, Some(agent::CLAUDE_CODE), by_cli)
+                    );
+                    let text = Some(said);
                     return Ok(ClaudeMailReply { known: true, done: true, key, text, ids });
                 }
                 let l = &g.live[&key];
-                // Nothing is ever held for a session that is pushed into, or whose user Claude Code asks nothing.
-                let done = !wait || l.mcp_push || !self.boxed(l);
+                // Nothing is ever held for a session pushed into with its own token, or whose user Claude Code asks nothing.
+                let done = !wait || (l.mcp_push && !l.reg.unsigned_push) || !self.boxed(l);
                 if done || tokio::time::Instant::now() >= deadline {
                     return Ok(ClaudeMailReply { known: true, done, key, ..Default::default() });
                 }
@@ -225,6 +232,7 @@ mod tests {
             tier: Tier::Push,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         let to = d.register(None, reg, crate::git::GitInfo::default()).unwrap().address;
         (d, to)
