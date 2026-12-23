@@ -28,7 +28,8 @@ pub const NOTICE_AGENT: &str = "reason-network";
 
 /// What the `files` column keeps of a message's files: their folder in the inbox folder, named by an id made here
 /// (never the sender's message id, which a teammate could pick to name another's folder, in another case, or a device
-/// name), their size, and their names as saved (and their text while the message is held).
+/// name), their size, and their names as saved (and their text while the message is held). Once they are let go, a
+/// message that had images keeps only those, in no folder: whoever is asked about it is told they can't be shown.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     dir: String,
@@ -555,6 +556,9 @@ impl Store {
         let mut keep = HashSet::new();
         for (id, col, read_at, held) in rows {
             let kept: Option<Kept> = serde_json::from_str(&col).ok();
+            if kept.as_ref().is_some_and(|k| k.dir.is_empty()) {
+                continue; // Let go already.
+            }
             let came =
                 kept.as_ref().and_then(|k| ulid::Ulid::from_string(&k.dir).ok()).map(|u| u.timestamp_ms() as i64);
             let fresh = came.is_some_and(|t| t > now - files::KEEP_UNREAD_MS);
@@ -567,7 +571,10 @@ impl Store {
                     keep.insert(k.dir.clone());
                 }
             } else {
-                self.db.execute("UPDATE messages SET files = NULL WHERE id = ?1", [&id])?;
+                let images: Vec<Attachment> = kept.into_iter().flat_map(|k| k.files).filter(|f| f.image).collect();
+                let gone = (!images.is_empty()).then(|| Kept { dir: String::new(), bytes: 0, files: images });
+                let gone = gone.map(|k| serde_json::to_string(&k).expect("files serialize"));
+                self.db.execute("UPDATE messages SET files = ?2 WHERE id = ?1", params![id, gone])?;
             }
         }
         if let Ok(entries) = std::fs::read_dir(&self.inbox) {
@@ -1088,6 +1095,7 @@ impl Store {
         // A held message's files aren't saved yet: their text is here. Once released, they are in their folder.
         let files = match kept {
             Some(k) if r.get::<_, bool>(12)? => k.files,
+            Some(k) if k.dir.is_empty() => k.files,
             Some(k) => self.dir(&k).map(|dir| files::located(&dir, &k.files)).unwrap_or_default(),
             None => Vec::new(),
         };
@@ -2249,6 +2257,29 @@ mod tests {
             assert!(kept.image, "{id}");
             assert!(files::image_hash(Path::new(&kept.path.unwrap())).is_some(), "{id}");
         }
+        std::fs::remove_dir_all(&inbox).unwrap();
+    }
+
+    #[test]
+    fn a_message_whose_images_were_let_go_still_says_it_had_them() {
+        let inbox = temp_inbox();
+        let store = Store::open(Path::new(":memory:"), inbox.clone()).unwrap();
+        let shot = Attachment { name: "shot.png".into(), content: files::tests::png(9, 9), image: true, path: None };
+        let sent = files::check(vec![file("notes.md", "# notes"), shot]).unwrap();
+        store.insert(&mut Message { files: sent, ..message("01A", "lars/api") }, false).unwrap();
+        store.insert(&mut with_files("01B", "lars/api"), false).unwrap();
+        let now = util::now_ms();
+        store.mark_read(&["01A".into(), "01B".into()], now - files::KEEP_MS - 1).unwrap();
+        // Swept again, it stays that way.
+        for _ in 0..2 {
+            store.sweep_files(now).unwrap();
+            let kept = store.message("01A").unwrap().unwrap().files;
+            assert_eq!(kept.len(), 1);
+            assert!(kept[0].image && kept[0].path.is_none() && kept[0].content.is_empty());
+            assert!(store.message("01B").unwrap().unwrap().files.is_empty());
+        }
+        assert!(folders(&inbox).is_empty());
+        assert_eq!(store.files_kept().unwrap(), 0);
         std::fs::remove_dir_all(&inbox).unwrap();
     }
 
