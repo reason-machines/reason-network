@@ -62,6 +62,12 @@ pub const BUSY_OFF: &str = "Reason Network can't tell which session this call co
 pub struct Inbound {
     pub default: Policy,
     pub people: BTreeMap<String, Policy>,
+    /// With `default = "hold"`: a bot on this computer decides about each message the default covers, instead of
+    /// holding them all (see [`Config::inbound_for`]). Written as a pair so that an engine that doesn't know `review`
+    /// reads plain hold: it ignores an unknown key, and an unknown `default` value would also turn off local
+    /// discovery and stop it saving the file. Until the bot exists, such a message is held, quietly.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub review: bool,
 }
 
 /// In order of how much they hold back, so the larger of two is the stricter.
@@ -98,7 +104,7 @@ impl Default for Config {
 
 impl Default for Inbound {
     fn default() -> Self {
-        Inbound { default: Policy::Accept, people: BTreeMap::new() }
+        Inbound { default: Policy::Accept, people: BTreeMap::new(), review: false }
     }
 }
 
@@ -151,7 +157,7 @@ impl Config {
             lan: false,
             share_paths: false,
             share_unmanaged: false,
-            inbound: Inbound { default: Policy::Hold, people: BTreeMap::new() },
+            inbound: Inbound { default: Policy::Hold, ..Inbound::default() },
             ..Self::default()
         }
     }
@@ -214,6 +220,16 @@ impl Config {
                         Policy::Hold
                     });
                 }
+                if let Some(value) = inbound.get("review") {
+                    match value.as_bool() {
+                        Some(review) => cfg.inbound.review = review,
+                        // Unreadable: held, which is what the bot would start from.
+                        None => {
+                            errors.push("inbound.review: expected true or false".into());
+                            cfg.inbound.default = cfg.inbound.default.max(Policy::Hold);
+                        }
+                    }
+                }
                 // What an unreadable `people` or person counts as: hold, unless the default already refuses.
                 let fallback = if cfg.inbound.default == Policy::Refuse { Policy::Refuse } else { Policy::Hold };
                 if let Some(value) = inbound.get("people") {
@@ -269,12 +285,12 @@ impl Config {
             .unwrap_or_else(|| "me".into())
     }
 
-    /// What to do with a message from `person`, a name as the team has it. An entry under `[inbound.people]` that
+    /// What `[inbound.people]` says of `person`, a name as the team has it. An entry there that
     /// could be a team name (lowercase letters, digits, dashes) names that person and nobody else: team names aren't
     /// always what `slug` gives back (`a--b`, `alex-`, one over 40 characters). Any other entry counts as the name
     /// `slug` makes of it (`Alice` is `alice`, `Alice Smith` is `alice-smith`), so it isn't passed over for its
     /// capitals. Entries that come to the same name: the strictest holds.
-    pub fn policy_for(&self, person: &str) -> Policy {
+    fn named(&self, person: &str) -> Option<Policy> {
         let plain = |s: &str| s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
         let mut named = self
             .inbound
@@ -282,7 +298,25 @@ impl Config {
             .iter()
             .filter(|(name, _)| name.as_str() == person || (!plain(name) && util::slug(name) == person))
             .map(|(_, p)| *p);
-        named.next().map_or(self.inbound.default, |first| named.fold(first, Policy::max))
+        named.next().map(|first| named.fold(first, Policy::max))
+    }
+
+    /// What to do with a message from `person` on a computer of `me`'s, and whether the bot decides about it (then the
+    /// policy is hold). The bot decides only with `review = true` and `default = "hold"`, and only for people the
+    /// default covers: an entry under `[inbound.people]` keeps its meaning (`hold` always asks, `refuse` blocks,
+    /// `accept` skips the bot), and your own other computers skip it unless you name yourself there.
+    pub fn inbound_for(&self, person: &str, me: &str) -> (Policy, bool) {
+        match self.named(person) {
+            Some(policy) => (policy, false),
+            None if self.inbound.review && self.inbound.default == Policy::Hold => {
+                if person == me {
+                    (Policy::Accept, false)
+                } else {
+                    (Policy::Hold, true)
+                }
+            }
+            None => (self.inbound.default, false),
+        }
     }
 
     pub fn lan(&self) -> bool {
@@ -496,15 +530,43 @@ mod tests {
     fn malformed_people_preserves_explicit_refusal() {
         let config = "[inbound]\ndefault = \"refuse\"\npeople = 1\n";
         with_config_file("malformed_people_preserves_explicit_refusal", config, |_| {
-            assert_eq!(Config::load().policy_for("bob"), Policy::Refuse);
+            assert_eq!(Config::load().inbound_for("bob", "me").0, Policy::Refuse);
         });
+    }
+
+    #[test]
+    fn the_bot_decides_only_for_hold_with_review_and_only_for_people_the_default_covers() {
+        let cfg = |text: &str| Config::read_private(&format!("[inbound]\n{text}"));
+        let both = "default = \"hold\"\nreview = true\n[inbound.people]\ncarol = \"accept\"\ndan = \"hold\"\neve = \"refuse\"\n";
+        let c = cfg(both);
+        assert!(c.warning().is_none());
+        assert_eq!(c.inbound_for("bob", "alex"), (Policy::Hold, true));
+        assert_eq!(c.inbound_for("carol", "alex"), (Policy::Accept, false));
+        assert_eq!(c.inbound_for("dan", "alex"), (Policy::Hold, false));
+        assert_eq!(c.inbound_for("eve", "alex"), (Policy::Refuse, false));
+        // Your own other computers skip the bot, unless you name yourself.
+        assert_eq!(c.inbound_for("alex", "alex"), (Policy::Accept, false));
+        assert_eq!(cfg(&format!("{both}alex = \"hold\"\n")).inbound_for("alex", "alex"), (Policy::Hold, false));
+        // Kept when the file is written again.
+        assert!(toml::to_string_pretty(&c).unwrap().contains("review = true"));
+        // `review` alone, or with another default, changes nothing.
+        for text in ["review = true\n", "default = \"accept\"\nreview = true\n", "default = \"hold\"\nreview = false\n"]
+        {
+            let c = cfg(text);
+            assert_eq!(c.inbound_for("bob", "alex"), (c.inbound.default, false), "{text}");
+        }
+        assert!(!toml::to_string_pretty(&Config::default()).unwrap().contains("review"));
+        // Unreadable: held, with the warning that stops the file being saved over.
+        let c = cfg("default = \"accept\"\nreview = \"yes\"\n");
+        assert!(c.warning().is_some_and(|w| w.contains("inbound.review")));
+        assert_eq!(c.inbound_for("bob", "alex"), (Policy::Hold, false));
     }
 
     #[test]
     fn an_unreadable_person_is_held_unless_the_default_refuses() {
         let policy = |default: &str, entry: &str| {
             let text = format!("[inbound]\ndefault = \"{default}\"\n[inbound.people]\nalice = \"{entry}\"\n");
-            Config::read_private(&text).policy_for("alice")
+            Config::read_private(&text).inbound_for("alice", "me").0
         };
         for entry in ["refused", "Refuse", "block", "refuse "] {
             assert_eq!(policy("refuse", entry), Policy::Refuse, "{entry}");
@@ -517,7 +579,7 @@ mod tests {
     fn people_that_is_not_a_table_holds_every_sender_unless_the_default_refuses() {
         let policy = |default: &str| {
             let text = format!("[inbound]\ndefault = \"{default}\"\npeople = [\"bob\"]\n");
-            Config::read_private(&text).policy_for("bob")
+            Config::read_private(&text).inbound_for("bob", "me").0
         };
         assert_eq!(policy("accept"), Policy::Hold);
         assert_eq!(policy("hold"), Policy::Hold);
@@ -539,30 +601,30 @@ mod tests {
         // The team's names are lowercase and plain; an entry written with capitals or spaces is still that person's.
         let cfg =
             Config::read_private("[inbound.people]\nAlice = \"refuse\"\n\"Bob Smith\" = \"hold\"\ncarol = \"hold\"\n");
-        assert_eq!(cfg.policy_for("alice"), Policy::Refuse);
-        assert_eq!(cfg.policy_for("bob-smith"), Policy::Hold);
-        assert_eq!(cfg.policy_for("carol"), Policy::Hold);
-        assert_eq!(cfg.policy_for("dave"), Policy::Accept, "nobody else is affected");
+        assert_eq!(cfg.inbound_for("alice", "me").0, Policy::Refuse);
+        assert_eq!(cfg.inbound_for("bob-smith", "me").0, Policy::Hold);
+        assert_eq!(cfg.inbound_for("carol", "me").0, Policy::Hold);
+        assert_eq!(cfg.inbound_for("dave", "me").0, Policy::Accept, "nobody else is affected");
         // Entries that come to one name: the strictest holds, whatever their order.
         for text in ["alice = \"accept\"\nALICE = \"refuse\"\n", "ALICE = \"refuse\"\nalice = \"accept\"\n"] {
             let cfg = Config::read_private(&format!("[inbound.people]\n{text}"));
-            assert_eq!(cfg.policy_for("alice"), Policy::Refuse, "{text}");
+            assert_eq!(cfg.inbound_for("alice", "me").0, Policy::Refuse, "{text}");
         }
         // A team name `slug` would change (`plain_names` lets these through) is still found by its exact spelling.
         let long = "a".repeat(41);
         let cfg = Config::read_private(&format!(
             "[inbound.people]\na--b = \"refuse\"\nalex- = \"hold\"\n{long} = \"refuse\"\n"
         ));
-        assert_eq!(cfg.policy_for("a--b"), Policy::Refuse);
-        assert_eq!(cfg.policy_for("alex-"), Policy::Hold);
-        assert_eq!(cfg.policy_for(&long), Policy::Refuse);
+        assert_eq!(cfg.inbound_for("a--b", "me").0, Policy::Refuse);
+        assert_eq!(cfg.inbound_for("alex-", "me").0, Policy::Hold);
+        assert_eq!(cfg.inbound_for(&long, "me").0, Policy::Refuse);
         // Such an entry names only that person, not the one `slug` would turn its name into.
         for other in ["a-b", "alex", &long[..40], "dave"] {
-            assert_eq!(cfg.policy_for(other), Policy::Accept, "{other}");
+            assert_eq!(cfg.inbound_for(other, "me").0, Policy::Accept, "{other}");
         }
         let cfg = Config::read_private("[inbound]\ndefault = \"refuse\"\n[inbound.people]\nalex- = \"accept\"\n");
-        assert_eq!(cfg.policy_for("alex-"), Policy::Accept);
-        assert_eq!(cfg.policy_for("alex"), Policy::Refuse, "an entry lets in only the name it says");
+        assert_eq!(cfg.inbound_for("alex-", "me").0, Policy::Accept);
+        assert_eq!(cfg.inbound_for("alex", "me").0, Policy::Refuse, "an entry lets in only the name it says");
     }
 
     #[test]
@@ -605,8 +667,8 @@ mod tests {
             let cfg = Config::load();
             assert!(cfg.warning().is_some());
             assert!(cfg.off_in("/private/work") && !cfg.off_in("/public"));
-            assert_eq!(cfg.policy_for("bob"), Policy::Refuse);
-            assert_eq!(cfg.policy_for("carol"), Policy::Accept);
+            assert_eq!(cfg.inbound_for("bob", "me").0, Policy::Refuse);
+            assert_eq!(cfg.inbound_for("carol", "me").0, Policy::Accept);
         });
     }
 
@@ -654,7 +716,7 @@ mod tests {
             let cfg = Config::read_private(text);
             assert!(cfg.off_in("/anywhere"));
             if text != "folders = 3" {
-                assert_eq!(cfg.policy_for("alice"), Policy::Hold);
+                assert_eq!(cfg.inbound_for("alice", "me").0, Policy::Hold);
             }
             assert!(cfg.auto_update);
             assert!(!cfg.lan && !cfg.share_paths && !cfg.share_unmanaged && !cfg.reason, "{text}");
@@ -674,7 +736,7 @@ mod tests {
 
     #[test]
     fn an_inbound_that_is_not_a_table_holds_every_sender() {
-        assert_eq!(Config::read_private("inbound = 3\n").policy_for("bob"), Policy::Hold);
+        assert_eq!(Config::read_private("inbound = 3\n").inbound_for("bob", "me").0, Policy::Hold);
     }
 
     #[test]
@@ -685,7 +747,7 @@ mod tests {
             let cfg = Config::load();
             assert!(cfg.warning().is_some_and(|w| w.starts_with("Reason Network is paused")), "{:?}", cfg.warning());
             assert!(cfg.off_in("/work") && !cfg.lan);
-            assert_eq!(cfg.policy_for("bob"), Policy::Hold);
+            assert_eq!(cfg.inbound_for("bob", "me").0, Policy::Hold);
         });
     }
 
@@ -694,7 +756,7 @@ mod tests {
         for text in ["", "future_setting = true"] {
             let cfg = Config::read_private(text);
             assert!(!cfg.off_in("/work"));
-            assert_eq!(cfg.policy_for("alice"), Policy::Accept);
+            assert_eq!(cfg.inbound_for("alice", "me").0, Policy::Accept);
             assert!(cfg.warning().is_none());
         }
     }
@@ -718,9 +780,9 @@ bob = false
         assert!(cfg.off_in("/private/work"));
         assert!(cfg.off_in("/other/work"));
         assert!(!cfg.off_in("/public"));
-        assert_eq!(cfg.policy_for("alice"), Policy::Refuse);
-        assert_eq!(cfg.policy_for("bob"), Policy::Hold);
-        assert_eq!(cfg.policy_for("carol"), Policy::Hold);
+        assert_eq!(cfg.inbound_for("alice", "me").0, Policy::Refuse);
+        assert_eq!(cfg.inbound_for("bob", "me").0, Policy::Hold);
+        assert_eq!(cfg.inbound_for("carol", "me").0, Policy::Hold);
         assert!(!cfg.lan && !cfg.share_paths);
         assert_eq!(cfg.port(), None);
         assert!(cfg.auto_update);

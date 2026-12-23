@@ -972,7 +972,9 @@ impl Daemon {
             msg.approval = None;
             msg.body.push_str("\n\n(It came with an approval that didn't verify.)");
         }
-        let policy = self.cfg.policy_for(&sender);
+        // `reviewed`: the bot decides. Until it exists, such a message is held, and stays quiet: no pop-up, which would
+        // show its words before anything has looked at them.
+        let (policy, reviewed) = self.cfg.inbound_for(&sender, &self.person);
         if policy == Policy::Refuse {
             return Ok(("refused".into(), format!("{} doesn't accept messages from {sender}", self.person)));
         }
@@ -1084,7 +1086,7 @@ impl Daemon {
                 Some(key) => self.deliver(&mut g, &key, vec![msg.clone()], msg.wake),
                 None => self.deliver_offline(&mut g, remembered.as_ref(), vec![msg.clone()], msg.wake),
             };
-            if msg.notify { (state, format!("{note}; {}", self.notify(&msg).1)) } else { (state, note) }
+            if msg.notify && !reviewed { (state, format!("{note}; {}", self.notify(&msg).1)) } else { (state, note) }
         };
         self.arrived.notify_waiters();
         // The sender's session can be answered right away, before its machine's next presence names it.
@@ -3028,11 +3030,11 @@ mod tests {
     }
 
     fn with_inbound_policy(policy: Policy) -> (Arc<Daemon>, SecretKey, String) {
-        let cfg = crate::config::Config {
-            person: Some("alex".into()),
-            inbound: crate::config::Inbound { default: policy, ..Default::default() },
-            ..Default::default()
-        };
+        with_inbound(crate::config::Inbound { default: policy, ..Default::default() })
+    }
+
+    fn with_inbound(inbound: crate::config::Inbound) -> (Arc<Daemon>, SecretKey, String) {
+        let cfg = crate::config::Config { person: Some("alex".into()), inbound, ..Default::default() };
         let d = Arc::new(super::super::test_daemon(cfg));
         let bob = SecretKey::generate();
         let mut team = TeamState::found("acme", &d.person, &d.machine, &d.key);
@@ -3079,6 +3081,23 @@ mod tests {
         assert_eq!(d.settle(std::slice::from_ref(&id), true).unwrap(), 1);
         let inbox = d.inbox(key.into(), 0, false).await.unwrap();
         assert_eq!(inbox.messages.into_iter().map(|m| m.id).collect::<Vec<_>>(), [id]);
+    }
+
+    #[tokio::test]
+    async fn a_message_the_bot_is_to_decide_about_is_held_without_a_pop_up() {
+        let inbound = |review| crate::config::Inbound { default: Policy::Hold, review, ..Default::default() };
+        for review in [false, true] {
+            let (d, bob, address) = with_inbound(inbound(review));
+            let mut msg = from_bob(&address, "look at this".into(), vec![]);
+            msg.notify = true;
+            let id = msg.id.clone();
+            let (state, note) = d.receive(bob.public(), msg).unwrap();
+            assert_eq!(state, "held");
+            // Plain hold shows a pop-up, as before; with the bot to decide, nothing shows before it has.
+            assert!(note.starts_with("held until alex approves it"), "{note}");
+            assert_eq!(note.ends_with("if that session is gone for a day first"), review, "{note}");
+            assert_eq!(d.settle(std::slice::from_ref(&id), true).unwrap(), 1);
+        }
     }
 
     /// Takes `msg` from bob's machine: its error, if refused, after checking nothing of it was kept.
