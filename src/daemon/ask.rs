@@ -451,12 +451,19 @@ pub(super) fn asker_bin(name: &str, system: &[&str]) -> Option<std::path::PathBu
 /// Reason's icon for the panel, kept beside the network's database.
 #[cfg(target_os = "macos")]
 fn icon() -> Option<std::path::PathBuf> {
-    const ICON: &[u8] = include_bytes!("../../assets/reason.icns");
     let path = crate::paths::home().join("reason.icns");
-    if std::fs::metadata(&path).ok().map(|m| m.len()) != Some(ICON.len() as u64) {
-        std::fs::write(&path, ICON).ok()?;
-    }
+    keep(&path, include_bytes!("../../assets/reason.icns")).ok()?;
     Some(path)
+}
+
+/// Writes `content` at `path` unless it is there already.
+#[cfg(any(target_os = "macos", test))]
+fn keep(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    // Compared whole: an earlier version's can be the same size.
+    if std::fs::read(path).ok().as_deref() != Some(content) {
+        std::fs::write(path, content)?;
+    }
+    Ok(())
 }
 
 /// A notification with buttons: notify-send prints the one clicked, or nothing if it was closed or expired.
@@ -548,6 +555,20 @@ mod tests {
         // Bob's machine checks it against its own address for the terminal.
         let signed = Signed::new(a, &d.key, team.name(), "approval");
         assert!(super::super::mail::approval_holds(&signed, team.name(), &d.key.public(), "alex", "bob/terminal"));
+    }
+
+    #[test]
+    fn an_icon_an_earlier_version_saved_is_replaced() {
+        let path = std::env::temp_dir().join(format!("reason-network-icon-{}", Ulid::generate()));
+        // None yet, another of the same size, one cut short, and this one.
+        for saved in [None, Some("old!"), Some("ne"), Some("new!")] {
+            if let Some(saved) = saved {
+                std::fs::write(&path, saved).unwrap();
+            }
+            keep(&path, b"new!").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new!", "{saved:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[tokio::test]
