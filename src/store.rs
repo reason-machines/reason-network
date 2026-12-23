@@ -52,6 +52,20 @@ const COUNTS_TO: &str = "+1 day";
 const COUNTS_KEPT: i64 = 8;
 const RECEIPT_KEEP_MS: i64 = 7 * 86_400_000;
 
+/// What `held` says of a message: 0, not held; [`FOR_PERSON`], held for the person's approval (`reason-network
+/// held`); [`FOR_CHECK`], waiting for the incoming-message check (`[inbound] review`). Either way its files aren't saved
+/// yet, and no session's inbox shows it.
+pub const FOR_PERSON: i64 = 1;
+pub const FOR_CHECK: i64 = 2;
+
+/// What the terminal shows for a message waiting for the check, in place of its text.
+const WAITING_FOR_CHECK: &str = "(Waiting for the incoming-message check. Its text isn't shown here until something has \
+                                 read it; `reason-network reject <id>` drops it.)";
+
+/// Why the terminal can't approve a message waiting for the check.
+pub const NOT_FROM_HERE: &str = "is waiting for the incoming-message check, which lets it through or asks you about it; \
+                                 it can't be approved from here. `reason-network reject <id>` drops it.";
+
 /// A held message that can't be approved now, and why (it stays held).
 pub type Unsaved = (String, String);
 
@@ -372,20 +386,21 @@ impl Store {
     /// Stores a message; false if one with this id is already here (a retried delivery). Unless it is held, its files
     /// are saved in a new folder of their own first, and `m` then lists them by path.
     pub fn insert(&self, m: &mut Message, held: bool) -> Result<bool> {
-        self.insert_with(m, held, None, None)
+        self.insert_with(m, if held { FOR_PERSON } else { 0 }, None, None)
     }
 
     /// The same, for a message from a teammate's machine (`source`, its endpoint id; `None`: sent here).
-    pub fn insert_from(&self, m: &mut Message, held: bool, source: Option<&str>) -> Result<bool> {
+    pub fn insert_from(&self, m: &mut Message, held: i64, source: Option<&str>) -> Result<bool> {
         self.insert_with(m, held, source, None)
     }
 
     /// The same, for a message a session here sent (`key`, its key).
     pub fn insert_sent(&self, m: &mut Message, key: &str) -> Result<bool> {
-        self.insert_with(m, false, None, Some(key))
+        self.insert_with(m, 0, None, Some(key))
     }
 
-    fn insert_with(&self, m: &mut Message, held: bool, source: Option<&str>, key: Option<&str>) -> Result<bool> {
+    fn insert_with(&self, m: &mut Message, held: i64, source: Option<&str>, key: Option<&str>) -> Result<bool> {
+        let held_now = held != 0;
         if self.has(&m.id)? {
             return Ok(false);
         }
@@ -395,7 +410,7 @@ impl Store {
             files: m.files.iter().map(|f| Attachment { path: None, ..f.clone() }).collect(),
         });
         let mut saved = None;
-        if let Some(k) = kept.as_mut().filter(|_| !held) {
+        if let Some(k) = kept.as_mut().filter(|_| !held_now) {
             let dir = self.inbox.join(&k.dir);
             k.files = files::save(&dir, &k.files)?;
             saved = Some(dir);
@@ -422,7 +437,7 @@ impl Store {
                 key
             ],
         );
-        if n.as_ref().is_ok_and(|n| *n == 1) && !held {
+        if n.as_ref().is_ok_and(|n| *n == 1) && !held_now {
             let _ = self.observe_reply(m);
         }
         // Mail went to the session with this name: its name is settled (see `settle_name`).
@@ -523,11 +538,23 @@ impl Store {
         )?)
     }
 
+    /// Messages held for the person's approval (`held = 1`): the ones `settle_held` approves.
     pub fn held(&self) -> Result<Vec<Message>> {
+        self.held_as(FOR_PERSON)
+    }
+
+    /// Messages waiting for the incoming-message check, as the terminal may see them: who sent them, to whom and when,
+    /// but not their text or their files', which nothing has looked at yet.
+    pub fn waiting_for_check(&self) -> Result<Vec<Message>> {
+        let hidden = |m: Message| Message { body: WAITING_FOR_CHECK.into(), files: Vec::new(), approval: None, ..m };
+        Ok(self.held_as(FOR_CHECK)?.into_iter().map(hidden).collect())
+    }
+
+    fn held_as(&self, held: i64) -> Result<Vec<Message>> {
         let mut st = self.db.prepare_cached(&format!(
-            "SELECT {MESSAGE_COLS}, held FROM messages WHERE held = 1 ORDER BY sent_at, rowid"
+            "SELECT {MESSAGE_COLS}, held FROM messages WHERE held = ?1 ORDER BY sent_at, rowid"
         ))?;
-        let rows = st.query_map([], |r| self.row(r))?;
+        let rows = st.query_map([held], |r| self.row(r))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -581,10 +608,17 @@ impl Store {
     }
 
     /// Approves (`release`) or drops held messages; returns the ones affected, and those whose files couldn't be saved
-    /// (which stay held). An approved message's files are saved now; a dropped one's never are.
+    /// (which stay held). An approved message's files are saved now; a dropped one's never are. One waiting for the
+    /// incoming-message check can be dropped by its id, but not approved: any program here can ask this, an agent
+    /// too, and the check is there so that only it or the person lets such a message through.
     pub fn settle_held(&self, ids: &[String], release: bool) -> Result<(Vec<Message>, Vec<Unsaved>)> {
+        let waiting: Vec<Message> = self.held_as(FOR_CHECK)?.into_iter().filter(|m| ids.contains(&m.id)).collect();
+        if release && let Some(m) = waiting.first() {
+            anyhow::bail!("{} {}", m.id, NOT_FROM_HERE);
+        }
         let held = self.held()?;
-        let picked: Vec<Message> = held.into_iter().filter(|m| ids.is_empty() || ids.contains(&m.id)).collect();
+        let picked: Vec<Message> =
+            held.into_iter().filter(|m| ids.is_empty() || ids.contains(&m.id)).chain(waiting).collect();
         let (mut done, mut unsaved) = (Vec::new(), Vec::new());
         for mut m in picked {
             if !release {
@@ -1811,7 +1845,7 @@ mod tests {
             store.outbox_for(target, 0).unwrap().0.into_iter().filter_map(|m| m.reply_to).collect()
         };
         // From a teammate's machine: the notice waits in the outbox for that machine.
-        store.insert_from(&mut message("01REMOTE", "lars/gone"), false, Some("peer")).unwrap();
+        store.insert_from(&mut message("01REMOTE", "lars/gone"), 0, Some("peer")).unwrap();
         // From a session here: it goes to that session's inbox, for the daemon to deliver.
         store
             .insert_sent(&mut Message { from: "lars/api".into(), ..message("01LOCAL", "lars/gone") }, "codex:api")
@@ -1837,7 +1871,7 @@ mod tests {
         assert_eq!(store.unread("lars/api").unwrap()[0].id, here[0].id);
         assert!(store.take_notices().is_empty());
         // Held and turned down: the same.
-        store.insert_from(&mut message("01HELD", "lars/api"), true, Some("peer")).unwrap();
+        store.insert_from(&mut message("01HELD", "lars/api"), FOR_PERSON, Some("peer")).unwrap();
         store.settle_held(&["01HELD".into()], false).unwrap();
         assert_eq!(notices(&store, "peer"), ["01REMOTE", "01OLD", "01HELD"]);
         // Each says why: forgotten (send it to another session), or turned down.
@@ -1915,7 +1949,7 @@ mod tests {
         };
         // Mail from a teammate's machine (its notice goes to the outbox), mail from a session here (to its inbox), and
         // mail sent from here (from the outbox, its notice to the sender's inbox); with others left alone beside them.
-        store.insert_from(&mut message("01REMOTE", "lars/gone"), false, Some("peer")).unwrap();
+        store.insert_from(&mut message("01REMOTE", "lars/gone"), 0, Some("peer")).unwrap();
         store
             .insert_sent(&mut Message { from: "lars/api".into(), ..message("01LOCAL", "lars/gone") }, "codex:api")
             .unwrap();
@@ -1926,7 +1960,7 @@ mod tests {
                 Some("codex:api"),
             )
             .unwrap();
-        store.insert_from(&mut message("01OTHER", "lars/gone"), false, Some("peer")).unwrap();
+        store.insert_from(&mut message("01OTHER", "lars/gone"), 0, Some("peer")).unwrap();
         store
             .outbox_add(
                 "sven-box",
@@ -2393,6 +2427,32 @@ mod tests {
     }
 
     #[test]
+    fn a_message_waiting_for_the_check_shows_no_text_and_can_be_dropped_but_not_approved_from_here() {
+        let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
+        store.insert_from(&mut with_files("01CHECK", "lars/api"), FOR_CHECK, Some("peer")).unwrap();
+        store.insert_from(&mut with_files("01HELD", "lars/api"), FOR_PERSON, Some("peer")).unwrap();
+        assert!(store.unread("lars/api").unwrap().is_empty());
+        assert_eq!(store.held().unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["01HELD"]);
+        let waiting = store.waiting_for_check().unwrap();
+        assert_eq!((waiting.len(), waiting[0].id.as_str(), waiting[0].from.as_str()), (1, "01CHECK", "sven/claude"));
+        assert!(waiting[0].body == WAITING_FOR_CHECK && waiting[0].files.is_empty());
+        // Not approved, by its id or with the rest.
+        let e = store.settle_held(&["01CHECK".into(), "01HELD".into()], true).unwrap_err().to_string();
+        assert!(e.starts_with("01CHECK ") && e.contains("can't be approved from here"), "{e}");
+        assert_eq!(store.held().unwrap().len(), 1);
+        assert_eq!(
+            store.settle_held(&[], true).unwrap().0.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["01HELD"]
+        );
+        assert_eq!(store.waiting_for_check().unwrap().len(), 1);
+        // Dropped only by its id.
+        assert!(store.settle_held(&[], false).unwrap().0.is_empty());
+        let (dropped, _) = store.settle_held(&["01CHECK".into()], false).unwrap();
+        assert_eq!(dropped.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["01CHECK"]);
+        assert!(store.waiting_for_check().unwrap().is_empty() && !store.has("01CHECK").unwrap());
+    }
+
+    #[test]
     fn a_session_known_only_by_its_process_is_not_told_as_a_later_one_could_have_its_id() {
         let store = Store::open(Path::new(":memory:"), temp_inbox()).unwrap();
         // An MCP client with no session id of its own (Zed's) is known by its process, and leaves mail for a session
@@ -2414,7 +2474,7 @@ mod tests {
     fn held_mail_that_expires_unapproved_tells_its_sender() {
         let inbox = temp_inbox();
         let store = Store::open(Path::new(":memory:"), inbox.clone()).unwrap();
-        store.insert_from(&mut with_files("01HELD", "lars/api"), true, Some("peer")).unwrap();
+        store.insert_from(&mut with_files("01HELD", "lars/api"), FOR_PERSON, Some("peer")).unwrap();
         let now = util::now_ms();
         store.sweep_files(now).unwrap();
         assert_eq!(store.held().unwrap().len(), 1);

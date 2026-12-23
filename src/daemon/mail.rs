@@ -1070,10 +1070,15 @@ impl Daemon {
             msg.from = render::shown_from(&msg.from, &machine);
             // A held message's files are saved only once the person approves it.
             let held = policy == Policy::Hold;
+            let level = match (held, reviewed) {
+                (false, _) => 0,
+                (true, false) => crate::store::FOR_PERSON,
+                (true, true) => crate::store::FOR_CHECK,
+            };
             // Held for a session whose name is kept, it is that session's: it goes when the session does.
             let kept = held && g.store.session_by_name(name).context(Unavailable)?.is_some_and(|r| r.kept());
             // Counted once, when it is new here; a held one once approved.
-            if g.store.insert_from(&mut msg, held, Some(&peer.to_string())).context(Unavailable)? && !held {
+            if g.store.insert_from(&mut msg, level, Some(&peer.to_string())).context(Unavailable)? && !held {
                 self.record_remote_received(&msg);
                 let _ = g.store.count(util::now_ms(), Counted::Received);
             }
@@ -3096,7 +3101,11 @@ mod tests {
             // Plain hold shows a pop-up, as before; with the bot to decide, nothing shows before it has.
             assert!(note.starts_with("held until alex approves it"), "{note}");
             assert_eq!(note.ends_with("if that session is gone for a day first"), review, "{note}");
-            assert_eq!(d.settle(std::slice::from_ref(&id), true).unwrap(), 1);
+            // Waiting for the check, the terminal sees no text and can't let it through.
+            let listed = d.handle(1, Request::Held).await.unwrap();
+            assert_eq!(listed[0]["body"] == "look at this", !review, "{listed}");
+            assert_eq!(d.settle(std::slice::from_ref(&id), true).is_err(), review);
+            assert!(d.inbox("codex:1".into(), 0, false).await.unwrap().messages.is_empty() == review);
         }
     }
 
