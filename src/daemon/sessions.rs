@@ -1972,7 +1972,7 @@ mod tests {
         d.settle(std::slice::from_ref(&keep.id), true).unwrap();
         d.settle(std::slice::from_ref(&drop.id), false).unwrap();
         let told = d.told.lock().unwrap().clone();
-        // Bob's machine isn't connected: the answers wait for it, and go once.
+        // Kept for Bob's machine, and sent again on each new link to it: nothing says one arrived.
         let kept: Vec<String> = d
             .answers_for(&bob.public())
             .into_iter()
@@ -1982,7 +1982,7 @@ mod tests {
             })
             .collect();
         assert_eq!(kept, [format!("{} released", keep.id), format!("{} turned_down", drop.id)]);
-        assert!(d.answers_for(&bob.public()).is_empty());
+        assert_eq!(d.answers_for(&bob.public()).len(), 2);
         let bob = bob.public().to_string();
         assert_eq!(told, [(bob.clone(), keep.id, "released".to_string()), (bob, drop.id, "turned_down".to_string())]);
     }
@@ -2015,6 +2015,23 @@ mod tests {
         d.acked(&bob.public(), &kept, "released", "", None, false);
         d.acked(&bob.public(), &dropped, "turned_down", "", None, false);
         assert_eq!([stage(&d, &kept), stage(&d, &dropped)], ["accepted", "rejected"]);
+        // `held` only from the machine a message went to, as it leaves the outbox: not from another member's machine,
+        // nor from Bob's once it is out.
+        let carol = iroh::SecretKey::generate();
+        let mut team = d.team_state().unwrap();
+        team.put_member(&d.key, carol.public(), "carol", "mini", true);
+        d.inner.lock().unwrap().team = Some(team);
+        let taken =
+            Message { from: d.addr("api"), to: "bob/web".into(), sent_at: util::now_ms(), ..from_bob(&d, "api") };
+        d.inner.lock().unwrap().store.record_sent("codex:1", &taken, "bob/web", "queued").unwrap();
+        d.inner.lock().unwrap().store.outbox_add(&bob.public().to_string(), &taken, Some("codex:1")).unwrap();
+        d.acked(&carol.public(), &taken.id, "held", "", None, true);
+        d.acked(&bob.public(), &taken.id, "queued", "", None, true);
+        assert_eq!(stage(&d, &taken.id), "accepted");
+        d.acked(&carol.public(), &taken.id, "held", "", None, true);
+        d.acked(&bob.public(), &taken.id, "held", "", None, true);
+        d.acked(&carol.public(), &kept, "held", "", None, true);
+        assert_eq!([stage(&d, &taken.id), stage(&d, &kept)], ["accepted", "accepted"]);
     }
 
     /// Alex's daemon, with Bob's machine in the team and mail from teammates held when `hold`.

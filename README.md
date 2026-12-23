@@ -65,7 +65,8 @@ Step-by-step guides:
   sidecar hands incoming messages to the existing conversation with `agentapi send-message`, including while idle.
   CLI sessions receive messages before an invocation or at a natural stop. Hooks supply `session_id` for tools, so
   concurrent chats in one project keep their own inboxes. Explicitly disabled sidecars and hooks stay disabled.
-- **Check progress without resending.** `message_status` reports your outgoing message ids as queued, accepted,
+- **Check progress without resending.** `message_status` reports your outgoing message ids as queued, accepted, held
+  (the recipient's machine keeps it until its person approves it, then accepted, or turns it down, then rejected),
   handed to the agent or explicitly replied to, wherever that stage was observed; refusals and discarded queues are terminal.
   Remote acceptance does not establish
   agent handoff. Reuse `idempotency_key` for a retry of the same `send_message`; receipts are kept seven days.

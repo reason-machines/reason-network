@@ -152,10 +152,14 @@ impl Daemon {
         messages
     }
 
-    pub fn outbox_done(&self, peer: &EndpointId, id: &str, taken: bool, seen: bool, note: &str) {
-        if self.inner.lock().unwrap().store.outbox_done(&peer.to_string(), id, taken, seen, note).unwrap_or(false) {
+    /// `peer` answered for message `id`. True if that took it out of the outbox for that machine.
+    pub fn outbox_done(&self, peer: &EndpointId, id: &str, taken: bool, seen: bool, note: &str) -> bool {
+        let done =
+            self.inner.lock().unwrap().store.outbox_done(&peer.to_string(), id, taken, seen, note).unwrap_or(false);
+        if done {
             self.usage.stage(id, if taken { "accepted" } else { "rejected" });
         }
+        done
     }
 
     /// Takes in a teammate's copy of the team state, passing it on if it taught us something.

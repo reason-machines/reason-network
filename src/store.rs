@@ -195,8 +195,8 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// What the person here made of held message `id` (`state`), for the machine `target` it came from: kept until it
-    /// goes there, or its sender's receipt is gone (see `answers_for`).
+    /// What the person here made of held message `id` (`state`), for the machine `target` it came from: kept until its
+    /// sender's receipt is gone (see `answers_for`).
     pub fn answer_later(&self, target: &str, id: &str, state: &str) -> Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO answers (id, target, state, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -205,13 +205,13 @@ impl Store {
         Ok(())
     }
 
-    /// The answers kept for machine `target`, taken out: (message, state). Ones older than a receipt is kept go.
+    /// The answers kept for machine `target`: (message, state). They stay for as long as a receipt is kept, and go
+    /// only then.
     pub fn answers_for(&self, target: &str) -> Result<Vec<(String, String)>> {
         self.db.execute("DELETE FROM answers WHERE created_at < ?1", [crate::util::now_ms() - RECEIPT_KEEP_MS])?;
-        let mut st = self.db.prepare_cached("SELECT id, state FROM answers WHERE target = ?1 ORDER BY created_at")?;
-        let answers: Vec<(String, String)> =
-            st.query_map([target], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        self.db.execute("DELETE FROM answers WHERE target = ?1", [target])?;
+        let mut st =
+            self.db.prepare_cached("SELECT id, state FROM answers WHERE target = ?1 ORDER BY created_at, rowid")?;
+        let answers = st.query_map([target], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(answers)
     }
 

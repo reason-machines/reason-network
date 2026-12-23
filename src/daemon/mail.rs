@@ -32,10 +32,10 @@ const RATE_LIMIT: usize = 60;
 /// Agent-to-agent messages allowed between one pair in `LOOP_WINDOW`; past that it is probably a loop.
 const LOOP_LIMIT: usize = 12;
 const LOOP_WINDOW: Duration = Duration::from_secs(600);
-/// A push or hook not confirmed within this long is shown through the inbox and hooks again.
 /// What a machine answers, a second time, for a held message once its person settles it (see `Daemon::answer_held`).
 pub(crate) const RELEASED: &str = "released";
 pub(crate) const TURNED_DOWN: &str = "turned_down";
+/// A push or hook not confirmed within this long is shown through the inbox and hooks again.
 const IN_FLIGHT_TTL: Duration = Duration::from_secs(90);
 /// How often a Codex session's rollout is checked while mail waits for a hook of its turn.
 const CODEX_TURN_POLL: Duration = Duration::from_secs(2);
@@ -1115,11 +1115,9 @@ impl Daemon {
             self.readdressed(peer, id, &to);
         }
         // "retry": the other side is busy; keep it in the outbox for the next flush.
-        if state != "retry" {
-            self.outbox_done(peer, id, state != "refused", seen, note);
-        }
-        // Taken, but not for its session yet: a second answer says what the person there made of it.
-        if state == "held" {
+        // Taken, but not for its session yet (`held`): a second answer says what the person there made of it. Only
+        // from the machine it went to, as it leaves the outbox for that machine.
+        if state != "retry" && self.outbox_done(peer, id, state != "refused", seen, note) && state == "held" {
             let _ = self.inner.lock().unwrap().store.held_there(id);
         }
     }
@@ -1299,21 +1297,25 @@ impl Daemon {
 
     /// Tells the teammate's machine a held message came from (`source`, see `Store::source`) what the person here made
     /// of it: `RELEASED` or `TURNED_DOWN`, as a second `Ack`, so its sender's `message_status` moves on from held. An
-    /// engine from before this finds it out of its outbox, and leaves the receipt as it was. Kept for a machine that
-    /// isn't connected, until it is (see `answers_for`). `g`: the daemon's state, locked by the caller.
+    /// engine from before this finds it out of its outbox, and leaves the receipt as it was. Sent now, and kept and
+    /// sent again on each new link to that machine for as long as a receipt is kept (see `answers_for`): nothing says
+    /// one arrived, and a repeat changes nothing. `g`: the daemon's state, locked by the caller.
     fn answer_held(&self, g: &Inner, source: Option<String>, id: &str, state: &str) {
         let Some(peer) = source.and_then(|s| s.parse::<EndpointId>().ok()) else { return };
         #[cfg(test)]
         self.told.lock().unwrap().push((peer.to_string(), id.to_string(), state.to_string()));
-        let ack = crate::net::Wire::Ack { id: id.into(), state: state.into(), note: String::new(), to: None };
-        if !self.net().is_some_and(|net| net.tell(&peer, &ack))
-            && let Err(e) = g.store.answer_later(&peer.to_string(), id, state)
-        {
+        if let Err(e) = g.store.answer_later(&peer.to_string(), id, state) {
             log(&format!("couldn't keep the answer for held message {id}: {e:#}"));
+        }
+        if let Some(net) = self.net() {
+            net.tell(
+                &peer,
+                &crate::net::Wire::Ack { id: id.into(), state: state.into(), note: String::new(), to: None },
+            );
         }
     }
 
-    /// The answers for held messages kept for machine `peer` while it was away, as `Ack`s to send it now.
+    /// The answers for held messages kept for machine `peer`, as `Ack`s to send it on a new link.
     pub fn answers_for(&self, peer: &EndpointId) -> Vec<crate::net::Wire> {
         let kept = self.inner.lock().unwrap().store.answers_for(&peer.to_string()).unwrap_or_default();
         kept.into_iter().map(|(id, state)| crate::net::Wire::Ack { id, state, note: String::new(), to: None }).collect()

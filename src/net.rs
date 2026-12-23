@@ -1082,9 +1082,11 @@ impl Net {
         self.wake.notify_one();
     }
 
-    /// Tells one machine something: true if it is connected and it went on its way.
-    pub fn tell(&self, peer: &EndpointId, w: &Wire) -> bool {
-        self.links.lock().unwrap().get(peer).is_some_and(|l| l.tx.try_send(for_peer(w, peer)).is_ok())
+    /// Tells one machine something, if it is connected; nothing says whether it arrived.
+    pub fn tell(&self, peer: &EndpointId, w: &Wire) {
+        if let Some(l) = self.links.lock().unwrap().get(peer) {
+            let _ = l.tx.try_send(for_peer(w, peer));
+        }
     }
 
     pub fn broadcast(&self, w: &Wire) {
