@@ -291,7 +291,7 @@ would drop the field without a word, so for a machine that doesn't say so, the f
 fenced blocks when that fits the 64 KB body limit, and the message is refused for that recipient otherwise.
 
 An image is a file with `image: true` and its bytes in base64: PNG or JPEG only, told by its first bytes and never by its
-name, at most 1 MB each and 1.5 MB in all, and 40 million pixels by its header (a small file can unpack to gigabytes).
+name, at most 1 MB each and 1.5 MB in all, and 40 million pixels in all by their headers (a small file can unpack to gigabytes).
 Both daemons check that, and give the name the type's extension, so it opens as an image and nothing else. Nothing is
 stripped from one: a photo keeps its metadata. A machine that takes them lists `images` in `features`; one that doesn't
 is sent none, and the sender is told.
@@ -423,7 +423,7 @@ Four tools, none of which an agent has to call unless it wants to message someon
   and only a click on Yes approves (Return in the note doesn't, Escape is No). On macOS and Windows it is a floating
   panel that doesn't take the keyboard and fades out once answered; on Linux a notification with buttons (libnotify
   0.7.10+), with no note, and no reply box: an open question there offers to be answered in the session. Images that
-  came with the request are shown, and open larger on a click. The answer is the tool's result, not a message: only
+  came with the request are shown, and open larger on a click; when some can't be, it says how many are. The answer is the tool's result, not a message: only
   the pop-up on that machine gives it. One question per session is up at a time (asking it again waits for it, another
   is refused until then); it stays up an hour, and an answer after the call gave up comes as an ordinary message from
   `<person>/terminal`. No desktop: an error, so the agent asks in its own session. With `about` (the id of a

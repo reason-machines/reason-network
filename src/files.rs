@@ -27,7 +27,8 @@ pub const IMAGES: &str = "images";
 /// An image can be this big, and a message's images this big together: in base64, with its text files, they fit a frame.
 pub const MAX_IMAGE: usize = 1024 * 1024;
 pub const MAX_IMAGES_TOTAL: usize = 1536 * 1024;
-/// And has at most this many pixels: a small file can unpack to more than a computer's memory.
+/// And a message's images have at most this many pixels together: a small file can unpack to more than a computer's
+/// memory.
 const MAX_PIXELS: u64 = 40_000_000;
 /// A message's files are kept for a day once it was read, and at most a week unread (or held).
 pub const KEEP_MS: i64 = 86_400_000;
@@ -218,43 +219,54 @@ impl Format {
         let u16_at = |i: usize| Some(u32::from(u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?)));
         let u32_at = |i: usize| Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?));
         match self {
-            // The header chunk comes first.
-            Format::Png => (b.get(12..16)? == b"IHDR").then_some((u32_at(16)?, u32_at(20)?)),
+            // The header chunk comes first, and is 13 bytes.
+            Format::Png => (b.get(8..16)? == b"\0\0\0\rIHDR").then_some((u32_at(16)?, u32_at(20)?)),
+            // The markers a real one has before its data, and one frame header.
             Format::Jpeg => {
-                let mut i = 2;
+                let (mut i, mut size) = (2, None);
                 loop {
                     if *b.get(i)? != 0xff {
                         return None;
                     }
-                    match *b.get(i + 1)? {
-                        // Padding.
-                        0xff => i += 1,
-                        // A frame header: length, precision, height, width.
-                        0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
-                            return Some((u16_at(i + 7)?, u16_at(i + 5)?));
-                        }
-                        // The picture's data, or its end, before any frame header.
-                        0xd8..=0xda => return None,
-                        _ => i += 2 + u16_at(i + 2)? as usize,
+                    let marker = *b.get(i + 1)?;
+                    // Padding.
+                    if marker == 0xff {
+                        i += 1;
+                        continue;
                     }
+                    let len = u16_at(i + 2)? as usize;
+                    if len < 2 {
+                        return None;
+                    }
+                    match marker {
+                        // The picture's data: the header is over.
+                        0xda => return size,
+                        // The frame header of a kind that is in use: length, precision, height, width.
+                        0xc0..=0xc2 | 0xc9 | 0xca if size.is_none() => size = Some((u16_at(i + 7)?, u16_at(i + 5)?)),
+                        // Tables, the restart interval, application data and comments.
+                        0xc4 | 0xcc | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => {}
+                        _ => return None,
+                    }
+                    i += 2 + len;
                 }
             }
         }
     }
 }
 
-/// The type of an image, if it is one that is taken: small enough, as a file and unpacked.
-fn image(name: &str, bytes: &[u8]) -> Result<Format> {
+/// The type of an image and its pixels, if it is one that is taken: small enough, as a file and unpacked.
+fn image(name: &str, bytes: &[u8]) -> Result<(Format, u64)> {
     if bytes.len() > MAX_IMAGE {
         bail!("{name} is over {0} KB; an image can be at most {0} KB", MAX_IMAGE / 1024);
     }
     let format = Format::of(bytes).ok_or_else(|| anyhow!("{name} isn't a PNG or JPEG image"))?;
     match format.dimensions(bytes) {
         Some((w, h)) if w > 0 && h > 0 => {
-            if u64::from(w) * u64::from(h) > MAX_PIXELS {
+            let pixels = u64::from(w) * u64::from(h);
+            if pixels > MAX_PIXELS {
                 bail!("{name} is {w} x {h}; an image can have at most {} million pixels", MAX_PIXELS / 1_000_000);
             }
-            Ok(format)
+            Ok((format, pixels))
         }
         _ => bail!("{name} is a damaged image"),
     }
@@ -274,7 +286,7 @@ pub fn check(files: Vec<Attachment>) -> Result<Vec<Attachment>> {
     if files.len() > MAX_FILES {
         bail!(too_many(files.len()));
     }
-    let (mut total, mut images) = (0, 0);
+    let (mut total, mut images, mut pixels) = (0, 0, 0);
     let mut taken = HashSet::new();
     let mut out = Vec::with_capacity(files.len());
     for f in files {
@@ -284,10 +296,14 @@ pub fn check(files: Vec<Attachment>) -> Result<Vec<Attachment>> {
                 bail!("{} is over {1} KB; an image can be at most {1} KB", f.name, MAX_IMAGE / 1024);
             }
             let bytes = BASE64.decode(f.content.as_bytes()).map_err(|_| anyhow!("{} is a damaged image", f.name))?;
-            let format = image(&f.name, &bytes)?;
+            let (format, unpacked) = image(&f.name, &bytes)?;
             images += bytes.len();
             if images > MAX_IMAGES_TOTAL {
                 bail!("the images come to more than {0} KB; a message carries at most {0} KB", MAX_IMAGES_TOTAL / 1024);
+            }
+            pixels += unpacked;
+            if pixels > MAX_PIXELS {
+                bail!("the images come to more than {} million pixels together", MAX_PIXELS / 1_000_000);
             }
             let name = distinct(&format.named(&safe_name(&f.name)), &mut taken);
             out.push(Attachment { name, content: f.content, image: true, path: None });
@@ -588,13 +604,45 @@ pub(crate) mod tests {
         BASE64.encode(&b)
     }
 
+    /// A JPEG's frame header, and the start of its data.
+    fn frame(h: u16, w: u16) -> Vec<u8> {
+        let ([a, b], [c, d]) = (h.to_be_bytes(), w.to_be_bytes());
+        vec![0xff, 0xc2, 0, 11, 8, a, b, c, d, 1, 1, 0x11, 0]
+    }
+    const DATA: [u8; 4] = [0xff, 0xda, 0, 2];
+
+    #[test]
+    fn jpeg_headers() {
+        let check = |parts: &[&[u8]]| {
+            let content = BASE64.encode(&[&[0xff, 0xd8], parts.concat().as_slice()].concat());
+            check(vec![Attachment { name: "a.jpg".into(), content, image: true, path: None }])
+        };
+        let small = frame(8, 8);
+        assert!(check(&[&[0xff, 0xdb, 0, 3, 9], &small, &[0xff, 0xc4, 0, 2], &DATA]).is_ok());
+        for odd in [0x00, 0x01, 0xc8, 0xd0, 0xd7, 0xd8, 0xd9, 0xf0] {
+            assert!(check(&[&[0xff, odd, 0, 2], &small, &DATA]).is_err(), "{odd:x}");
+        }
+        assert!(check(&[&[0xff, 0xe0, 0, 0], &small, &DATA]).is_err());
+        assert!(check(&[&small, &small, &DATA]).is_err());
+        assert!(check(&[&DATA, &small]).is_err());
+        assert!(check(&[&small]).is_err());
+    }
+
+    #[test]
+    fn image_limits_for_a_message() {
+        let img = |w, h| Attachment { name: "a.png".into(), content: png(w, h), image: true, path: None };
+        assert!(check(vec![img(5000, 4000), img(5000, 4000)]).is_ok());
+        let e = check(vec![img(5000, 4000), img(5000, 4000), img(1, 1)]).unwrap_err().to_string();
+        assert!(e.contains("40 million pixels together"), "{e}");
+    }
+
     #[test]
     fn images_are_checked_by_what_they_are() {
         let img = |name: &str, content: String| Attachment { name: name.into(), content, image: true, path: None };
         let jpeg = |h: u16, w: u16| {
-            let mut b = vec![0xff, 0xd8, 0xff, 0xe0, 0, 4, 1, 2, 0xff, 0xff, 0xc2, 0, 11, 8];
-            b.extend(h.to_be_bytes());
-            b.extend(w.to_be_bytes());
+            let mut b = vec![0xff, 0xd8, 0xff, 0xe0, 0, 4, 1, 2, 0xff];
+            b.extend(frame(h, w));
+            b.extend(DATA);
             BASE64.encode(&b)
         };
         // Named for their type, whatever the sender called them.
