@@ -42,13 +42,21 @@ pub(super) enum Answer {
 /// A session's question while it is up.
 pub(super) struct Asking {
     question: String,
-    reply: bool,
+    asked: Asked,
     /// Calls waiting for its answer now.
     waiting: usize,
     /// The answer, and what to add to it for the asking agent (whether a signed answer went to a teammate).
     answer: Option<(Answer, String)>,
     /// Whether a waiting call has returned the answer.
     taken: bool,
+}
+
+/// What makes a question the same one, asked again.
+#[derive(PartialEq)]
+struct Asked {
+    question: String,
+    about: Option<String>,
+    reply: bool,
 }
 
 /// A teammate's request, as the pop-up shows it.
@@ -104,6 +112,7 @@ impl Daemon {
         about: Option<String>,
         reply: bool,
     ) -> Result<String> {
+        let same = Asked { question: question.clone(), about: about.clone(), reply };
         let (asker, stop, request) = {
             let g = self.inner.lock().unwrap();
             let l = g.live.get(&key).ok_or_else(unregistered)?;
@@ -128,7 +137,7 @@ impl Daemon {
         {
             let mut asks = self.asks.lock().unwrap();
             match asks.get_mut(&key) {
-                Some(up) if up.question != popup || up.reply != reply => bail!(
+                Some(up) if up.asked != same => bail!(
                     "your question \"{}\" is still up for {}: ask it again to keep waiting for its answer",
                     util::one_line(&up.question, 200),
                     self.person
@@ -142,14 +151,15 @@ impl Daemon {
                         None => "Reply to your agent".to_string(),
                     });
                     let title = format!("{asker} asks");
-                    let cmd = dialog(&title, &asked, &question, hint.as_deref(), &pictures).ok_or_else(|| {
+                    let sent = request.as_ref().map_or(0, |r| r.images.len());
+                    let cmd = dialog(&title, &asked, &question, hint.as_deref(), &pictures, sent).ok_or_else(|| {
                         anyhow!(
                             "{} has no screen to ask {} on: ask them in your own session",
                             self.machine,
                             self.person
                         )
                     })?;
-                    let up = Asking { question: popup, reply, waiting: 1, answer: None, taken: false };
+                    let up = Asking { question: popup, asked: same, waiting: 1, answer: None, taken: false };
                     asks.insert(key.clone(), up);
                     tokio::spawn(self.clone().pop_up(key.clone(), question, request, cmd));
                 }
@@ -250,6 +260,7 @@ impl Daemon {
         let (approved, note) = match answer {
             Answer::Approved(n) => (true, n),
             Answer::Denied(n) => (false, n),
+            Answer::InSession => return format!(" ({} hasn't been sent an answer.)", request.from),
             _ => return String::new(),
         };
         let (Some(team), Ok(said)) = (self.team_state(), self.said(answer)) else { return String::new() };
@@ -510,7 +521,7 @@ fn parse(out: &str) -> (Answer, Option<Extent>) {
 /// Prints what `parse` reads; nothing if it closed unanswered.
 #[cfg(target_os = "macos")]
 const PANEL: &str = r#"ObjC.import("Cocoa")
-function run([title, request, question, secs, icon, hint, maxImage, ...paths]) {
+function run([title, request, question, secs, icon, hint, maxImage, sent, ...paths]) {
   const app = $.NSApplication.sharedApplication
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
   let answer = null, picked = ""
@@ -565,7 +576,10 @@ function run([title, request, question, secs, icon, hint, maxImage, ...paths]) {
     .filter(([, image]) => !image.isNil() && image.isValid)
   const rows = Math.ceil(pictures.length / 3)
   const boxed = hint ? 66 : 24
-  const [pics, words] = [48 + boxed + 12, 48 + boxed + 12 + rows * 108]
+  // Said when some of the request's images aren't here to be seen.
+  const missing = pictures.length < Number(sent) ? `${pictures.length} of ${sent} images shown` : ""
+  const pics = 48 + boxed + 12 + (missing ? 24 : 0)
+  const words = pics + rows * 108
   // Titled, non-activating: it doesn't take the keyboard from the app in front.
   const panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, 440, words + h + 12), 1 | 128, 2, false)
   panel.title = title
@@ -587,6 +601,11 @@ function run([title, request, question, secs, icon, hint, maxImage, ...paths]) {
     b.setAccessibilityLabel(`Image ${n + 1} of ${pictures.length}, open larger`)
     put(b, 86 + (n % 3) * (wide + 8), pics + (rows - 1 - Math.floor(n / 3)) * 108, wide, 96)
   })
+  if (missing) {
+    const said = $.NSTextField.labelWithString(missing)
+    said.textColor = $.NSColor.systemRedColor
+    put(said, 86, pics - 24, 330, 18)
+  }
   const note = $.NSTextField.alloc.init
   note.placeholderString = hint || "Note (optional)"
   // Only Return sends it, not leaving the box.
@@ -615,11 +634,18 @@ function run([title, request, question, secs, icon, hint, maxImage, ...paths]) {
 }"#;
 
 #[cfg(target_os = "macos")]
-fn dialog(title: &str, request: &str, question: &str, hint: Option<&str>, images: &[&Path]) -> Option<Command> {
+fn dialog(
+    title: &str,
+    request: &str,
+    question: &str,
+    hint: Option<&str>,
+    images: &[&Path],
+    sent: usize,
+) -> Option<Command> {
     let mut cmd = crate::util::no_window(Command::new(asker_bin("osascript", &["/usr/bin/osascript"])?));
     let icon = icon().map(|p| p.display().to_string()).unwrap_or_default();
     cmd.args(["-l", "JavaScript", "-e", PANEL, title, request, question, &OPEN_SECS.to_string(), &icon]);
-    cmd.args([hint.unwrap_or_default(), &files::MAX_IMAGE.to_string()]).args(images);
+    cmd.args([hint.unwrap_or_default(), &files::MAX_IMAGE.to_string(), &sent.to_string()]).args(images);
     Some(cmd)
 }
 
@@ -644,21 +670,38 @@ pub(super) fn asker_bin(name: &str, system: &[&str]) -> Option<std::path::PathBu
 fn icon() -> Option<std::path::PathBuf> {
     const ICON: &[u8] = include_bytes!("../../assets/reason.icns");
     let path = crate::paths::home().join("reason.icns");
-    // By what is in it: another logo can have the same size.
-    if std::fs::read(&path).ok().as_deref() != Some(ICON) {
-        std::fs::write(&path, ICON).ok()?;
-    }
+    keep(&path, ICON).ok()?;
     Some(path)
+}
+
+/// Writes `bytes` at `path` unless that is what it holds: another logo can have the same size.
+#[cfg(any(target_os = "macos", test))]
+fn keep(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if std::fs::read(path).ok().as_deref() == Some(bytes) { Ok(()) } else { std::fs::write(path, bytes) }
+}
+
+/// What a notification says. It takes one image of the `given` ones: the person is told when it isn't all that were `sent`.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn body(request: &str, question: &str, given: usize, sent: usize) -> String {
+    let shown = given.min(1);
+    let missing = if shown < sent { format!("{shown} of {sent} images shown\n\n") } else { String::new() };
+    if request.is_empty() { question.to_string() } else { format!("{missing}{request}\n\nYour agent asks: {question}") }
 }
 
 /// A notification with buttons: notify-send prints the one clicked, or nothing if it was closed or expired.
 /// (`--wait` and `--action` need libnotify 0.7.10, from 2021; with an older one asking fails, and says so.) It has no
 /// reply box: an open question offers to be answered in the session. It can carry one image, which many desktops draw.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn dialog(title: &str, request: &str, question: &str, hint: Option<&str>, images: &[&Path]) -> Option<Command> {
+fn dialog(
+    title: &str,
+    request: &str,
+    question: &str,
+    hint: Option<&str>,
+    images: &[&Path],
+    sent: usize,
+) -> Option<Command> {
     use super::notify::{markup, notify_send_at};
-    let body =
-        if request.is_empty() { question.to_string() } else { format!("{request}\n\nYour agent asks: {question}") };
+    let body = body(request, question, images.len(), sent);
     let mut cmd =
         notify_send_at(asker_bin("notify-send", &["/usr/bin/notify-send", "/run/current-system/sw/bin/notify-send"])?)?;
     cmd.args(["--app-name=Reason Network", "--wait"]);
@@ -710,6 +753,9 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
   $p.Add_Click({ param($from) try { Start-Process -FilePath $from.Tag } catch { } })
   $pics.Controls.Add($p); $drawn += $i
 }
+# Said when some of the request's images aren't here to be seen.
+$missing = New-Object Windows.Forms.Label; $missing.AutoSize = $true; $missing.ForeColor = 'Firebrick'
+if ($drawn.Count -lt [int]$env:TINCAN_SENT) { $missing.Text = "$($drawn.Count) of $env:TINCAN_SENT images shown" }
 $note = New-Object Windows.Forms.TextBox; $note.Width = 420
 # What it is for, above the box: Windows PowerShell's text box has no placeholder.
 $for = New-Object Windows.Forms.Label; $for.UseMnemonic = $false; $for.AutoSize = $true; $for.MaximumSize = '420,0'
@@ -740,7 +786,7 @@ if ($hint) {
   $yes.Add_Click({ & $end 'approve' }); $no.Add_Click({ & $end 'deny' })
   $b.Controls.AddRange(@($yes, $no))
 }
-$l.Controls.Add($q); if ($drawn.Count) { $l.Controls.Add($pics) }
+$l.Controls.Add($q); if ($drawn.Count) { $l.Controls.Add($pics) }; if ($missing.Text) { $l.Controls.Add($missing) }
 $l.Controls.AddRange(@($for, $note, $b)); $f.Controls.Add($l)
 $f.CancelButton = $no; $f.ActiveControl = $note
 $t = New-Object Windows.Forms.Timer; $t.Interval = [int]$env:TINCAN_SECS * 1000; $t.Add_Tick({ $f.Close() }); $t.Start()
@@ -748,8 +794,15 @@ $t = New-Object Windows.Forms.Timer; $t.Interval = [int]$env:TINCAN_SECS * 1000;
 if ($script:choice) { "$($script:choice)`n$(& $chars $req $reqShown)`n$(& $chars $ask $askShown)`n$($drawn -join ',')`n$($script:picked)`n$($script:said)" }"#;
 
 #[cfg(windows)]
-fn dialog(title: &str, request: &str, question: &str, hint: Option<&str>, images: &[&Path]) -> Option<Command> {
-    panel(PANEL, title, request, question, hint, images)
+fn dialog(
+    title: &str,
+    request: &str,
+    question: &str,
+    hint: Option<&str>,
+    images: &[&Path],
+    sent: usize,
+) -> Option<Command> {
+    panel(PANEL, title, request, question, hint, images, sent)
 }
 
 #[cfg(windows)]
@@ -760,12 +813,15 @@ fn panel(
     question: &str,
     hint: Option<&str>,
     images: &[&Path],
+    sent: usize,
 ) -> Option<Command> {
     let powershell = asker_bin("powershell", &[r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"])?;
     let mut cmd = super::notify::powershell_at(powershell, script);
     cmd.env("TINCAN_TITLE", title).env("TINCAN_REQUEST", request).env("TINCAN_QUESTION", question);
     let images: Vec<String> = images.iter().map(|p| p.display().to_string()).collect();
-    cmd.env("TINCAN_SECS", OPEN_SECS.to_string()).env("TINCAN_HINT", hint.unwrap_or_default());
+    cmd.env("TINCAN_SENT", sent.to_string())
+        .env("TINCAN_SECS", OPEN_SECS.to_string())
+        .env("TINCAN_HINT", hint.unwrap_or_default());
     cmd.env("TINCAN_IMAGES", images.join("\n")).env("TINCAN_MAX_IMAGE", files::MAX_IMAGE.to_string());
     Some(cmd)
 }
@@ -804,6 +860,68 @@ mod tests {
         // Bob's machine checks it against its own address for the terminal.
         let signed = Signed::new(a, &d.key, team.name(), "approval");
         assert!(super::super::mail::approval_holds(&signed, team.name(), &d.key.public(), "alex", "bob/terminal"));
+    }
+
+    #[tokio::test]
+    async fn a_question_asked_again() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let reg = crate::proto::SessionReg {
+            key: "codex:1".into(),
+            agent: "codex".into(),
+            cwd: "/work/api".into(),
+            agent_session_id: None,
+            pid: None,
+            tier: crate::proto::Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        let to = d.register(None, reg, crate::git::GitInfo::default()).unwrap().address;
+        let (mut one, mut two) = (request(), request());
+        for m in [&mut one, &mut two] {
+            m.to = to.clone();
+            m.from = "somebody/web".into();
+            d.inner.lock().unwrap().store.insert(m, false).unwrap();
+        }
+        let long = "x".repeat(1000);
+        let up = |question: &str, about: Option<&str>| Asking {
+            question: String::new(),
+            asked: Asked { question: question.into(), about: about.map(str::to_string), reply: false },
+            waiting: 1,
+            answer: Some((Answer::Approved(String::new()), String::new())),
+            taken: false,
+        };
+        let ask = |question: &str, about: Option<&str>, reply: bool| {
+            let (d, question, about) = (d.clone(), question.to_string(), about.map(str::to_string));
+            async move { d.ask("codex:1".into(), question, about, reply).await }
+        };
+        d.asks.lock().unwrap().insert("codex:1".into(), up("ok?", Some(&one.id)));
+        assert!(ask("ok?", Some(&one.id), false).await.unwrap().contains("approved"));
+        for (question, about, reply) in [
+            ("ok?", Some(&*two.id), false),
+            ("ok?", None, false),
+            ("ok?", Some(&*one.id), true),
+            ("ok now?", Some(&*one.id), false),
+        ] {
+            assert!(ask(question, about, reply).await.unwrap_err().to_string().contains("still up"), "{question}");
+        }
+        d.asks.lock().unwrap().insert("codex:1".into(), up(&format!("{long}a"), None));
+        assert!(ask(&format!("{long}a"), None, false).await.unwrap().contains("approved"));
+        d.asks.lock().unwrap().insert("codex:1".into(), up(&format!("{long}a"), None));
+        assert!(ask(&format!("{long}b"), None, false).await.unwrap_err().to_string().contains("still up"));
+    }
+
+    #[test]
+    fn an_icon_an_earlier_version_saved_is_replaced() {
+        let path = std::env::temp_dir().join(format!("reason-network-icon-{}", Ulid::generate()));
+        // None yet, another of the same size, one cut short, and this one.
+        for saved in [None, Some("old!"), Some("ne"), Some("new!")] {
+            if let Some(saved) = saved {
+                std::fs::write(&path, saved).unwrap();
+            }
+            keep(&path, b"new!").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new!", "{saved:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[tokio::test]
@@ -919,6 +1037,54 @@ mod tests {
         std::fs::remove_dir_all(&top).unwrap();
     }
 
+    #[test]
+    fn a_notification_says_when_images_are_missing() {
+        assert_eq!(body("bob asked: ok?", "Ok?", 1, 1), "bob asked: ok?\n\nYour agent asks: Ok?");
+        assert!(body("bob asked: ok?", "Ok?", 3, 3).starts_with("1 of 3 images shown\n\nbob asked"));
+        assert!(body("bob asked: ok?", "Ok?", 0, 1).starts_with("0 of 1 images shown\n\nbob asked"));
+        assert_eq!(body("", "Ok?", 0, 0), "Ok?");
+    }
+
+    /// The panel itself, invisible, with its buttons pressed from inside: what it prints is what `parse` reads.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_mac_panel_says_when_images_are_missing() {
+        let icon = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/reason.icns");
+        let press = r#"
+  ObjC.registerSubclass({ name: "Press", methods: { "press:": on(() => {
+    const said = ObjC.deepUnwrap(panel.contentView.subviews.valueForKey("className"))
+      .map((_, i) => panel.contentView.subviews.objectAtIndex(i))
+      .filter((v) => v.isKindOfClass($.NSTextField.class)).map((v) => v.stringValue.js)
+    note.stringValue = said.find((t) => t.includes("images shown")) || "none"
+    target.performSelectorWithObject("send:", null)
+  }) } })
+  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.3, $.Press.alloc.init, "press:", null, false)
+  app.run
+"#;
+        let run = "\n  app.run\n";
+        assert_eq!(PANEL.matches(run).count(), 1);
+        let script = PANEL.replace(run, press).replace("  panel.orderFrontRegardless\n", "  panel.alphaValue = 0\n");
+        // One image was drawn (the app's icon stands in for it) and one can't be.
+        for (sent, want) in [("3", "1 of 3 images shown"), ("1", "none")] {
+            let mut cmd = Command::new("/usr/bin/osascript");
+            cmd.args([
+                "-l",
+                "JavaScript",
+                "-e",
+                &script,
+                "alex/api asks",
+                "bob/web asked: which?",
+                "Which?",
+                "20",
+                icon,
+            ]);
+            cmd.args(["Reply", "1048576", sent, icon, "/nonexistent.png"]);
+            let (answer, shown) = parse(&show(cmd).await.unwrap());
+            assert!(matches!(&answer, Answer::Replied(t, None) if t == want), "{sent}");
+            assert_eq!(shown.unwrap().images, [0]);
+        }
+    }
+
     /// The panel itself, with its buttons pressed from inside: what it prints is what `parse` reads.
     #[cfg(windows)]
     #[tokio::test]
@@ -935,13 +1101,17 @@ mod tests {
         let press = async |hint: Option<&str>, act: &str| {
             let timer = "$d = New-Object Windows.Forms.Timer; $d.Interval = 1000; $d.Add_Tick({ $d.Stop(); ";
             let script = PANEL.replace(run, &format!("{timer}{act} }}); $d.Start()\n{run}"));
-            let cmd = panel(&script, "alex/api asks", "bob/web asked: which?", "Which?", hint, &[&broken, &good]);
+            let cmd = panel(&script, "alex/api asks", "bob/web asked: which?", "Which?", hint, &[&broken, &good], 3);
             parse(&show(cmd.unwrap()).await.unwrap())
         };
         // The image that can't be drawn isn't counted as shown.
         let all = Some(Extent { request: 21, question: 6, images: vec![1] });
         let (answer, shown) = press(hint, "$note.Text = 'the blue one'; $yes.PerformClick()").await;
         assert!(matches!(answer, Answer::Replied(t, None) if t == "the blue one"));
+        // And the person is told that images are missing.
+        let (answer, _) =
+            press(hint, "$note.Text = if ($missing.Visible) { $missing.Text }; $yes.PerformClick()").await;
+        assert!(matches!(answer, Answer::Replied(t, None) if t == "1 of 3 images shown"));
         assert_eq!(shown, all);
         // The first button pressed counts, not one pressed while it fades.
         let (answer, shown) = press(None, "$note.Text = 'ok'; $yes.PerformClick(); $no.PerformClick()").await;

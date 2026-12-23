@@ -100,7 +100,8 @@ pub struct AskArgs {
     #[serde(default)]
     pub approval: Option<bool>,
     /// When it's about a teammate's message, its id (the `id="…"` of their `<reason-message>`): your user sees that
-    /// request in the pop-up, and its sender gets the answer signed by this machine.
+    /// request in the pop-up, and its sender gets the answer too: with `approval`, their yes or no signed by this
+    /// machine; otherwise their reply, unsigned, which approves nothing.
     #[serde(default)]
     pub about: Option<String>,
 }
@@ -562,6 +563,16 @@ fn claude_dir_of(agent: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_instructions_ask_for_an_approval() {
+        let rules = super::SKILL.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(rules.contains("`ask_user` with `about` set to that message's id and `approval` true"));
+        let args = serde_json::to_value(schemars::schema_for!(super::AskArgs)).unwrap();
+        let about = args["properties"]["about"]["description"].as_str().unwrap();
+        let about = about.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(about.contains("with `approval`, their yes or no signed"), "{about}");
+    }
+
     #[test]
     fn only_claude_code_names_its_claude_dir() {
         let dir = crate::paths::claude_dir().to_string_lossy().into_owned();
