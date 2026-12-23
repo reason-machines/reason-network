@@ -1322,9 +1322,13 @@ impl Daemon {
     /// Approves or drops held messages. Approved ones go to their session now.
     pub(super) fn settle(self: &Arc<Self>, ids: &[String], release: bool) -> Result<usize> {
         let mut g = self.inner.lock().unwrap();
+        // Where each came from, by the ids asked for (all that are held, for none).
+        let asked: Vec<String> =
+            if ids.is_empty() { g.store.held()?.into_iter().map(|m| m.id).collect() } else { ids.to_vec() };
         let mut sources = HashMap::new();
-        for m in g.store.held()?.into_iter().filter(|m| ids.is_empty() || ids.contains(&m.id)) {
-            sources.insert(m.id.clone(), g.store.source(&m.id)?);
+        for id in asked {
+            let source = g.store.source(&id)?;
+            sources.insert(id, source);
         }
         let (msgs, unsaved) = g.store.settle_held(ids, release)?;
         for m in &msgs {
