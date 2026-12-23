@@ -6,6 +6,7 @@ mod antigravity;
 mod ask;
 mod diagnostics;
 mod directory;
+mod letters;
 mod mail;
 mod notify;
 mod reason;
@@ -81,6 +82,7 @@ pub async fn run(service: bool) -> Result<()> {
         tokio::spawn(daemon.clone().relay_loop());
     }
     tokio::spawn(daemon.clone().notices_loop());
+    daemon.show_letters(&mut daemon.inner.lock().unwrap());
     tokio::spawn(crate::migrate::run(log));
     tokio::spawn(daemon.clone().relays_loop());
     if update::allowed(daemon.cfg.auto_update) {
@@ -159,6 +161,9 @@ pub struct Daemon {
     /// Agent CLIs a test runs in place of the ones on this machine.
     #[cfg(test)]
     fake_bins: Mutex<HashMap<&'static str, std::path::PathBuf>>,
+    /// Whether Claude Code holds messages for its user, as a test has it.
+    #[cfg(test)]
+    fake_boxed: Mutex<Option<bool>>,
 }
 
 struct Inner {
@@ -189,6 +194,10 @@ struct Inner {
     codex_failed: HashSet<String>,
     /// Some mail kept from before notices doesn't say which machine it came from yet (see `find_sources`).
     sourceless: bool,
+    /// The pop-ups for messages waiting for a click are being shown (see `letters`).
+    showing_letters: bool,
+    /// Such a pop-up couldn't be shown: Claude Code asks about the messages it holds.
+    no_letters: bool,
 }
 
 /// A session running on this machine.
@@ -204,6 +213,8 @@ struct Live {
     /// From hooks: `busy`/`idle` and when it changed.
     status: Option<(String, i64)>,
     last_hook: Option<i64>,
+    /// The last run of Reason Network's hooks in Claude Code for it: they hand it what its person let through.
+    claude_hook: Option<String>,
     /// The rollouts a Codex session's hooks named since they last said it is busy (its own and its subagents', whose
     /// hooks run as its own), and how far each was read at the last such hook. No Stop hook runs when a turn fails or
     /// is interrupted, nor for an internal subagent: the session is idle once each of these records a turn's end
@@ -361,6 +372,8 @@ impl Daemon {
                 codex_watch: HashSet::new(),
                 codex_failed: HashSet::new(),
                 sourceless: false,
+                showing_letters: false,
+                no_letters: !cfg!(any(target_os = "macos", test)),
             }),
             arrived: Notify::new(),
             git_cache: Mutex::new(HashMap::new()),
@@ -374,6 +387,8 @@ impl Daemon {
             capped: Default::default(),
             #[cfg(test)]
             fake_bins: Default::default(),
+            #[cfg(test)]
+            fake_boxed: Default::default(),
         };
         if let Err(e) = daemon.find_sources(&mut daemon.inner.lock().unwrap()) {
             log(&format!("finding where mail from before notices came from: {e:#}"));
@@ -537,6 +552,7 @@ impl Daemon {
                 Value::Null
             }
             Request::Hook(h) => json!(self.hook(h).await?),
+            Request::ClaudeMail(c) => json!(self.claude_mail(c).await?),
             Request::Attach { agent, cwd } => json!(self.attach(&agent, &cwd)?),
             Request::Linked { agent, pid } => json!(self.linked(&agent, pid)),
             Request::CreateTeam { name, person, relay, proof } => {

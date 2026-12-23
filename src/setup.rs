@@ -331,6 +331,9 @@ fn claude(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     if let Err(e) = claude_allow_ask(remove, dry, &mut r) {
         r.notes.push(format!("couldn't allow ask_user in Claude Code's settings ({e:#}): it asks once to allow it"));
     }
+    if let Err(e) = claude_hooks(exe, remove.then_some(false), dry, &mut r) {
+        r.notes.push(format!("couldn't update the hooks in Claude Code's settings ({e:#})"));
+    }
     let get = |name: &str| -> Result<(bool, bool)> {
         let out = Command::new(&bin).args(["mcp", "get", name]).stdin(std::process::Stdio::null()).output()?;
         let existing = out.status.success();
@@ -406,6 +409,52 @@ fn claude_allow_ask(remove: bool, dry: bool, r: &mut Report) -> Result<()> {
         obj(&mut v)?.remove("permissions");
     }
     r.write_json(&path, &v, dry)?;
+    Ok(())
+}
+
+/// The hooks that hand a Claude Code session the messages its person clicked Deliver on (see `daemon::letters`). Put in
+/// (`Some(true)`) only when asked for with `setup --claude-hooks`, taken out with `Some(false)`; `None` brings those
+/// there up to date.
+fn claude_hooks(exe: &Path, on: Option<bool>, dry: bool, r: &mut Report) -> Result<()> {
+    claude_hooks_in(&paths::claude_dir().join("settings.json"), exe, on, dry, r)
+}
+
+fn claude_hooks_in(path: &Path, exe: &Path, on: Option<bool>, dry: bool, r: &mut Report) -> Result<()> {
+    let mut v = read_json(path)?;
+    let there = v["hooks"].to_string().contains(&format!(" hook {} ", agent::CLAUDE_CODE));
+    if !there && on != Some(true) {
+        return Ok(());
+    }
+    let hook = |event: &str| json!({ "type": "command", "command": shell_cmd(exe, &format!("hook {} {event}", agent::CLAUDE_CODE)) });
+    let with = |event: &str, more: Value| {
+        let mut h = hook(event);
+        h.as_object_mut().expect("an object").extend(more.as_object().cloned().unwrap_or_default());
+        json!({ "hooks": [h] })
+    };
+    let groups = vec![
+        ("PostToolUse", with("post-tool-use", json!({ "timeout": 10 }))),
+        ("UserPromptSubmit", with("user-prompt-submit", json!({ "timeout": 10 }))),
+        // It waits in the background while the session is idle, up to a week.
+        ("Stop", with("stop", json!({ "asyncRewake": true, "timeout": 604_800 }))),
+    ];
+    let hooks = obj(obj(&mut v)?.entry("hooks").or_insert_with(|| json!({})))?;
+    merge_hook_groups(hooks, agent::CLAUDE_CODE, groups, on == Some(false));
+    if hooks.is_empty() {
+        obj(&mut v)?.remove("hooks");
+    }
+    r.write_json(path, &v, dry)?;
+    Ok(())
+}
+
+/// `setup --claude-hooks`: messages Claude Code would hold in the terminal are asked about in a pop-up.
+pub fn claude_pop_ups(dry: bool) -> Result<()> {
+    if !cfg!(target_os = "macos") {
+        return Err(anyhow!("only on macOS for now: Claude Code asks about the messages it holds"));
+    }
+    let mut r = Report::default();
+    claude_hooks(&exe()?, Some(true), dry, &mut r)?;
+    println!("Claude Code: {}{}", if dry { "would have " } else { "" }, r.lines.join("; "));
+    println!("Open sessions use the hooks from their next turn on. `{CLI} setup --remove` takes them out.");
     Ok(())
 }
 
@@ -1624,7 +1673,7 @@ fn out_of_date(a: &Agent, exe: &Path) -> bool {
         // `wired` has asked Claude Code about the server, which starts it and takes a second: its settings are left.
         "claude" => {
             let mut r = Report { agent: a.name, ..Default::default() };
-            claude_allow_ask(false, true, &mut r).map(|()| Some(r))
+            claude_allow_ask(false, true, &mut r).and_then(|()| claude_hooks(exe, None, true, &mut r)).map(|()| Some(r))
         }
         // `wired` compares its plugin with what setup writes; the dry run would also run `hermes --version`.
         "hermes" => return false,
@@ -1898,6 +1947,27 @@ mod tests {
         merge_hook_groups(&mut hooks, "codex", vec![], true);
         assert_eq!(hooks["Stop"].as_array().unwrap().len(), 1);
         assert!(!hooks.contains_key("PostToolUse"));
+    }
+
+    #[test]
+    fn claude_hooks_go_in_only_when_asked_for_and_come_out_again() {
+        let theirs = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]},"model":"opus"}"#;
+        let path = file("claude-hooks.json", theirs);
+        let read = || serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let set = |exe: &str, on| claude_hooks_in(&path, Path::new(exe), on, false, &mut Report::default()).unwrap();
+        let before = read();
+        set("/x/reason-network", None);
+        assert_eq!(read(), before, "an ordinary setup adds none");
+        set("/x/reason-network", Some(true));
+        let on = read();
+        assert_eq!(on["hooks"]["Stop"].as_array().unwrap().len(), 2, "theirs is kept");
+        assert_eq!(on["hooks"]["Stop"][1]["hooks"][0]["asyncRewake"], true);
+        assert!(on["hooks"]["PostToolUse"].is_array() && on["hooks"]["UserPromptSubmit"].is_array());
+        set("/y/reason-network", None);
+        assert!(read().to_string().contains("/y/reason-network") && !read().to_string().contains("/x/"));
+        set("/y/reason-network", Some(false));
+        assert_eq!(read(), before);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     const DSH_PATCH: &str = "# Your patch layer\n\n- id: agent-loop\n  config:\n    maxParallelToolCalls: 20\n";

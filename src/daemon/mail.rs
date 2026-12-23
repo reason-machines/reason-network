@@ -33,7 +33,7 @@ const RATE_LIMIT: usize = 60;
 const LOOP_LIMIT: usize = 12;
 const LOOP_WINDOW: Duration = Duration::from_secs(600);
 /// A push or hook not confirmed within this long is shown through the inbox and hooks again.
-const IN_FLIGHT_TTL: Duration = Duration::from_secs(90);
+pub(super) const IN_FLIGHT_TTL: Duration = Duration::from_secs(90);
 /// How often a Codex session's rollout is checked while mail waits for a hook of its turn.
 const CODEX_TURN_POLL: Duration = Duration::from_secs(2);
 /// An offline Codex thread seen within this long gets its wake mail through `codex queue`, so the first message starts
@@ -623,6 +623,12 @@ impl Daemon {
             _ if l.last_hook.is_some() => Channel::Hook,
             _ => Channel::Pull,
         };
+        if matches!(channel, Channel::ClaudeDirect(_))
+            && let Some(asked) = self.ask_first(g, key, &msgs)
+        {
+            return asked;
+        }
+        let l = &g.live[key];
         let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
         let cli = matches!(channel, Channel::ClaudeDirect(_));
         let text = render::for_agent(&msgs, Some(&l.reg.agent), cli);

@@ -398,6 +398,12 @@ impl Daemon {
         if let Err(e) = g.store.insert_sent(&mut msg, super::sessions::TERMINAL) {
             return log(&format!("couldn't keep a late answer: {e}"));
         }
+        // Their own words, from their own click: not to be asked about again.
+        if g.live.get(key).is_some_and(|l| l.claude_hook.is_some())
+            && let Err(e) = g.store.clicked_already(&msg.id)
+        {
+            log(&format!("couldn't let a late answer through: {e}"));
+        }
         self.deliver(&mut g, key, vec![msg], true);
         drop(g);
         self.arrived.notify_waiters();
@@ -443,7 +449,7 @@ impl Drop for Waiting<'_> {
 const NOT_SHOWN: [&str; 2] = ["Actions are not supported", "Failed to show notification"];
 
 /// Runs the pop-up and returns what it printed, or why it couldn't be shown: at once when notify-send says so.
-async fn show(cmd: Command) -> Result<String, String> {
+pub(super) async fn show(cmd: Command) -> Result<String, String> {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let mut child = crate::util::no_window(tokio::process::Command::from(cmd))
@@ -519,10 +525,17 @@ fn parse(out: &str) -> (Answer, Option<Extent>) {
 /// it; it gets keys once clicked, in the box. A teammate's request comes first: what doesn't fit is cut from the
 /// question, and only then from the request. Its images show below, and open in the person's own viewer on a click.
 /// Prints what `parse` reads; nothing if it closed unanswered.
+///
+/// As a `letter` (with `letter` for a hint) it asks whether to hand a message to an agent, with Deny and Deliver, which
+/// only clicks press: all of the message is there, to scroll through if it is long. It closes once the daemon that shows
+/// it is gone, as the next one shows its own.
 #[cfg(target_os = "macos")]
 const PANEL: &str = r#"ObjC.import("Cocoa")
+ObjC.import("unistd")
 function run([title, request, question, secs, icon, hint, maxImage, sent, ...paths]) {
   const app = $.NSApplication.sharedApplication
+  const letter = hint === "letter"
+  if (letter) hint = ""
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
   let answer = null, picked = ""
   let closing = false
@@ -544,6 +557,8 @@ function run([title, request, question, secs, icon, hint, maxImage, sent, ...pat
     }),
     "approve:": on(() => done("approve")),
     "deny:": on(() => done("deny")),
+    "deliver:": on(() => done("deliver")),
+    "orphan:": on(() => { if (Number($.getppid()) === 1) target.performSelectorWithObject("end:", null) }),
     "send:": on(() => { if (picked || note.stringValue.js.trim()) done("reply") }),
     "later:": on(() => { if (!closing) close() }),
     "open:": on((sender) => { $.NSWorkspace.sharedWorkspace.openURL($.NSURL.fileURLWithPath(paths[Number(sender.tag)])) }),
@@ -567,15 +582,16 @@ function run([title, request, question, secs, icon, hint, maxImage, sent, ...pat
   const label = $.NSTextField.wrappingLabelWithString(text())
   // Measured as it is drawn, in a frame 330 wide.
   const tall = () => label.cell.cellSizeForBounds($.NSMakeRect(0, 0, 330, 1e7)).height
-  while (tall() > 320 && r + q > 0) {
+  while (!letter && tall() > 320 && r + q > 0) {
     if (q > 0) q = Math.max(0, q - 20); else r = Math.max(0, r - 20)
     label.stringValue = text()
   }
-  const h = Math.max(tall(), 48)
+  const all = Math.max(tall(), 48)
+  const h = letter ? Math.min(all, 320) : all
   const pictures = paths.map((p, i) => [i, $.NSImage.alloc.initWithContentsOfFile(p)])
     .filter(([, image]) => !image.isNil() && image.isValid)
   const rows = Math.ceil(pictures.length / 3)
-  const boxed = hint ? 66 : 24
+  const boxed = letter ? -12 : hint ? 66 : 24
   // Said when some of the request's images aren't here to be seen.
   const missing = pictures.length < Number(sent) ? `${pictures.length} of ${sent} images shown` : ""
   const pics = 48 + boxed + 12 + (missing ? 24 : 0)
@@ -587,7 +603,17 @@ function run([title, request, question, secs, icon, hint, maxImage, sent, ...pat
   panel.becomesKeyOnlyIfNeeded = true
   panel.collectionBehavior = 1 | 256 // on every Space, and over full-screen apps
   const put = (view, x, y, w, vh) => { view.frame = $.NSMakeRect(x, y, w, vh); panel.contentView.addSubview(view) }
-  put(label, 86, words, 330, h)
+  if (h < all) {
+    // From its top, with the scroller always in sight: there is more to read.
+    label.frame = $.NSMakeRect(0, 0, 330, all)
+    const scroll = $.NSScrollView.alloc.init
+    put(scroll, 86, words, 348, h)
+    scroll.drawsBackground = false
+    scroll.hasVerticalScroller = true
+    scroll.scrollerStyle = 0
+    scroll.documentView = label
+    label.scrollPoint($.NSMakePoint(0, label.isFlipped ? 0 : all))
+  } else put(label, 86, words, 330, h)
   const image = icon && $.NSImage.alloc.initWithContentsOfFile(icon)
   if (image && !image.isNil()) put($.NSImageView.imageViewWithImage(image), 20, words + h - 48, 48, 48)
   const across = Math.min(pictures.length, 3)
@@ -611,14 +637,20 @@ function run([title, request, question, secs, icon, hint, maxImage, sent, ...pat
   // Only Return sends it, not leaving the box.
   note.cell.sendsActionOnEndEditing = false
   if (hint) { note.target = target; note.action = "send:"; note.cell.wraps = true; note.cell.scrollable = false }
-  put(note, 86, 48, 330, boxed)
-  panel.initialFirstResponder = note
+  if (!letter) {
+    put(note, 86, 48, 330, boxed)
+    panel.initialFirstResponder = note
+  }
   const button = (name, x, w, action, key) => {
     const b = $.NSButton.buttonWithTitleTargetAction(name, target, action)
     if (key) b.keyEquivalent = key
     put(b, x, 10, w, 30)
   }
-  if (hint) {
+  if (letter) {
+    button("Deny", 220, 96, "deny:")
+    button("Deliver", 320, 96, "deliver:")
+    $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(2, target, "orphan:", null, true)
+  } else if (hint) {
     button("Add image…", 80, 150, "pick:")
     button("Not now", 232, 92, "later:", "\u001b")
     button("Send", 324, 96, "send:", "\r")
@@ -647,6 +679,18 @@ fn dialog(
     cmd.args(["-l", "JavaScript", "-e", PANEL, title, request, question, &OPEN_SECS.to_string(), &icon]);
     cmd.args([hint.unwrap_or_default(), &files::MAX_IMAGE.to_string(), &sent.to_string()]).args(images);
     Some(cmd)
+}
+
+/// The panel that asks whether to hand a message to an agent. It prints `deliver` or `deny` first.
+#[cfg(target_os = "macos")]
+pub(super) fn letter(title: &str, text: &str, images: &[&Path], sent: usize) -> Option<Command> {
+    dialog(title, "", text, Some("letter"), images, sent)
+}
+
+/// Only macOS has it: elsewhere Claude Code asks, in its own box.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn letter(_: &str, _: &str, _: &[&Path], _: usize) -> Option<Command> {
+    None
 }
 
 /// At most `max` characters of `text` as the person should see it (`util::printable`: what shows is what is there),
@@ -1083,6 +1127,39 @@ mod tests {
             assert!(matches!(&answer, Answer::Replied(t, None) if t == want), "{sent}");
             assert_eq!(shown.unwrap().images, [0]);
         }
+    }
+
+    /// The panel for a message, invisible: a long one is all there to scroll through, and only its two buttons answer.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_mac_panel_for_a_message_shows_all_of_it_and_takes_only_clicks() {
+        let long = format!("{}\nthe end", "a line of the message\n".repeat(200));
+        let run = "\n  app.run\n";
+        let press = async |text: &str, title: &str| {
+            let act = format!(
+                r#"
+  const views = ObjC.deepUnwrap(panel.contentView.subviews.valueForKey("className"))
+    .map((_, i) => panel.contentView.subviews.objectAtIndex(i))
+  const buttons = views.filter((v) => v.isKindOfClass($.NSButton.class))
+  const scroll = views.find((v) => v.isKindOfClass($.NSScrollView.class))
+  const top = scroll ? scroll.documentVisibleRect.origin.y : -1
+  const keys = buttons.map((b) => b.keyEquivalent.js).join("")
+  note.stringValue = [label.stringValue.js.endsWith("the end"), !!scroll, top, keys, panel.frame.size.height < 500].join(" ")
+  const press = buttons.find((b) => b.title.js === "{title}")
+  press.performSelectorWithObjectAfterDelay("performClick:", null, 0.3)
+  app.run
+"#
+            );
+            let script = PANEL.replace(run, &act).replace("  panel.orderFrontRegardless\n", "  panel.alphaValue = 0\n");
+            let mut cmd = Command::new("/usr/bin/osascript");
+            cmd.args(["-l", "JavaScript", "-e", &script, "Deliver this message?", "", text, "20", ""]);
+            cmd.args(["letter", "0", "0"]);
+            show(cmd).await.unwrap()
+        };
+        let out = press(&long, "Deliver").await;
+        assert_eq!((out.lines().next(), out.trim_end().lines().last()), (Some("deliver"), Some("true true 0  true")));
+        let out = press("hi, the end", "Deny").await;
+        assert_eq!((out.lines().next(), out.trim_end().lines().last()), (Some("deny"), Some("true false -1  true")));
     }
 
     /// The panel itself, with its buttons pressed from inside: what it prints is what `parse` reads.

@@ -203,6 +203,7 @@ impl Daemon {
                     since: now,
                     status: None,
                     last_hook: None,
+                    claude_hook: None,
                     busy_turns: Vec::new(),
                     push_failed: false,
                     transcript: None,

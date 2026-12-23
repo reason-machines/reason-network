@@ -291,6 +291,9 @@ enum Cmd {
         /// Don't install the background service
         #[arg(long)]
         no_service: bool,
+        /// Ask about messages Claude Code would hold in the terminal with a pop-up instead: adds hooks to its settings (macOS)
+        #[arg(long, conflicts_with_all = ["remove", "no_service"])]
+        claude_hooks: bool,
     },
     /// Check that everything is working
     Doctor,
@@ -562,7 +565,9 @@ async fn cli(cmd: Cmd) -> Result<()> {
             println!("Whoever pastes this line to their coding agent joins the team. `{CLI} link --new` replaces it.");
         }
         Cmd::Invite { me: false, code: false, .. } => Box::pin(cli(Cmd::Link { new: false, json: false })).await?,
-        Cmd::Setup { dry_run: false, remove: false, no_service: false } if wizard::interactive() => {
+        Cmd::Setup { dry_run: false, remove: false, no_service: false, claude_hooks: false }
+            if wizard::interactive() =>
+        {
             wizard::guided(wizard::setup_agents()).await?
         }
         Cmd::Init { team, person, no_setup, relay, proof, json } => {
@@ -725,7 +730,8 @@ async fn cli(cmd: Cmd) -> Result<()> {
             let n: usize = link.call(Request::Settle { ids, release: false }).await?;
             println!("Dropped {n}.");
         }
-        Cmd::Setup { dry_run, remove, no_service } => setup::run(dry_run, remove, no_service).await?,
+        Cmd::Setup { dry_run, claude_hooks: true, .. } => setup::claude_pop_ups(dry_run)?,
+        Cmd::Setup { dry_run, remove, no_service, .. } => setup::run(dry_run, remove, no_service).await?,
         Cmd::Doctor => setup::doctor().await?,
         Cmd::Upgrade => {
             if managed() {

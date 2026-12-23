@@ -10,6 +10,9 @@ use std::{
 };
 
 pub async fn run(agent_name: &str, event: &str, session: Option<String>, state: Option<String>, doing: Option<String>) {
+    if agent::from_client_name(agent_name).unwrap_or(agent_name) == agent::CLAUDE_CODE {
+        return claude(event).await;
+    }
     let cfg = crate::config::Config::load();
     let input = if session.is_none() { read_stdin(Duration::from_secs(3)) } else { String::new() };
     let link = Link::new(None);
@@ -26,6 +29,68 @@ pub async fn run(agent_name: &str, event: &str, session: Option<String>, state: 
         // Printed, so the agent has it: now it counts as read.
         let _ = tokio::time::timeout(Duration::from_secs(3), link.call::<Value>(Request::Delivered { key, ids })).await;
     }
+}
+
+/// Claude Code's hooks: they hand its session the messages its person clicked Deliver on, nothing else. After a tool call
+/// or with a prompt, as context. As a turn ends (`stop`, run in the background), it waits for one and wakes the session
+/// with it: Claude Code reads stderr when such a hook exits with 2.
+async fn claude(event: &str) {
+    let v: Value = serde_json::from_str(&read_stdin(Duration::from_secs(3))).unwrap_or(Value::Null);
+    let Some(session_id) = claude_session(&v) else { return };
+    let (wait, name) = match event {
+        "stop" => (true, ""),
+        "post-tool-use" => (false, "PostToolUse"),
+        "user-prompt-submit" => (false, "UserPromptSubmit"),
+        _ => return,
+    };
+    let pid = agent::hook_agent_pid();
+    let hook = ulid::Ulid::generate().to_string();
+    let link = Link::existing();
+    let mut again = false;
+    let reply = loop {
+        let call = ClaudeMail { session_id: session_id.clone(), pid, hook: hook.clone(), wait, again };
+        let asked = link.call::<ClaudeMailReply>(Request::ClaudeMail(call));
+        let reply = if wait {
+            asked.await
+        } else {
+            // The agent is waiting on us.
+            let Ok(reply) = tokio::time::timeout(Duration::from_secs(5), asked).await else { return };
+            reply
+        };
+        match reply {
+            Ok(r) if r.text.is_some() => break r,
+            Ok(r) if !wait || r.done => return,
+            Ok(r) if r.known => again = true,
+            // An engine from before this: it won't know it next time either.
+            Err(e) if !wait || e.to_string().contains("bad request") => return,
+            // The daemon is restarting, or doesn't know the session yet.
+            _ => tokio::time::sleep(Duration::from_secs(5)).await,
+        }
+        // Claude Code is gone: so is what we wait for.
+        if !pid.is_some_and(crate::util::pid_alive) {
+            return;
+        }
+    };
+    let text = reply.text.unwrap_or_default();
+    let shown = if wait {
+        writeln!(std::io::stderr(), "{text}")
+    } else {
+        let out = json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } });
+        writeln!(std::io::stdout(), "{out}").and_then(|_| std::io::stdout().flush())
+    };
+    if shown.is_ok() {
+        let read = Request::Delivered { key: reply.key, ids: reply.ids };
+        let _ = tokio::time::timeout(Duration::from_secs(3), link.call::<Value>(read)).await;
+    }
+    if wait {
+        std::process::exit(2);
+    }
+}
+
+/// The session a Claude Code hook runs for. None in a subagent, whose hooks carry its parent's id: the mail is not its.
+fn claude_session(v: &Value) -> Option<String> {
+    let id = v["session_id"].as_str().filter(|s| !s.is_empty())?;
+    v["agent_id"].is_null().then(|| id.to_string())
 }
 
 /// The `CODEX_HOME` a Codex hook runs with, for the daemon to run `codex queue` against: only a full path to a folder
@@ -226,6 +291,13 @@ fn format_for(agent: &str, event: &str, ev: &str, text: &str) -> String {
 mod tests {
     use super::{antigravity_holds_mail, codex_home, format_for, grok_ignores, takes_mail, transcript_of};
     use serde_json::json;
+
+    #[test]
+    fn a_subagent_of_a_claude_session_takes_none_of_its_mail() {
+        assert_eq!(super::claude_session(&json!({ "session_id": "s" })).as_deref(), Some("s"));
+        assert_eq!(super::claude_session(&json!({ "session_id": "s", "agent_id": "sub" })), None);
+        assert_eq!(super::claude_session(&json!({ "session_id": "" })), None);
+    }
 
     #[test]
     fn formats() {

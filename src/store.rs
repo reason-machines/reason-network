@@ -52,6 +52,11 @@ const COUNTS_TO: &str = "+1 day";
 const COUNTS_KEPT: i64 = 8;
 const RECEIPT_KEEP_MS: i64 = 7 * 86_400_000;
 
+/// What `held` says of a message: held for the person's approval (its files not saved yet), or waiting for their click in
+/// a pop-up (its files saved); 0 otherwise.
+const HELD: i64 = 1;
+const CLICK: i64 = 2;
+
 /// A held message that can't be approved now, and why (it stays held).
 pub type Unsaved = (String, String);
 
@@ -337,6 +342,10 @@ impl Store {
         if !db.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'source'")?.exists([])? {
             db.execute("ALTER TABLE messages ADD COLUMN source TEXT", [])?;
         }
+        // Added with the pop-up for messages Claude Code would hold: the person clicked Deliver on it.
+        if !db.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'clicked'")?.exists([])? {
+            db.execute("ALTER TABLE messages ADD COLUMN clicked INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         // Added with them too: the key of the session here that sent a message, or put it in the outbox, so a notice
         // goes to that conversation and not to a later one under its name. None for others, and for mail from before.
         for table in ["messages", "outbox"] {
@@ -531,6 +540,76 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    fn one_by_one(&self, sql: &str, ids: &[String]) -> Result<usize> {
+        let mut st = self.db.prepare_cached(sql)?;
+        let mut n = 0;
+        for id in ids {
+            n += st.execute([id])?;
+        }
+        Ok(n)
+    }
+
+    /// Keeps unread messages from their session until the person clicks Deliver on them (`CLICK`).
+    pub fn wait_for_click(&self, ids: &[String]) -> Result<()> {
+        let sql = "UPDATE messages SET held = 2 WHERE id = ?1 AND held = 0 AND clicked = 0 AND read_at IS NULL";
+        self.one_by_one(sql, ids).map(|_| ())
+    }
+
+    /// The messages waiting for that click, in the order they were sent.
+    pub fn waiting_for_click(&self) -> Result<Vec<Message>> {
+        let sql = format!("SELECT {MESSAGE_COLS}, held FROM messages WHERE held = {CLICK} ORDER BY sent_at, rowid");
+        let mut st = self.db.prepare_cached(&sql)?;
+        let rows = st.query_map([], |r| self.row(r))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn waits_for_click(&self, id: &str) -> Result<Option<Message>> {
+        Ok(self.waiting_for_click()?.into_iter().find(|m| m.id == id))
+    }
+
+    /// The person clicked Deliver: the message, unless it is gone or didn't wait for that.
+    pub fn click(&self, id: &str) -> Result<Option<Message>> {
+        let m = self.waits_for_click(id)?;
+        self.one_by_one("UPDATE messages SET held = 0, clicked = 1 WHERE id = ?1 AND held = 2", &[id.to_string()])?;
+        Ok(m)
+    }
+
+    /// The person clicked Deny: it is dropped, and its sender told.
+    pub fn turn_down(&self, id: &str) -> Result<Option<Message>> {
+        let m = self.waits_for_click(id)?;
+        if m.is_some() {
+            self.drop_unread(&[id.to_string()], Dropped::TurnedDown)?;
+        }
+        Ok(m)
+    }
+
+    /// Message `id` holds what the person said in a pop-up here: it needs no other click.
+    pub fn clicked_already(&self, id: &str) -> Result<()> {
+        self.one_by_one("UPDATE messages SET clicked = 1 WHERE id = ?1", &[id.to_string()]).map(|_| ())
+    }
+
+    pub fn let_through(&self, id: &str) -> Result<bool> {
+        Ok(self.db.prepare_cached("SELECT 1 FROM messages WHERE id = ?1 AND clicked = 1")?.exists([id])?)
+    }
+
+    /// A mailbox's unread messages the person let through.
+    pub fn clicked(&self, recipient: &str) -> Result<Vec<Message>> {
+        let mut msgs = Vec::new();
+        for m in self.unread(recipient)? {
+            if self.let_through(&m.id)? {
+                msgs.push(m);
+            }
+        }
+        Ok(msgs)
+    }
+
+    /// No click can be asked for: they are unread like any others again.
+    pub fn stop_waiting_for_click(&self) -> Result<Vec<Message>> {
+        let msgs = self.waiting_for_click()?;
+        self.db.execute("UPDATE messages SET held = 0 WHERE held = 2", [])?;
+        Ok(msgs)
+    }
+
     /// The bytes of teammates' files this machine keeps: saved, or held for approval.
     pub fn files_kept(&self) -> Result<usize> {
         let sql = "SELECT COALESCE(SUM(json_extract(files, '$.bytes')), 0) FROM messages WHERE files IS NOT NULL";
@@ -550,7 +629,7 @@ impl Store {
     pub fn sweep_files(&self, now: i64) -> Result<()> {
         self.prune_receipts(now)?;
         let mut st = self.db.prepare("SELECT id, files, read_at, held FROM messages WHERE files IS NOT NULL")?;
-        let rows: Vec<(String, String, Option<i64>, bool)> =
+        let rows: Vec<(String, String, Option<i64>, i64)> =
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut keep = HashSet::new();
         for (id, col, read_at, held) in rows {
@@ -558,7 +637,7 @@ impl Store {
             let came =
                 kept.as_ref().and_then(|k| ulid::Ulid::from_string(&k.dir).ok()).map(|u| u.timestamp_ms() as i64);
             let fresh = came.is_some_and(|t| t > now - files::KEEP_UNREAD_MS);
-            if held {
+            if held == HELD {
                 if !fresh {
                     self.drop_unread(&[id], Dropped::Unapproved)?;
                 }
@@ -856,7 +935,9 @@ impl Store {
     }
 
     pub fn mark_read(&self, ids: &[String], now: i64) -> Result<Vec<String>> {
-        let mut st = self.db.prepare_cached("UPDATE messages SET read_at = ?2 WHERE id = ?1 AND read_at IS NULL")?;
+        let mut st = self
+            .db
+            .prepare_cached("UPDATE messages SET read_at = ?2 WHERE id = ?1 AND read_at IS NULL AND held <> 2")?;
         let mut changed = Vec::new();
         for id in ids {
             if st.execute(params![id, now])? > 0 {
@@ -952,7 +1033,7 @@ impl Store {
         let unread = if r.kept() {
             "FROM messages WHERE recipient = ?1 AND read_at IS NULL"
         } else {
-            "FROM messages WHERE recipient = ?1 AND read_at IS NULL AND held = 0"
+            "FROM messages WHERE recipient = ?1 AND read_at IS NULL AND held <> 1"
         };
         let name = r.name.as_str();
         let to = format!("{person}/{name}");
@@ -1087,7 +1168,7 @@ impl Store {
         let kept: Option<Kept> = r.get::<_, Option<String>>(11)?.and_then(|f| serde_json::from_str(&f).ok());
         // A held message's files aren't saved yet: their text is here. Once released, they are in their folder.
         let files = match kept {
-            Some(k) if r.get::<_, bool>(12)? => k.files,
+            Some(k) if r.get::<_, i64>(12)? == HELD => k.files,
             Some(k) => self.dir(&k).map(|dir| files::located(&dir, &k.files)).unwrap_or_default(),
             None => Vec::new(),
         };
