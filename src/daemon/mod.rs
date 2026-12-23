@@ -164,6 +164,9 @@ pub struct Daemon {
     /// Whether Claude Code holds messages for its user, as a test has it.
     #[cfg(test)]
     fake_boxed: Mutex<Option<bool>>,
+    /// What `answer_held` told teammates' machines: (machine, message, state).
+    #[cfg(test)]
+    told: Mutex<Vec<(String, String, String)>>,
 }
 
 struct Inner {
@@ -389,6 +392,8 @@ impl Daemon {
             fake_bins: Default::default(),
             #[cfg(test)]
             fake_boxed: Default::default(),
+            #[cfg(test)]
+            told: Default::default(),
         };
         if let Err(e) = daemon.find_sources(&mut daemon.inner.lock().unwrap()) {
             log(&format!("finding where mail from before notices came from: {e:#}"));

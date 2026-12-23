@@ -167,6 +167,33 @@ impl Store {
         // Mail went from it: a reply goes to the name it sent from (see `settle_name`).
         self.settle_name(key)
     }
+    /// The machine of a teammate's that message `id` came from, as its endpoint id. None for one sent here.
+    pub fn source(&self, id: &str) -> Result<Option<String>> {
+        let source: Option<Option<String>> =
+            self.db.query_row("SELECT source FROM messages WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        Ok(source.flatten().filter(|s| !s.is_empty()))
+    }
+
+    /// The machine message `id` went to took it to hold for its person: its receipt says so, not accepted.
+    pub fn held_there(&self, id: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE sent_receipts SET stage = 'held', updated_at = ?2 WHERE id = ?1 AND stage = 'accepted'",
+            params![id, crate::util::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// `person`'s machine says what came of message `id`, sent there and held for them: `stage`. Only a receipt for a
+    /// message to one of that person's sessions, and only while it says held.
+    pub fn settled_there(&self, id: &str, person: &str, stage: &str) -> Result<bool> {
+        let n = self.db.execute(
+            "UPDATE sent_receipts SET stage = ?3, updated_at = ?4 WHERE id = ?1 AND stage = 'held' \
+             AND substr(recipient, 1, length(?2) + 1) = ?2 || '/'",
+            params![id, person, stage, crate::util::now_ms()],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn handoff(&self, ids: &[String], now: i64) -> Result<()> {
         for id in ids {
             self.db.execute(

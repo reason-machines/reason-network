@@ -85,7 +85,11 @@ impl Daemon {
     /// The person clicked Deliver (`deliver`) or Deny on a message.
     fn letter_answered(self: &Arc<Self>, id: &str, deliver: bool) {
         let mut g = self.inner.lock().unwrap();
+        let source = g.store.source(id).ok().flatten();
         let answered = if deliver { g.store.click(id) } else { g.store.turn_down(id) };
+        if let Ok(Some(m)) = &answered {
+            self.answer_held(source, &m.id, if deliver { super::mail::RELEASED } else { super::mail::TURNED_DOWN });
+        }
         match answered {
             Ok(Some(m)) if deliver => {
                 let name = m.to.split_once('/').map_or("", |(_, n)| n);
@@ -290,6 +294,28 @@ mod tests {
         assert!(tool(&d).await.text.is_none(), "in flight");
         d.handle(1, Request::Delivered { key: mail.key, ids: mail.ids }).await.unwrap();
         assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_machine_a_message_came_from_hears_the_click() {
+        let (d, to) = boxed_session();
+        tool(&d).await;
+        let bob = iroh::SecretKey::generate().public().to_string();
+        let came = |body: &str| {
+            let mut m = Message { id: ulid::Ulid::generate().to_string(), ..message(&d, &to, body) };
+            d.inner.lock().unwrap().store.insert_from(&mut m, false, Some(&bob)).unwrap();
+            d.ask_first(&mut d.inner.lock().unwrap(), KEY, std::slice::from_ref(&m)).unwrap();
+            m.id
+        };
+        let (yes, no) = (came("one"), came("two"));
+        d.letter_answered(&yes, true);
+        d.letter_answered(&no, false);
+        // A second click on either is no news.
+        d.letter_answered(&yes, true);
+        assert_eq!(
+            d.told.lock().unwrap().clone(),
+            [(bob.clone(), yes, "released".to_string()), (bob, no, "turned_down".to_string())]
+        );
     }
 
     #[tokio::test]
