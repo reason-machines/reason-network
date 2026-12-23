@@ -1,11 +1,12 @@
 """Two 'machines' (two REASON_NETWORK_HOMEs) on one box, talking over iroh, with simulated agent sessions.
 
-    cargo build && env -u CLAUDE_CODE_MESSAGING_SOCKET python3 tests/e2e/two_machines.py
+    cargo build && python3 tests/e2e/two_machines.py
 
-Needs internet (iroh relays/discovery). Run inside a Claude Code session, the simulated Claude session pushes its
-test messages into that real session (they say "ignore this").
+Needs internet (iroh relays/discovery). Everything it starts sees only this run's folder: its own homes, sockets and
+Claude Code registry, and none of the variables an agent session it runs in sets. The simulated Claude session pushes
+into an inbox socket of this test's own, never a real session's; the run stops if anything could reach one.
 """
-import base64, json, os, re, sqlite3, subprocess, sys, tempfile, time
+import base64, json, os, re, socket, sqlite3, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from proofs import TRUST, keygen, proof, serve_relay_lists
 
@@ -21,7 +22,9 @@ FAKE_CODEX = os.path.join(D, "fake-codex.sh")
 QUEUE_LOG = os.path.join(D, "codex-queue.log")
 # Stands in for osascript / notify-send, so the test shows nothing on screen: each machine logs what it would show.
 FAKE_NOTIFY = os.path.join(D, "fake-notify.sh")
-IN_CLAUDE = "CLAUDE_CODE_MESSAGING_SOCKET" in os.environ
+# The simulated Claude session's inbox: a socket this test listens on, recording what is posted into it.
+FAKE_INBOX = os.path.join(D, "inbox.sock")
+inbox_frames = []
 # First on PATH: nothing here may open a browser or reach this machine's real notifications.
 FAKE_BIN = os.path.join(D, "bin")
 UNEXPECTED = os.path.join(D, "unexpected.log")
@@ -36,20 +39,63 @@ def check(name, ok, detail=""):
     print(f"{'PASS' if ok else 'FAIL'}: {name}" + ("" if ok else f"\n      {detail}"))
 
 
-def env(who, strip_claude=True, extra=None):
+def listen_as_inbox():
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(FAKE_INBOX)
+    srv.listen(16)
+
+    def serve():
+        while True:
+            conn, _ = srv.accept()
+            with conn, conn.makefile() as f:
+                inbox_frames.extend(as_json(line) for line in f)
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+def isolated(e):
+    """Stops the run if a process started with `e` could reach anything outside this run's folder."""
+    inside = lambda p: os.path.realpath(p).startswith(os.path.realpath(D) + os.sep)
+    leaks = [k for k in ("HOME", "REASON_NETWORK_HOME", "CLAUDE_CONFIG_DIR") if not inside(e.get(k, os.sep))]
+    # The test's own stand-ins (an agent's shell, below) are fine, and so is the flag `CLAUDECODE=1`; what the session
+    # it runs in set is not.
+    outside = lambda k: os.environ.get(k) is not None and os.environ.get(k) == e[k]
+    leaks += [k for k in e if k.startswith("CLAUDE") and outside(k) and k not in ("CLAUDECODE", "CLAUDE_CODE_MESSAGING_SOCKET")]
+    if e.get("CLAUDE_CODE_MESSAGING_SOCKET", FAKE_INBOX) != FAKE_INBOX:
+        leaks.append("CLAUDE_CODE_MESSAGING_SOCKET")
+    if leaks:
+        sys.exit(f"not isolated, stopping: {leaks}")
+    return e
+
+
+# Every run of the binary goes through `isolated`, however it is started (`subprocess.run` starts a `Popen` too).
+_popen = subprocess.Popen
+
+
+def _isolated_popen(args, *a, **k):
+    if args and args[0] == BIN:
+        isolated(k.get("env") or os.environ)
+    return _popen(args, *a, **k)
+
+
+subprocess.Popen = _isolated_popen
+
+
+def env(who, inbox=False, extra=None):
     e = dict(os.environ, REASON_NETWORK_HOME=H[who], REASON_NETWORK_MACHINE=MACHINE[who], REASON_NETWORK_NO_MDNS="1", REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_CODEX_BIN=FAKE_CODEX)
     e.update({"HOME": os.path.join(D, "home"), "PATH": FAKE_BIN + os.pathsep + os.environ["PATH"], "REASON_NETWORK_NO_UPDATE": "1",
               "REASON_NETWORK_NO_TRAY": "1", "REASON_NETWORK_TRUST_KEYS": TRUST, "REASON_NETWORK_RELAYS_URL": RELAYS_URL})
     e.update(extra or {})
     e.update({"REASON_NETWORK_OSASCRIPT_BIN": FAKE_NOTIFY, "REASON_NETWORK_NOTIFY-SEND_BIN": FAKE_NOTIFY, "DBUS_SESSION_BUS_ADDRESS": "test",
               "NOTIFY_LOG": os.path.join(D, f"notify-{who}.log")})
-    if strip_claude:
-        for k in list(e):
-            if k.startswith("CLAUDE"):
-                del e[k]
-    # Never this machine's real Claude sessions: Reason Network could deliver into them.
+    # Never this machine's real Claude sessions, nor the one this may run in: Reason Network could deliver into them.
+    for k in list(e):
+        if k.startswith("CLAUDE"):
+            del e[k]
     e["CLAUDE_CONFIG_DIR"] = os.path.join(D, "claude-config")
-    return e
+    if inbox:
+        e["CLAUDE_CODE_MESSAGING_SOCKET"] = FAKE_INBOX
+    return isolated(e)
 
 
 def cli(who, *args, extra=None):
@@ -76,8 +122,8 @@ def hook(who, agent, event, payload):
 
 
 class Mcp:
-    def __init__(self, who, client, strip_claude, cwd):
-        self.p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env(who, strip_claude),
+    def __init__(self, who, client, cwd, inbox=False):
+        self.p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env(who, inbox),
                                   cwd=cwd, text=True, bufsize=1)
         self.id = 0
         self.req("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": client, "version": "1"}})
@@ -376,9 +422,10 @@ check("…and a folder in it stays off", "sub is still off: it is in" in out, ou
 time.sleep(3)
 
 # --- sessions on both machines ---
-claude = Mcp("alex", "claude-code", strip_claude=False, cwd=SESSION_REPO)
-hidden = Mcp("alex", "claude-code", strip_claude=True, cwd=PRIVATE)
-codex = Mcp("alice", "codex-mcp-client", strip_claude=True, cwd=os.path.join(D, "work"))
+listen_as_inbox()
+claude = Mcp("alex", "claude-code", cwd=SESSION_REPO, inbox=True)
+hidden = Mcp("alex", "claude-code", cwd=PRIVATE)
+codex = Mcp("alice", "codex-mcp-client", cwd=os.path.join(D, "work"))
 meta = {"sessionId": "11111111-aaaa", "threadId": "11111111-aaaa"}
 time.sleep(7)  # Claude's session registers after 3s; presence propagates every 2s
 out = codex.tool("list_team", {}, meta)
@@ -435,8 +482,10 @@ def counts(who):
     return today.get("sent", 0), today.get("received", 0)
 before = {who: counts(who) for who in H}
 out = codex.tool("send_message", {"to": f"alex/{claude_name}", "message": "Reason Network e2e (cross-machine push): ignore this."}, meta)
-want = "delivered into the session" if IN_CLAUDE else "only sees it when it checks"
-check("cross-machine send reaches the Claude session", want in out, out)
+check("cross-machine send reaches the Claude session", "accepted by the delivery adapter" in out, out)
+time.sleep(1)
+pushed = [f["message"]["content"] for f in inbox_frames if f.get("type") == "user"]
+check("…posted into its inbox, the test's own", any("cross-machine push" in c for c in pushed), inbox_frames)
 out = cli("alex", "send", "alice/work-codex", "hello from alex's terminal")
 check("a terminal send to a remote pull session is queued there", "only sees it when it checks its inbox" in out, out)
 after = {who: counts(who) for who in H}
@@ -667,7 +716,7 @@ time.sleep(5)
 # --- a session forgotten with mail it never read: the sender hears, even when its machine was off then ---
 os.makedirs(os.path.join(D, "drop"))
 # (Not a Codex thread: mail for an offline one is handed to `codex queue`, not left to be dropped.)
-dropper = Mcp("alex", "opencode", strip_claude=True, cwd=os.path.join(D, "drop"))
+dropper = Mcp("alex", "opencode", cwd=os.path.join(D, "drop"))
 dropper.tool("list_team", {}, {"sessionId": "44444444-dddd"})
 dropper.close()
 time.sleep(4)
@@ -702,7 +751,7 @@ for _ in range(60):
     time.sleep(1)
 check("…which come once it is back, and are held like any mail from alex (the hold policy above)", held.count("Not delivered") == 2, held)
 cli("alice", "approve", "--all")
-codex = Mcp("alice", "codex-mcp-client", strip_claude=True, cwd=os.path.join(D, "work"))
+codex = Mcp("alice", "codex-mcp-client", cwd=os.path.join(D, "work"))
 out = codex.tool("check_inbox", {}, meta)
 for body, row in zip(bodies, rows):
     first = body.splitlines()[0]
@@ -727,7 +776,7 @@ check("…and not counted as sent while it waits in the outbox", counts("alex")[
 cli("alice", "team")  # restarts alice's daemon
 time.sleep(8)
 cli("alice", "approve", "--all")  # alice still holds messages from alex (the hold policy above)
-codex = Mcp("alice", "codex-mcp-client", strip_claude=True, cwd=os.path.join(D, "work"))
+codex = Mcp("alice", "codex-mcp-client", cwd=os.path.join(D, "work"))
 out = codex.tool("check_inbox", {}, meta)
 check("outbox delivers when the machine is back", "sent while you were offline" in out, out)
 check("…and counts as sent once it got there", counts("alex")[0] == sent + 1, (sent, counts("alex")))
