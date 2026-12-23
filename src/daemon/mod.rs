@@ -4,9 +4,9 @@
 
 mod antigravity;
 mod ask;
+mod claude_mail;
 mod diagnostics;
 mod directory;
-mod letters;
 mod mail;
 mod notify;
 mod reason;
@@ -82,7 +82,6 @@ pub async fn run(service: bool) -> Result<()> {
         tokio::spawn(daemon.clone().relay_loop());
     }
     tokio::spawn(daemon.clone().notices_loop());
-    daemon.show_letters(&mut daemon.inner.lock().unwrap());
     tokio::spawn(crate::migrate::run(log));
     tokio::spawn(daemon.clone().relays_loop());
     if update::allowed(daemon.cfg.auto_update) {
@@ -164,9 +163,9 @@ pub struct Daemon {
     /// Whether Claude Code holds messages for its user, as a test has it.
     #[cfg(test)]
     fake_boxed: Mutex<Option<bool>>,
-    /// What `answer_held` told teammates' machines: (machine, message, state).
+    /// Whether Claude Code says the session is in a turn, as a test has it.
     #[cfg(test)]
-    told: Mutex<Vec<(String, String, String)>>,
+    fake_busy: Mutex<Option<bool>>,
 }
 
 struct Inner {
@@ -197,10 +196,6 @@ struct Inner {
     codex_failed: HashSet<String>,
     /// Some mail kept from before notices doesn't say which machine it came from yet (see `find_sources`).
     sourceless: bool,
-    /// The pop-ups for messages waiting for a click are being shown (see `letters`).
-    showing_letters: bool,
-    /// Such a pop-up couldn't be shown: Claude Code asks about the messages it holds.
-    no_letters: bool,
 }
 
 /// A session running on this machine.
@@ -216,8 +211,10 @@ struct Live {
     /// From hooks: `busy`/`idle` and when it changed.
     status: Option<(String, i64)>,
     last_hook: Option<i64>,
-    /// The last run of Reason Network's hooks in Claude Code for it: they hand it what its person let through.
+    /// The last run of Reason Network's hooks in Claude Code for it, and whether it is a `Stop` hook waiting for mail
+    /// (see `claude_mail`).
     claude_hook: Option<String>,
+    claude_waiting: bool,
     /// The rollouts a Codex session's hooks named since they last said it is busy (its own and its subagents', whose
     /// hooks run as its own), and how far each was read at the last such hook. No Stop hook runs when a turn fails or
     /// is interrupted, nor for an internal subagent: the session is idle once each of these records a turn's end
@@ -375,8 +372,6 @@ impl Daemon {
                 codex_watch: HashSet::new(),
                 codex_failed: HashSet::new(),
                 sourceless: false,
-                showing_letters: false,
-                no_letters: !cfg!(any(target_os = "macos", test)),
             }),
             arrived: Notify::new(),
             git_cache: Mutex::new(HashMap::new()),
@@ -393,7 +388,7 @@ impl Daemon {
             #[cfg(test)]
             fake_boxed: Default::default(),
             #[cfg(test)]
-            told: Default::default(),
+            fake_busy: Default::default(),
         };
         if let Err(e) = daemon.find_sources(&mut daemon.inner.lock().unwrap()) {
             log(&format!("finding where mail from before notices came from: {e:#}"));

@@ -291,7 +291,7 @@ enum Cmd {
         /// Don't install the background service
         #[arg(long)]
         no_service: bool,
-        /// Ask about messages Claude Code would hold in the terminal with a pop-up instead: adds hooks to its settings (macOS)
+        /// Hand Claude Code sessions teammates' messages it would hold in the terminal, through hooks in its settings
         #[arg(long, conflicts_with_all = ["remove", "no_service"])]
         claude_hooks: bool,
     },
@@ -730,7 +730,7 @@ async fn cli(cmd: Cmd) -> Result<()> {
             let n: usize = link.call(Request::Settle { ids, release: false }).await?;
             println!("Dropped {n}.");
         }
-        Cmd::Setup { dry_run, claude_hooks: true, .. } => setup::claude_pop_ups(dry_run)?,
+        Cmd::Setup { dry_run, claude_hooks: true, .. } => setup::claude_mail_hooks(dry_run)?,
         Cmd::Setup { dry_run, remove, no_service, .. } => setup::run(dry_run, remove, no_service).await?,
         Cmd::Doctor => setup::doctor().await?,
         Cmd::Upgrade => {

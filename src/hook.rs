@@ -38,13 +38,15 @@ pub async fn run(agent_name: &str, event: &str, session: Option<String>, state: 
 /// What names the events of the hooks `setup --claude-hooks` adds: `clicked-stop` and so on.
 pub const CLICKED: &str = "clicked-";
 
-/// How long the waiting hook tries a daemon that can't be reached, or that doesn't know its session yet. Then it ends,
-/// and the next turn's starts another: hooks waiting on nothing don't pile up.
-const GIVE_UP: Duration = Duration::from_secs(30);
+/// How long the waiting hook tries a daemon that can't be reached (it may be restarting), and one that doesn't know its
+/// session yet (it may be registering). Then it ends, and the next turn's starts another: hooks waiting on nothing
+/// don't pile up.
+const NO_DAEMON: Duration = Duration::from_secs(10);
+const UNKNOWN: Duration = Duration::from_secs(30);
 
-/// Claude Code's hooks: they hand its session the messages its person clicked Deliver on, nothing else. After a tool call
-/// or with a prompt, as context. As a turn ends (`stop`, run in the background), it waits for one and wakes the session
-/// with it: Claude Code reads stderr when such a hook exits with 2.
+/// Claude Code's hooks from `setup --claude-hooks`: they hand its session the mail Claude Code would hold (see
+/// `daemon::claude_mail`). After a tool call or with a prompt, as context. As a turn ends (`stop`, run in the
+/// background), it waits for some and wakes the session with it: Claude Code reads stderr when such a hook exits with 2.
 async fn claude(event: &str) {
     // Says, as every hook does, when the settings can't be read.
     let cfg = crate::config::Config::load();
@@ -61,6 +63,10 @@ async fn claude(event: &str) {
         _ => return,
     };
     let pid = agent::hook_agent_pid();
+    // Cursor, Copilot CLI and Devin run Claude Code's hooks too: only Claude Code lists the process in its registry.
+    if !pid.is_some_and(|p| crate::paths::claude_sessions().join(format!("{p}.json")).is_file()) {
+        return;
+    }
     let hook = ulid::Ulid::generate().to_string();
     let link = Link::existing();
     let mut again = false;
@@ -81,8 +87,8 @@ async fn claude(event: &str) {
             Ok(r) if r.known => again = true,
             // An engine from before this: it won't know it next time either.
             Err(e) if !wait || e.to_string().contains("bad request") => return,
-            // The daemon is restarting, or doesn't know the session yet: for a little while.
-            _ if started.elapsed() < GIVE_UP => tokio::time::sleep(Duration::from_secs(5)).await,
+            Err(_) if started.elapsed() < NO_DAEMON => tokio::time::sleep(Duration::from_secs(2)).await,
+            Ok(_) if started.elapsed() < UNKNOWN => tokio::time::sleep(Duration::from_secs(5)).await,
             _ => return,
         }
         // Claude Code is gone: so is what we wait for.

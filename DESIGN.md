@@ -257,9 +257,7 @@ protected on that machine only.
 
 **Messages.** `Envelope{id: ulid, from, to, reply_to, thread, body, sent_at}` sent directly to each target
 machine on ALPN `tincan/1`, length-prefixed JSON frames. The receiver persists, then acks with
-`stored | delivered | held | refused`; later receipts (`delivered`, `read`) flow back. A held message gets a second
-ack once its person settles it (`released`, `turned_down`), so its sender's `message_status` moves from `held` to
-`accepted` or `rejected`; an engine from before that finds it out of its outbox, and ignores it. The sender keeps an
+`stored | delivered | held | refused`; later receipts (`delivered`, `read`) flow back. The sender keeps an
 outbox and retries when the target machine comes back. A message's text is at most 64 KB; the receiver holds a
 teammate's message to that as well (and its files to theirs, below): one past it is refused, not retried, and none of it
 is kept. Mail for an offline session waits in the target
@@ -359,6 +357,24 @@ listens), else the one its own process's entry names, never another's (an inheri
 Claude Code may list its inbox after starting the server: the server registers as `push` once it knows the inbox, and
 until then the daemon posts into the one the registry lists, or leaves the mail for `check_inbox` and says so. A server
 asked to push with no inbox says so, and the mail is unread again: nobody is told it was delivered.
+
+**Mail Claude Code would hold.** A session that skips permission prompts holds a post into its inbox that doesn't come
+with its own messaging token, unless `crossSessionInbound` is `accept` ("Held message from another session", a
+deliberate hold of senders it can't place). Claude Code gives the token to a server it starts once its inbox listens,
+so nearly every session takes teammates' mail straight away. Two kinds of session would hold it: one whose server
+started before its inbox listened (a startup race: the server registers with `unsigned_push`), and one with no server
+of its own (the daemon posts itself). For those, `setup --claude-hooks` adds Reason Network's own hooks to
+`~/.claude/settings.json` (`hook claude-code clicked-post-tool-use`, `clicked-user-prompt-submit`, `clicked-stop`;
+opt-in, kept up to date by `setup`, checked by `doctor`, taken out by `setup --remove`). They hand over the session's
+unread mail as hook context after a tool call or with a prompt; the `Stop` hook (`asyncRewake`) waits in the background
+while the session is idle and wakes it with the mail. The daemon leaves mail for them only while one waits or Claude
+Code's registry says the session is busy; otherwise (an idle session whose turn ended with Escape or an error, which
+runs no `Stop` hook) it posts as before, and Claude Code asks. A hook hands over what fits in Claude Code's 10,000
+characters of context and leaves the rest for the next one; a single message too long for it goes in a file under the
+state folder (`long/<id>.txt`), with its start. The hooks do nothing in a process Claude Code's registry doesn't list
+(Cursor, Copilot CLI and Devin run Claude Code's hooks too), and a waiting one gives up after seconds when the daemon
+can't be reached or doesn't know its session. Limit: mail that arrives while a turn runs, which then ends with Escape,
+waits for the next prompt.
 
 ## Getting messages into agents
 

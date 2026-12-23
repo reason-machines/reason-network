@@ -325,8 +325,15 @@ fn settle(v: &mut Value, exe: &str) {
 // ---- Claude Code ----
 
 fn claude(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
-    let Some(bin) = agent::find_bin("claude") else { return Ok(None) };
     let mut r = Report { agent: "Claude Code", ..Default::default() };
+    let Some(bin) = agent::find_bin("claude") else {
+        // Its hooks still run Reason Network wherever Claude Code is: they come out with the rest.
+        if remove {
+            claude_hooks(exe, Some(false), dry, &mut r)?;
+            return Ok(Some(r).filter(|r| !r.lines.is_empty()));
+        }
+        return Ok(None);
+    };
     // A settings file it can't read is left alone: the rest of the setup still goes ahead.
     if let Err(e) = claude_allow_ask(remove, dry, &mut r) {
         r.notes.push(format!("couldn't allow ask_user in Claude Code's settings ({e:#}): it asks once to allow it"));
@@ -412,11 +419,17 @@ fn claude_allow_ask(remove: bool, dry: bool, r: &mut Report) -> Result<()> {
     Ok(())
 }
 
-/// The hooks that hand a Claude Code session the messages its person clicked Deliver on (see `daemon::letters`). Put in
+/// The hooks that hand a Claude Code session the mail Claude Code would hold (see `daemon::claude_mail`). Put in
 /// (`Some(true)`) only when asked for with `setup --claude-hooks`, taken out with `Some(false)`; `None` brings those
 /// there up to date.
 fn claude_hooks(exe: &Path, on: Option<bool>, dry: bool, r: &mut Report) -> Result<()> {
     claude_hooks_in(&paths::claude_dir().join("settings.json"), exe, on, dry, r)
+}
+
+/// Whether Claude Code's settings have Reason Network's hooks.
+fn claude_hooks_there() -> bool {
+    read_json(&paths::claude_dir().join("settings.json"))
+        .is_ok_and(|v| v["hooks"].to_string().contains(&format!(" hook {} ", agent::CLAUDE_CODE)))
 }
 
 fn claude_hooks_in(path: &Path, exe: &Path, on: Option<bool>, dry: bool, r: &mut Report) -> Result<()> {
@@ -447,11 +460,9 @@ fn claude_hooks_in(path: &Path, exe: &Path, on: Option<bool>, dry: bool, r: &mut
     Ok(())
 }
 
-/// `setup --claude-hooks`: messages Claude Code would hold in the terminal are asked about in a pop-up.
-pub fn claude_pop_ups(dry: bool) -> Result<()> {
-    if !cfg!(target_os = "macos") {
-        return Err(anyhow!("only on macOS for now: Claude Code asks about the messages it holds"));
-    }
+/// `setup --claude-hooks`: teammates' messages Claude Code would hold in the terminal reach the session through
+/// Reason Network's hooks instead (see `daemon::claude_mail`).
+pub fn claude_mail_hooks(dry: bool) -> Result<()> {
     let mut r = Report::default();
     claude_hooks(&exe()?, Some(true), dry, &mut r)?;
     println!("Claude Code: {}{}", if dry { "would have " } else { "" }, r.lines.join("; "));
@@ -1410,7 +1421,9 @@ const AGENTS: [Agent; 14] = [
         id: "claude",
         name: "Claude Code",
         hint: "messages arrive instantly",
-        installed: || agent::find_bin("claude").is_some(),
+        // Its hooks from `--claude-hooks` run Reason Network wherever Claude Code is, so they count too: `--remove`
+        // takes them out.
+        installed: || agent::find_bin("claude").is_some() || claude_hooks_there(),
         wired: |_| {
             agent::find_bin("claude").is_some_and(|b| {
                 Command::new(b)
@@ -1963,6 +1976,10 @@ mod tests {
         let on = read();
         assert_eq!(on["hooks"]["Stop"].as_array().unwrap().len(), 2, "theirs is kept");
         assert_eq!(on["hooks"]["Stop"][1]["hooks"][0]["asyncRewake"], true);
+        // Their own events: `hook claude-code stop` keeps its meaning.
+        assert!(
+            on["hooks"]["Stop"][1]["hooks"][0]["command"].as_str().unwrap().ends_with("hook claude-code clicked-stop")
+        );
         assert!(on["hooks"]["PostToolUse"].is_array() && on["hooks"]["UserPromptSubmit"].is_array());
         set("/y/reason-network", None);
         assert!(read().to_string().contains("/y/reason-network") && !read().to_string().contains("/x/"));

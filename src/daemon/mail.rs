@@ -33,9 +33,6 @@ const RATE_LIMIT: usize = 60;
 const LOOP_LIMIT: usize = 12;
 const LOOP_WINDOW: Duration = Duration::from_secs(600);
 /// A push or hook not confirmed within this long is shown through the inbox and hooks again.
-/// What a machine answers, a second time, for a held message once its person settles it (see `Daemon::answer_held`).
-pub(crate) const RELEASED: &str = "released";
-pub(crate) const TURNED_DOWN: &str = "turned_down";
 pub(super) const IN_FLIGHT_TTL: Duration = Duration::from_secs(90);
 /// How often a Codex session's rollout is checked while mail waits for a hook of its turn.
 const CODEX_TURN_POLL: Duration = Duration::from_secs(2);
@@ -628,11 +625,10 @@ impl Daemon {
         };
         if (matches!(channel, Channel::ClaudeDirect(_))
             || (matches!(channel, Channel::ClaudeSocket(_)) && l.reg.unsigned_push))
-            && let Some(asked) = self.ask_first(g, key, &msgs)
+            && let Some(left) = self.for_hooks(l)
         {
-            return asked;
+            return left;
         }
-        let l = &g.live[key];
         let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
         let cli = matches!(channel, Channel::ClaudeDirect(_));
         let text = render::for_agent(&msgs, Some(&l.reg.agent), cli);
@@ -1108,15 +1104,6 @@ impl Daemon {
     /// was sent to. Whether its sender `seen` that answer decides whether a refusal gets a notice (see
     /// `Store::outbox_done`), which passes `note` on.
     pub fn acked(&self, peer: &EndpointId, id: &str, state: &str, note: &str, to: Option<String>, seen: bool) {
-        // A second answer, once the person there settled a message it held: long out of the outbox.
-        if matches!(state, RELEASED | TURNED_DOWN) {
-            let person = self.team_state().and_then(|t| t.member(peer).map(|m| m.person.clone()));
-            let stage = if state == RELEASED { "accepted" } else { "rejected" };
-            if let Some(person) = person {
-                let _ = self.inner.lock().unwrap().store.settled_there(id, &person, stage);
-            }
-            return;
-        }
         // Only once it was taken: a "retry" may go elsewhere next time, or nowhere.
         if let Some(to) = to.filter(|_| state != "refused" && state != "retry") {
             self.readdressed(peer, id, &to);
@@ -1124,10 +1111,6 @@ impl Daemon {
         // "retry": the other side is busy; keep it in the outbox for the next flush.
         if state != "retry" {
             self.outbox_done(peer, id, state != "refused", seen, note);
-        }
-        // Taken, but not for its session yet: a second answer says what the person there made of it.
-        if state == "held" {
-            let _ = self.inner.lock().unwrap().store.held_there(id);
         }
     }
 
@@ -1304,32 +1287,10 @@ impl Daemon {
         self.arrived.notify_waiters();
     }
 
-    /// Tells the teammate's machine a held message came from (`source`, see `Store::source`) what the person here made
-    /// of it: `RELEASED` or `TURNED_DOWN`, as a second `Ack`, so its sender's `message_status` moves on from held. An
-    /// engine from before this finds it out of its outbox, and leaves the receipt as it was. Not kept for a machine
-    /// that isn't connected: its receipt stays held.
-    pub(super) fn answer_held(&self, source: Option<String>, id: &str, state: &str) {
-        let Some(peer) = source.and_then(|s| s.parse::<EndpointId>().ok()) else { return };
-        #[cfg(test)]
-        self.told.lock().unwrap().push((peer.to_string(), id.to_string(), state.to_string()));
-        if let Some(net) = self.net() {
-            let ack = crate::net::Wire::Ack { id: id.into(), state: state.into(), note: String::new(), to: None };
-            net.tell(&peer, &ack);
-        }
-    }
-
     /// Approves or drops held messages. Approved ones go to their session now.
     pub(super) fn settle(self: &Arc<Self>, ids: &[String], release: bool) -> Result<usize> {
         let mut g = self.inner.lock().unwrap();
-        let mut sources = HashMap::new();
-        for m in g.store.held()?.into_iter().filter(|m| ids.is_empty() || ids.contains(&m.id)) {
-            sources.insert(m.id.clone(), g.store.source(&m.id)?);
-        }
         let (msgs, unsaved) = g.store.settle_held(ids, release)?;
-        for m in &msgs {
-            let state = if release { RELEASED } else { TURNED_DOWN };
-            self.answer_held(sources.remove(&m.id).flatten(), &m.id, state);
-        }
         for (id, why) in &unsaved {
             log(&format!("held message {id} stays held: its files couldn't be saved ({why})"));
         }

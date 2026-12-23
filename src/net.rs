@@ -138,8 +138,7 @@ pub struct LinkInfo {
 #[derive(Clone)]
 struct Link {
     id: u64,
-    /// What this machine tells the other of itself: hello, team state, presence, and what came of a held message from
-    /// there (see `Daemon::answer_held`). Written first. Only this machine
+    /// What this machine tells the other of itself: hello, team state, presence. Written first. Only this machine
     /// adds to it (a presence when its sessions change, the team's state when that does), whatever the other sends:
     /// full, the other has taken nothing for a long while, and the link is dropped. A new one starts with the team
     /// state and presence of then. (Leaving one out for a full link would leave that machine with an old team: a
@@ -1080,13 +1079,6 @@ impl Net {
     /// Dial anyone we're not connected to now, instead of at the next tick.
     pub fn dial_now(&self) {
         self.wake.notify_one();
-    }
-
-    /// Tells one machine something, if it is connected; nothing otherwise.
-    pub fn tell(&self, peer: &EndpointId, w: &Wire) {
-        if let Some(l) = self.links.lock().unwrap().get(peer) {
-            let _ = l.tx.try_send(for_peer(w, peer));
-        }
     }
 
     pub fn broadcast(&self, w: &Wire) {
