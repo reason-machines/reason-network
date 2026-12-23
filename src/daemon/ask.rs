@@ -70,8 +70,9 @@ struct Shown {
 impl Shown {
     fn of(message: Message) -> Shown {
         let text = clip(&util::one_line(&message.body, 2000), 500);
-        let saved = message.files.iter().filter(|f| f.image).filter_map(|f| f.path.as_ref());
-        let images = saved.map(|p| (PathBuf::from(p), files::image_hash(Path::new(p)))).collect();
+        // One let go since it was read has no path any more: it still counts as sent.
+        let sent = message.files.iter().filter(|f| f.image).map(|f| Path::new(f.path.as_deref().unwrap_or("")));
+        let images = sent.map(|p| (p.to_path_buf(), files::image_hash(p))).collect();
         Shown { message, text, images }
     }
 
@@ -161,7 +162,7 @@ impl Daemon {
                     })?;
                     let up = Asking { question: popup, asked: same, waiting: 1, answer: None, taken: false };
                     asks.insert(key.clone(), up);
-                    tokio::spawn(self.clone().pop_up(key.clone(), question, request, cmd));
+                    tokio::spawn(self.clone().pop_up(key.clone(), question, request, reply, cmd));
                 }
             }
         }
@@ -201,7 +202,10 @@ impl Daemon {
                 let text = if text.is_empty() { String::new() } else { format!(" {text}") };
                 format!("{} replied (an answer, not an approval):{text}{image}", self.person)
             }
-            Answer::InSession => format!("{} will answer in your own session: ask them there.", self.person),
+            Answer::InSession => format!(
+                "{} will answer in your own session: ask them there. (For a yes or no, `approval` gives them buttons.)",
+                self.person
+            ),
             Answer::Unanswered => format!("{} didn't answer.", self.person),
             Answer::Failed(e) => {
                 bail!("couldn't ask {} with a pop-up ({e}): ask them in your own session", self.person)
@@ -211,9 +215,9 @@ impl Daemon {
 
     /// Shows the question until it is answered or closes, then hands the answer to the calls waiting for it (and, for
     /// a teammate's request, to its sender).
-    async fn pop_up(self: Arc<Self>, key: String, question: String, request: Option<Shown>, cmd: Command) {
+    async fn pop_up(self: Arc<Self>, key: String, question: String, request: Option<Shown>, reply: bool, cmd: Command) {
         let (answer, shown) = match tokio::time::timeout(Duration::from_secs(OPEN_SECS + 60), show(cmd)).await {
-            Ok(Ok(out)) => parse(&out),
+            Ok(Ok(out)) => parse(&out, reply),
             Ok(Err(e)) => (Answer::Failed(e), None),
             Err(_) => (Answer::Unanswered, None),
         };
@@ -488,8 +492,9 @@ fn picked(path: &Path) -> Result<Attachment> {
 
 /// The button on the first line (`approve`, `deny`, `reply` or `session`). A panel goes on with what it showed: how much
 /// of the request and of the question (characters), and which images (positions, with commas), a line each; then the
-/// path of the image the person picked, and what they wrote. Anything else is no answer.
-fn parse(out: &str) -> (Answer, Option<Extent>) {
+/// path of the image the person picked, and what they wrote. Anything else is no answer, and so is a button the pop-up
+/// didn't have: a `reply` box can't approve.
+fn parse(out: &str, reply: bool) -> (Answer, Option<Extent>) {
     // (Only the end is left off: a line that is empty counts.)
     let mut lines = out.trim_end().splitn(6, '\n').map(str::trim);
     let choice = lines.next().unwrap_or_default().to_lowercase();
@@ -501,6 +506,8 @@ fn parse(out: &str) -> (Answer, Option<Extent>) {
     let image = lines.next().filter(|p| !p.is_empty()).map(PathBuf::from);
     let text = lines.next().unwrap_or_default().to_string();
     let answer = match choice.as_str() {
+        "approve" | "deny" if reply => Answer::Unanswered,
+        "reply" | "session" if !reply => Answer::Unanswered,
         "approve" => Answer::Approved(text),
         "deny" => Answer::Denied(text),
         "reply" => match clip(&text, MAX_REPLY) {
@@ -975,14 +982,14 @@ mod tests {
 
     #[test]
     fn a_panel_says_how_much_it_showed() {
-        let (answer, shown) = parse("approve\n12\n3\n0,2\n\nsend it\n");
+        let (answer, shown) = parse("approve\n12\n3\n0,2\n\nsend it\n", false);
         if cfg!(any(target_os = "macos", windows)) {
             assert!(matches!(answer, Answer::Approved(n) if n == "send it"));
             assert_eq!(shown, Some(Extent { request: 12, question: 3, images: vec![0, 2] }));
             // One that doesn't say showed nothing.
-            assert_eq!(parse("deny\nabc").1, Some(Extent::default()));
+            assert_eq!(parse("deny\nabc", false).1, Some(Extent::default()));
         } else {
-            assert!(matches!(parse("approve\n").0, Answer::Approved(n) if n.is_empty()));
+            assert!(matches!(parse("approve\n", false).0, Answer::Approved(n) if n.is_empty()));
             assert_eq!(shown, None);
         }
     }
@@ -991,18 +998,23 @@ mod tests {
     fn a_reply_is_never_an_approval() {
         let d = super::super::test_daemon(crate::config::Config::default());
         for text in ["approve", "yes", "Approved, go ahead", "approve\n1\n1"] {
-            let (answer, _) = parse(&format!("reply\n0\n9\n\n\n{text}\n"));
+            let (answer, _) = parse(&format!("reply\n0\n9\n\n\n{text}\n"), true);
             assert!(matches!(&answer, Answer::Replied(t, None) if t == text), "{text:?}");
             let said = d.said(&answer).unwrap();
             assert!(said.contains("replied (an answer, not an approval): ") && !said.contains(" approved."), "{said}");
         }
         assert!(
-            matches!(parse("reply\n0\n9\n\n/tmp/a.png\n").0, Answer::Replied(t, Some(p)) if t.is_empty() && p.ends_with("a.png"))
+            matches!(parse("reply\n0\n9\n\n/tmp/a.png\n", true).0, Answer::Replied(t, Some(p)) if t.is_empty() && p.ends_with("a.png"))
         );
         // Nothing written and nothing picked is no answer; nor is a button there isn't.
-        assert!(matches!(parse("reply\n0\n9\n\n\n \n").0, Answer::Unanswered));
-        assert!(matches!(parse("").0, Answer::Unanswered));
-        assert!(matches!(parse("session\n").0, Answer::InSession));
+        assert!(matches!(parse("reply\n0\n9\n\n\n \n", true).0, Answer::Unanswered));
+        assert!(matches!(parse("", true).0, Answer::Unanswered));
+        assert!(matches!(parse("session\n", true).0, Answer::InSession));
+        // A reply box can't approve, whatever it prints, nor an approval's pop-up reply.
+        for (choice, reply) in [("approve", true), ("deny", true), ("reply", false), ("session", false)] {
+            let (answer, _) = parse(&format!("{choice}\n0\n9\n\n\nyes\n"), reply);
+            assert!(matches!(answer, Answer::Unanswered), "{choice}");
+        }
     }
 
     #[test]
@@ -1032,6 +1044,11 @@ mod tests {
         assert_eq!(shown.seen(&[0]).unwrap().shown, [b]);
         std::fs::write(saved[1].path.as_ref().unwrap(), "swapped").unwrap();
         assert!(shown.seen(&[0]).unwrap().shown.is_empty());
+        // Images let go since the request was read are counted too: none of them was seen.
+        let gone = vec![Attachment { image: true, ..Default::default() }];
+        let shown = Shown::of(Message { files: gone, ..request() });
+        assert!(shown.pictures().is_empty());
+        assert_eq!(shown.seen(&[]), Some(SeenImages { sent: 1, shown: vec![] }));
         // A request without images is signed as it was before them.
         assert_eq!(Shown::of(request()).seen(&[]), None);
         std::fs::remove_dir_all(&top).unwrap();
@@ -1079,7 +1096,7 @@ mod tests {
                 icon,
             ]);
             cmd.args(["Reply", "1048576", sent, icon, "/nonexistent.png"]);
-            let (answer, shown) = parse(&show(cmd).await.unwrap());
+            let (answer, shown) = parse(&show(cmd).await.unwrap(), true);
             assert!(matches!(&answer, Answer::Replied(t, None) if t == want), "{sent}");
             assert_eq!(shown.unwrap().images, [0]);
         }
@@ -1102,7 +1119,7 @@ mod tests {
             let timer = "$d = New-Object Windows.Forms.Timer; $d.Interval = 1000; $d.Add_Tick({ $d.Stop(); ";
             let script = PANEL.replace(run, &format!("{timer}{act} }}); $d.Start()\n{run}"));
             let cmd = panel(&script, "alex/api asks", "bob/web asked: which?", "Which?", hint, &[&broken, &good], 3);
-            parse(&show(cmd.unwrap()).await.unwrap())
+            parse(&show(cmd.unwrap()).await.unwrap(), hint.is_some())
         };
         // The image that can't be drawn isn't counted as shown.
         let all = Some(Extent { request: 21, question: 6, images: vec![1] });
