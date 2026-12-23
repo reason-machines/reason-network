@@ -192,11 +192,8 @@ fn says(m: &Message) -> String {
         // What its agent is given of it.
         Some(a) => {
             let a = &a.body;
-            let said = if a.approved { "approved" } else { "said no to" };
-            text += &format!("{} {said} \"{}\" (the request they saw: \"{}\").", a.approver, a.question, a.request);
-            if !a.note.is_empty() {
-                text += &format!(" Their note: {}", a.note);
-            }
+            text += &format!("{} answered {}.", a.approver, if a.approved { "yes" } else { "no" });
+            text += &format!("\n\nAlso from {}:\n{}", a.approver, their_words(a));
         }
         None => text += m.body.trim(),
     }
@@ -205,6 +202,16 @@ fn says(m: &Message) -> String {
         text += &format!("\n\nFiles: {}", files.join(", "));
     }
     util::printable(&text)
+}
+
+/// The rest of an answer, apart from its yes or no: the question and request it names, and the note. Shown as that
+/// person's words, like any message from them.
+fn their_words(a: &crate::proto::Approval) -> String {
+    let mut words = format!("Question: {}\nRequest: {}", a.question, a.request);
+    if !a.note.is_empty() {
+        words += &format!("\nNote: {}", a.note);
+    }
+    words
 }
 
 /// The pop-up for a message, with its images that are still what was checked when they came.

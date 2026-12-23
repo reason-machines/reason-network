@@ -10,7 +10,11 @@ use std::{
 };
 
 pub async fn run(agent_name: &str, event: &str, session: Option<String>, state: Option<String>, doing: Option<String>) {
-    if agent::from_client_name(agent_name).unwrap_or(agent_name) == agent::CLAUDE_CODE {
+    // Their own event names: `hook claude-code stop` and the rest keep their meaning, and an engine from before these
+    // knows none of them, so it takes no mail through them.
+    if agent::from_client_name(agent_name).unwrap_or(agent_name) == agent::CLAUDE_CODE
+        && let Some(event) = event.strip_prefix(CLICKED)
+    {
         return claude(event).await;
     }
     let cfg = crate::config::Config::load();
@@ -30,6 +34,13 @@ pub async fn run(agent_name: &str, event: &str, session: Option<String>, state: 
         let _ = tokio::time::timeout(Duration::from_secs(3), link.call::<Value>(Request::Delivered { key, ids })).await;
     }
 }
+
+/// What names the events of the hooks `setup --claude-hooks` adds: `clicked-stop` and so on.
+pub const CLICKED: &str = "clicked-";
+
+/// How long the waiting hook tries a daemon that can't be reached, or that doesn't know its session yet. Then it ends,
+/// and the next turn's starts another: hooks waiting on nothing don't pile up.
+const GIVE_UP: Duration = Duration::from_secs(30);
 
 /// Claude Code's hooks: they hand its session the messages its person clicked Deliver on, nothing else. After a tool call
 /// or with a prompt, as context. As a turn ends (`stop`, run in the background), it waits for one and wakes the session
@@ -53,6 +64,7 @@ async fn claude(event: &str) {
     let hook = ulid::Ulid::generate().to_string();
     let link = Link::existing();
     let mut again = false;
+    let started = std::time::Instant::now();
     let reply = loop {
         let call = ClaudeMail { session_id: session_id.clone(), pid, hook: hook.clone(), wait, again };
         let asked = link.call::<ClaudeMailReply>(Request::ClaudeMail(call));
@@ -69,8 +81,9 @@ async fn claude(event: &str) {
             Ok(r) if r.known => again = true,
             // An engine from before this: it won't know it next time either.
             Err(e) if !wait || e.to_string().contains("bad request") => return,
-            // The daemon is restarting, or doesn't know the session yet.
-            _ => tokio::time::sleep(Duration::from_secs(5)).await,
+            // The daemon is restarting, or doesn't know the session yet: for a little while.
+            _ if started.elapsed() < GIVE_UP => tokio::time::sleep(Duration::from_secs(5)).await,
+            _ => return,
         }
         // Claude Code is gone: so is what we wait for.
         if !pid.is_some_and(crate::util::pid_alive) {

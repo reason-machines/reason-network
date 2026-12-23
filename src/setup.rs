@@ -425,7 +425,8 @@ fn claude_hooks_in(path: &Path, exe: &Path, on: Option<bool>, dry: bool, r: &mut
     if !there && on != Some(true) {
         return Ok(());
     }
-    let hook = |event: &str| json!({ "type": "command", "command": shell_cmd(exe, &format!("hook {} {event}", agent::CLAUDE_CODE)) });
+    let clicked = crate::hook::CLICKED;
+    let hook = |event: &str| json!({ "type": "command", "command": shell_cmd(exe, &format!("hook {} {clicked}{event}", agent::CLAUDE_CODE)) });
     let with = |event: &str, more: Value| {
         let mut h = hook(event);
         h.as_object_mut().expect("an object").extend(more.as_object().cloned().unwrap_or_default());
