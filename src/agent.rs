@@ -466,7 +466,21 @@ pub fn post_to_claude(sock: &ClaudeSocket, text: &str) -> std::io::Result<()> {
         writeln!(c, "{}", json!({ "type": "auth", "token": t }))?;
     }
     writeln!(c, "{}", json!({ "type": "user", "message": { "role": "user", "content": text } }))?;
-    c.flush()
+    c.flush()?;
+    #[cfg(unix)]
+    wait_until_read(&mut c);
+    Ok(())
+}
+
+/// Stays until Claude Code has read the post and closes its end (milliseconds; never more than 2 seconds). Without the
+/// session's token, as when it started us before its inbox listened, it knows a post for its own helper's by looking up
+/// the process at the other end. On a Mac it can't once we have hung up: a session that skips permission prompts then
+/// holds the message as a stranger's.
+#[cfg(unix)]
+fn wait_until_read(c: &mut std::os::unix::net::UnixStream) {
+    let _ = c.shutdown(std::net::Shutdown::Write);
+    let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = std::io::Read::read(c, &mut [0; 64]);
 }
 
 #[cfg(unix)]
@@ -485,6 +499,30 @@ fn open_inbox(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Claude Code looks up who posted after it has read the post: we must still be there.
+    #[cfg(unix)]
+    #[test]
+    fn a_post_to_claude_does_not_hang_up_before_it_is_read() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("rn-post-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s");
+        let inbox = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let claude = std::thread::spawn(move || {
+            let (mut c, _) = inbox.accept().unwrap();
+            let mut got = String::new();
+            c.read_to_string(&mut got).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // Fails with a broken pipe when the other end is gone.
+            (got, c.write_all(b"x").is_ok())
+        });
+        post_to_claude(&ClaudeSocket { path, token: None }, "hello").unwrap();
+        let (got, still_there) = claude.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(got.contains("hello") && got.ends_with('\n'), "{got}");
+        assert!(still_there, "hung up before Claude Code could look");
+    }
 
     #[test]
     fn client_names() {
