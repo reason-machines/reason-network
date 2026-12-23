@@ -392,7 +392,7 @@ impl Store {
         let mut kept = (!m.files.is_empty()).then(|| Kept {
             dir: ulid::Ulid::generate().to_string(),
             bytes: files::size(&m.files),
-            files: m.files.iter().map(|f| Attachment { image: false, path: None, ..f.clone() }).collect(),
+            files: m.files.iter().map(|f| Attachment { path: None, ..f.clone() }).collect(),
         });
         let mut saved = None;
         if let Some(k) = kept.as_mut().filter(|_| !held) {
@@ -2230,6 +2230,25 @@ mod tests {
         assert_eq!(saved(&folder(&released[0])).len(), 2);
         assert_eq!(store.unread("lars/api").unwrap()[0].files, released[0].files);
         assert!(!stored_text(&store, "01H").unwrap().contains("# notes"));
+        std::fs::remove_dir_all(&inbox).unwrap();
+    }
+
+    #[test]
+    fn an_image_is_saved_as_its_bytes_and_stays_an_image_held_or_not() {
+        let inbox = temp_inbox();
+        let store = Store::open(Path::new(":memory:"), inbox.clone()).unwrap();
+        for (id, held) in [("01A", false), ("01B", true)] {
+            let shot =
+                Attachment { name: "shot.png".into(), content: files::tests::png(9, 9), image: true, path: None };
+            let mut m = Message { files: files::check(vec![shot]).unwrap(), ..message(id, "lars/api") };
+            store.insert(&mut m, held).unwrap();
+        }
+        store.settle_held(&["01B".into()], true).unwrap();
+        for id in ["01A", "01B"] {
+            let kept = store.message(id).unwrap().unwrap().files.remove(0);
+            assert!(kept.image, "{id}");
+            assert!(files::image_hash(Path::new(&kept.path.unwrap())).is_some(), "{id}");
+        }
         std::fs::remove_dir_all(&inbox).unwrap();
     }
 
