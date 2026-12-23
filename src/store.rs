@@ -392,7 +392,7 @@ impl Store {
         let mut kept = (!m.files.is_empty()).then(|| Kept {
             dir: ulid::Ulid::generate().to_string(),
             bytes: files::size(&m.files),
-            files: m.files.iter().map(|f| Attachment { path: None, ..f.clone() }).collect(),
+            files: m.files.iter().map(|f| Attachment { image: false, path: None, ..f.clone() }).collect(),
         });
         let mut saved = None;
         if let Some(k) = kept.as_mut().filter(|_| !held) {
@@ -2104,7 +2104,7 @@ mod tests {
     }
 
     fn file(name: &str, content: &str) -> Attachment {
-        Attachment { name: name.into(), content: content.into(), path: None }
+        Attachment { name: name.into(), content: content.into(), image: false, path: None }
     }
 
     fn with_files(id: &str, to: &str) -> Message {

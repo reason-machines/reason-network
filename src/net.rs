@@ -2009,7 +2009,8 @@ mod tests {
         let conn = endpoint.connect(addr, ALPN).await.unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let named = ulid::Ulid::generate().to_string();
-        let file = crate::proto::Attachment { name: "n".repeat(100_000), content: "\u{1}".into(), path: None };
+        let file =
+            crate::proto::Attachment { name: "n".repeat(100_000), content: "\u{1}".into(), image: false, path: None };
         for m in [
             msg(&"0".repeat(100_000), ""),
             msg(&theirs, ""),

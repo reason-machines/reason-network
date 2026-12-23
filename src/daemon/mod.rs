@@ -506,7 +506,7 @@ impl Daemon {
             }
             Request::Inbox { key, wait_secs, peek } => json!(self.inbox(key, wait_secs.min(MAX_WAIT), peek).await?),
             Request::Unread { key } => json!(self.unread(&key)?),
-            Request::Ask { key, question, about } => json!(self.ask(key, question, about).await?),
+            Request::Ask { key, question, about, reply } => json!(self.ask(key, question, about, reply).await?),
             Request::StopWaiting { key } => {
                 self.stop_waiting(&key).await;
                 Value::Null
