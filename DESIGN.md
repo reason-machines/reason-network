@@ -270,7 +270,7 @@ person's approval stays held across an explicit reclaim. If a kept session is fo
 the sender was told ("held until alex approves it; dropped if that session is gone for a day first"). Live sessions
 are marked seen every 10 minutes, so a daemon that stops without seeing them go keeps their names from then.
 
-**Files.** A message can carry small text files (`files: [{name, content}]`, at most 10, 256 KB each, 512 KB in all;
+**Files.** A message can carry PNG and JPEG images (below) and small text files (`files: [{name, content}]`, at most 10, 256 KB each, 512 KB in all;
 UTF-8 with no control characters but tab and line ends), inside the same envelope, so they are as authenticated as its
 text. The sender's client reads them from paths on its computer: a person's `send --file` from anywhere, an agent's
 `send_message` only from its own folder (its repository, or where it works; links resolved), none of that folder's
@@ -289,6 +289,12 @@ keeps at most 25 MB from one person, and takes at most 20 MB an hour from one pe
 message in its outbox. A machine's presence lists `features: ["files"]` when its engine takes them; an older engine
 would drop the field without a word, so for a machine that doesn't say so, the files are written out in the text as
 fenced blocks when that fits the 64 KB body limit, and the message is refused for that recipient otherwise.
+
+An image is a file with `image: true` and its bytes in base64: PNG or JPEG only, told by its first bytes and never by its
+name, at most 1 MB each and 1.5 MB in all, and 40 million pixels in all by their headers (a small file can unpack to gigabytes).
+Both daemons check that, and give the name the type's extension, so it opens as an image and nothing else. Nothing is
+stripped from one: a photo keeps its metadata. A machine that takes them lists `images` in `features`; one that doesn't
+is sent none, and the sender is told.
 
 Later (M4): an **anchor** is just a member daemon on an always-on box (VPS, Pi) with `role=anchor` that
 also holds mail for offline machines and keeps searchable team history. Same binary, no special server.
@@ -411,27 +417,33 @@ Four tools, none of which an agent has to call unless it wants to message someon
   a machine without a desktop says so. With `notify`, `to` may be your own user: then only the pop-up, on each of
   your machines that is on (an agent that needs its user).
 - `check_inbox(wait_secs?)`: unread messages; can block waiting for a reply.
-- `ask_user(question, about?)`: asks the session's own person with a pop-up on its machine and waits (up to 10
-  minutes) for Approve or Deny, with a note: on macOS and Windows a floating panel that doesn't take the keyboard
-  (Return approves once it is clicked into, Escape denies), on Linux a notification with buttons (no note; libnotify
-  0.7.10+). The answer is the tool's result, not a message: only the pop-up on that machine gives it. One question per
-  session is up at a time (asking it again waits for it, another is refused until then); it stays up an hour, and an
-  answer after the call gave up comes as an ordinary message from `<person>/terminal`. No desktop: an error, so the
-  agent asks in its own session. With `about` (the id of a teammate's message to this session), the pop-up shows that
-  request first, in its sender's words (up to 500 characters, marked where cut), then the agent's question in the room
-  left (a panel cuts the question first and the request only after it, and says how much of each it showed; a Linux
-  notification shows what its server shows; direction overrides and invisible characters are left out of what's shown
-  and signed, though glyphs drawn over each other can still hide text the panel laid out); the answer also goes to the
-  request's sender, from the asking session or the person's terminal if it has gone, as an `Approval` holding what was
-  shown (the request's id and sender, the approver, the decision, the request, the question, the note, the time),
-  signed with this machine's key like the team's own entries. The receiving machine keeps it only if the machine that
-  sent it signed it, as its own person, for the session it arrived at; anything else is dropped, and the message says
-  it didn't verify. Which request it answers is the approver's machine's word, so agents see `<reason-approval from=…
-  about=… verified>` and check `from` is the person they asked and `about` their request; older machines see the plain
-  text. It proves the approver's machine recorded its person's answer: an agent can't write one, and release builds
-  use only the system's own dialog programs, which keeps an agent from simply starting the engine with a stand-in that
-  answers. That is a speed bump, not a guarantee: software that controls the approver's machine can still sign (the
-  machine's key is a file there, and it could build its own engine).
+- `ask_user(question, approval?, about?)`: asks the session's own person with a pop-up on its machine and waits (up to
+  10 minutes). An open question gets a reply box, with an image if they pick one; what they write is an answer, never
+  an approval, whatever it says, and is never signed as one. Only with `approval` are there Yes and No, with a note,
+  and only a click on Yes approves (Return in the note doesn't, Escape is No). On macOS and Windows it is a floating
+  panel that doesn't take the keyboard and fades out once answered; on Linux a notification with buttons (libnotify
+  0.7.10+), with no note, and no reply box: an open question there offers to be answered in the session. Images that
+  came with the request are shown, and open larger on a click; when some can't be, it says how many are. The answer is the tool's result, not a message: only
+  the pop-up on that machine gives it. One question per session is up at a time (asking it again waits for it, another
+  is refused until then); it stays up an hour, and an answer after the call gave up comes as an ordinary message from
+  `<person>/terminal`. No desktop: an error, so the agent asks in its own session. With `about` (the id of a
+  teammate's message to this session), the pop-up shows that request first, in its sender's words (up to 500
+  characters, marked where cut), then the agent's question in the room left (a panel cuts the question first and the
+  request only after it, and says how much of each it showed; a Linux notification shows what its server shows;
+  direction overrides and invisible characters are left out of what's shown and signed, though glyphs drawn over each
+  other can still hide text the panel laid out); a reply also goes to the request's sender, as an ordinary message
+  that says it is no approval; a yes or no goes to them from the asking session or the person's terminal if it has
+  gone, as an `Approval` holding what was shown (the request's id and sender, the approver, the decision, the request,
+  the question, the note, the time, and which of its images were shown, by BLAKE3 hash: only those the panel says it
+  drew, and whose file was the same before and after; a notification doesn't say, so none), signed with this machine's
+  key like the team's own entries. The receiving machine keeps it only if the machine that sent it signed it, as its
+  own person, for the session it arrived at; anything else is dropped, and the message says it didn't verify. Which
+  request it answers is the approver's machine's word, so agents see `<reason-approval from=… about=… verified>` and
+  check `from` is the person they asked and `about` their request; older machines see the plain text. It proves the
+  approver's machine recorded its person's answer: an agent can't write one, and release builds use only the system's
+  own dialog programs, which keeps an agent from simply starting the engine with a stand-in that answers. That is a
+  speed bump, not a guarantee: software that controls the approver's machine can still sign (the machine's key is a
+  file there, and it could build its own engine).
 
 For transcript-backed adapters, Reason Network reads activity from what agents record anyway (`doing.rs`): the
 session's title (Claude Code's `ai-title` transcript entries, Codex's thread names in

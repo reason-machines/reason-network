@@ -489,8 +489,8 @@ impl Daemon {
                         self.deliver_offline(&mut g, r.as_ref(), vec![msg.clone()], wake)
                     }
                     Target::Remote { machine, .. } => {
-                        let takes_files = remotes.get(&machine).is_some_and(|r| r.presence.has(files::FEATURE));
-                        match for_machine(msg.clone(), takes_files) {
+                        let takes = |f| remotes.get(&machine).is_some_and(|r| r.presence.has(f));
+                        match for_machine(msg.clone(), takes(files::FEATURE), takes(files::IMAGES)) {
                             Ok(m) => {
                                 msg = m;
                                 let at = res.recipients.len();
@@ -1346,7 +1346,14 @@ fn tidy(s: &str, extra: &str, max: usize) -> Option<String> {
 pub(super) fn approval_holds(a: &Signed<Approval>, team: &str, peer: &EndpointId, sender: &str, to: &str) -> bool {
     let b = &a.body;
     let size: usize = [&b.about, &b.asker, &b.question, &b.request, &b.note].iter().map(|s| s.chars().count()).sum();
-    size <= 2000 && a.by == *peer && b.approver == sender && b.asker == to && a.verify(team, "approval")
+    let images = b.images.as_ref().is_none_or(|i| i.shown.len() <= i.sent && i.shown.iter().all(|h| h.len() == 64));
+    size <= 2000
+        && images
+        && b.images.as_ref().is_none_or(|i| i.sent <= files::MAX_FILES)
+        && a.by == *peer
+        && b.approver == sender
+        && b.asker == to
+        && a.verify(team, "approval")
 }
 
 /// A message's text within [`MAX_BODY`].
@@ -1384,7 +1391,11 @@ fn clean(m: Message) -> Result<Message> {
 
 /// A message as it goes to a teammate's machine. One whose engine doesn't take files (its presence doesn't say so)
 /// would drop them without a word: they are written out in the text instead, if that fits, and otherwise it isn't sent.
-fn for_machine(mut msg: Message, takes_files: bool) -> Result<Message, String> {
+/// Images can't be: one that doesn't take them is sent none.
+fn for_machine(mut msg: Message, takes_files: bool, takes_images: bool) -> Result<Message, String> {
+    if !takes_images && msg.files.iter().any(|f| f.image) {
+        return Err(format!("{} needs to update Reason Network to receive images", msg.to));
+    }
     if msg.files.is_empty() || takes_files {
         return Ok(msg);
     }
@@ -2936,6 +2947,7 @@ mod tests {
             request: "please rename billing".into(),
             note: String::new(),
             at: 1,
+            images: None,
         }
     }
 
@@ -2979,22 +2991,28 @@ mod tests {
             notify: false,
             sent_at: 0,
             approval: None,
-            files: vec![Attachment { name: "app.toml".into(), content: content.into(), path: None }],
+            files: vec![Attachment { name: "app.toml".into(), content: content.into(), image: false, path: None }],
         };
         // An engine that takes files gets them as they are.
-        assert_eq!(for_machine(msg("port = 1"), true).unwrap().files.len(), 1);
+        assert_eq!(for_machine(msg("port = 1"), true, false).unwrap().files.len(), 1);
         // One that doesn't: written out in the text, as nothing it doesn't know would be dropped.
-        let sent = for_machine(msg("port = 1"), false).unwrap();
+        let sent = for_machine(msg("port = 1"), false, false).unwrap();
         assert!(sent.files.is_empty());
         assert!(sent.body.starts_with("the config\n\n(bob/api runs an older Reason Network"), "{}", sent.body);
         assert!(sent.body.ends_with("app.toml:\n```\nport = 1\n```"), "{}", sent.body);
         // Too much to write out: not sent, and the sender is told why.
-        let e = for_machine(msg(&"x".repeat(MAX_BODY)), false).unwrap_err();
+        let e = for_machine(msg(&"x".repeat(MAX_BODY)), false, false).unwrap_err();
         assert_eq!(e, "bob/api needs to update Reason Network to receive files");
+        // Images can't be written out: an engine that takes only text files is sent none, and the sender told why.
+        let mut shot = msg("");
+        shot.files[0].image = true;
+        let e = for_machine(shot.clone(), true, false).unwrap_err();
+        assert_eq!(e, "bob/api needs to update Reason Network to receive images");
+        assert!(for_machine(shot, true, true).is_ok());
         // Nothing to carry: as it is.
         let mut plain = msg("");
         plain.files.clear();
-        assert_eq!(for_machine(plain, false).unwrap().body, "the config");
+        assert_eq!(for_machine(plain, false, false).unwrap().body, "the config");
         // What an older engine reads of a message with files: the message, without them (hence the above).
         #[derive(Deserialize)]
         struct Older {
@@ -3130,7 +3148,7 @@ mod tests {
                 "queued: {machine} can't take this message now (it takes 20 MB an hour from bob at most); retrying later"
             )
         );
-        let file = Attachment { name: "a.md".into(), content: "x".into(), path: None };
+        let file = Attachment { name: "a.md".into(), content: "x".into(), image: false, path: None };
         let (state, note) = d.receive(bob.public(), from_bob(&to, "x".into(), vec![file])).unwrap();
         assert_eq!((state.as_str(), unread()), ("retry", 1), "{note}");
         assert!(
@@ -3143,8 +3161,12 @@ mod tests {
     fn a_teammates_files_are_held_to_the_limits_they_were_sent_under() {
         use files::{MAX_FILE, MAX_FILES, MAX_TOTAL};
         let (d, bob, to) = with_teammate();
-        let file =
-            |i: usize, bytes: usize| Attachment { name: format!("{i}.txt"), content: "x".repeat(bytes), path: None };
+        let file = |i: usize, bytes: usize| Attachment {
+            name: format!("{i}.txt"),
+            content: "x".repeat(bytes),
+            image: false,
+            path: None,
+        };
         let msg = |files: Vec<Attachment>| from_bob(&to, "the logs".into(), files);
         let e = refused(&d, &bob, &to, msg((0..=MAX_FILES).map(|i| file(i, 1)).collect()));
         assert_eq!(e, format!("{} files; a message carries at most {MAX_FILES}", MAX_FILES + 1));
@@ -3173,7 +3195,7 @@ mod tests {
 
         // A file where the inbox folder should be, as a full or a locked disk would leave it: the files can't be saved.
         std::fs::write(home.join("inbox"), "").unwrap();
-        let file = Attachment { name: "a.md".into(), content: "x".into(), path: None };
+        let file = Attachment { name: "a.md".into(), content: "x".into(), image: false, path: None };
         let msg = from_bob(&to, "the logs".into(), vec![file]);
         let (state, note) = d.receive(bob.public(), msg.clone()).unwrap();
         assert_eq!(state, "retry", "{note}");

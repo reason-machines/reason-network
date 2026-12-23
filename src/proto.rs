@@ -139,7 +139,7 @@ pub enum Request {
         /// Also pop it up on the person's screen. With it, `to` may be your own user.
         #[serde(default)]
         notify: bool,
-        /// Small text files carried in the message (the client reads them from the sender's paths).
+        /// Small text files and images carried in the message (the client reads them from the sender's paths).
         #[serde(default)]
         files: Vec<Attachment>,
     },
@@ -163,6 +163,9 @@ pub enum Request {
         /// A teammate's message the question is about: shown with it, and sent the answer, signed.
         #[serde(default)]
         about: Option<String>,
+        /// An open question, answered in a reply box: never an approval. Clients from before it ask for a yes or no.
+        #[serde(default)]
+        reply: bool,
     },
     /// The client gave up on this session's `Inbox` or `Ask` wait (the agent cancelled it): end it, and push what it
     /// was waiting for the usual way.
@@ -366,6 +369,19 @@ pub struct Approval {
     pub request: String,
     pub note: String,
     pub at: i64,
+    /// The request's images, when it had any. Left out otherwise: an engine from before images checks the signature over
+    /// the fields it knows, and never sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<SeenImages>,
+}
+
+/// Which of a request's images the pop-up showed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeenImages {
+    /// How many came with the request.
+    pub sent: usize,
+    /// The BLAKE3 hash (hex) of each image file it showed.
+    pub shown: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -402,13 +418,16 @@ impl Message {
     }
 }
 
-/// A small text file carried in a message.
+/// A small text file or image carried in a message.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
     pub name: String,
     /// The text: on the wire, in the outbox and while held. Empty once it is saved in the recipient's inbox folder.
     #[serde(default)]
     pub content: String,
+    /// A PNG or JPEG image, its `content` in base64. Only for engines that say they take images (`files::IMAGES`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image: bool,
     /// Where it is saved on this computer: only in what the daemon tells its own clients, never taken from a peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
