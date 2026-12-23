@@ -676,8 +676,7 @@ fn dialog(title: &str, request: &str, question: &str, hint: Option<&str>, images
 /// The same panel as on macOS: shown on top without taking the keyboard (once clicked into, Return sends a reply but
 /// never approves, and Escape says no or not now), the request first, then its images; prints the same.
 #[cfg(windows)]
-fn dialog(title: &str, request: &str, question: &str, hint: Option<&str>, images: &[&Path]) -> Option<Command> {
-    const PANEL: &str = r#"$ErrorActionPreference = 'Stop'
+const PANEL: &str = r#"$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -WarningAction SilentlyContinue -ReferencedAssemblies System.Windows.Forms -TypeDefinition 'public class AskPanel : System.Windows.Forms.Form { protected override bool ShowWithoutActivation { get { return true; } } }'
@@ -746,8 +745,23 @@ $f.CancelButton = $no; $f.ActiveControl = $note
 $t = New-Object Windows.Forms.Timer; $t.Interval = [int]$env:TINCAN_SECS * 1000; $t.Add_Tick({ $f.Close() }); $t.Start()
 [Windows.Forms.Application]::Run($f)
 if ($script:choice) { "$($script:choice)`n$(& $chars $req $reqShown)`n$(& $chars $ask $askShown)`n$($drawn -join ',')`n$($script:picked)`n$($script:said)" }"#;
+
+#[cfg(windows)]
+fn dialog(title: &str, request: &str, question: &str, hint: Option<&str>, images: &[&Path]) -> Option<Command> {
+    panel(PANEL, title, request, question, hint, images)
+}
+
+#[cfg(windows)]
+fn panel(
+    script: &str,
+    title: &str,
+    request: &str,
+    question: &str,
+    hint: Option<&str>,
+    images: &[&Path],
+) -> Option<Command> {
     let powershell = asker_bin("powershell", &[r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"])?;
-    let mut cmd = super::notify::powershell_at(powershell, PANEL);
+    let mut cmd = super::notify::powershell_at(powershell, script);
     cmd.env("TINCAN_TITLE", title).env("TINCAN_REQUEST", request).env("TINCAN_QUESTION", question);
     let images: Vec<String> = images.iter().map(|p| p.display().to_string()).collect();
     cmd.env("TINCAN_SECS", OPEN_SECS.to_string()).env("TINCAN_HINT", hint.unwrap_or_default());
@@ -902,5 +916,41 @@ mod tests {
         // A request without images is signed as it was before them.
         assert_eq!(Shown::of(request()).seen(&[]), None);
         std::fs::remove_dir_all(&top).unwrap();
+    }
+
+    /// The panel itself, with its buttons pressed from inside: what it prints is what `parse` reads.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_windows_panel_answers_only_what_was_pressed() {
+        let dir = std::env::temp_dir().join(format!("reason-network-panel-{}", Ulid::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (good, broken) = (dir.join("good.png"), dir.join("broken.png"));
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        std::fs::write(&good, data_encoding::BASE64.decode(png.as_bytes()).unwrap()).unwrap();
+        std::fs::write(&broken, "not an image").unwrap();
+        let run = "[Windows.Forms.Application]::Run($f)";
+        assert_eq!(PANEL.matches(run).count(), 1);
+        let hint = Some("Reply to your agent and bob/web");
+        let press = async |hint: Option<&str>, act: &str| {
+            let timer = "$d = New-Object Windows.Forms.Timer; $d.Interval = 1000; $d.Add_Tick({ $d.Stop(); ";
+            let script = PANEL.replace(run, &format!("{timer}{act} }}); $d.Start()\n{run}"));
+            let cmd = panel(&script, "alex/api asks", "bob/web asked: which?", "Which?", hint, &[&broken, &good]);
+            parse(&show(cmd.unwrap()).await.unwrap())
+        };
+        // The image that can't be drawn isn't counted as shown.
+        let all = Some(Extent { request: 21, question: 6, images: vec![1] });
+        let (answer, shown) = press(hint, "$note.Text = 'the blue one'; $yes.PerformClick()").await;
+        assert!(matches!(answer, Answer::Replied(t, None) if t == "the blue one"));
+        assert_eq!(shown, all);
+        // The first button pressed counts, not one pressed while it fades.
+        let (answer, shown) = press(None, "$note.Text = 'ok'; $yes.PerformClick(); $no.PerformClick()").await;
+        assert!(matches!(answer, Answer::Approved(n) if n == "ok"));
+        assert_eq!(shown, all);
+        assert!(matches!(press(None, "$no.PerformClick()").await.0, Answer::Denied(_)));
+        // Not now, whatever was typed; and Return never approves.
+        assert!(matches!(press(hint, "$note.Text = 'draft'; $no.PerformClick()").await.0, Answer::Unanswered));
+        let no_default = "if ($f.AcceptButton) { & $end 'approve' } else { $f.Close() }";
+        assert!(matches!(press(None, no_default).await.0, Answer::Unanswered));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
