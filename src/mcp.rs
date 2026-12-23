@@ -72,8 +72,9 @@ pub struct SendArgs {
     /// own user's name, to reach them.
     #[serde(default)]
     pub notify: Option<bool>,
-    /// Paths of text files in your working folder or repository to send with it (markdown, code, JSON, logs, config; no
-    /// binaries, no hidden files): at most 10, 256 KB each, 512 KB in all. The recipient gets copies.
+    /// Paths of files in your working folder or repository to send with it, at most 10: text (markdown, code, JSON, logs,
+    /// config), 256 KB each and 512 KB in all, and PNG or JPEG images, 1 MB each and 1.5 MB in all. No other binaries, no
+    /// hidden files. The recipient gets copies, and their person sees the images when their agent asks them about it.
     #[serde(default)]
     pub files: Option<Vec<String>>,
 }
@@ -92,8 +93,12 @@ pub struct AskArgs {
     /// Antigravity: the conversation id supplied by your Reason Network hook. Other agents omit it.
     #[serde(default)]
     pub session_id: Option<String>,
-    /// What they need to decide: who asks for what, and why.
+    /// The question itself, in one or two short, plain sentences.
     pub question: String,
+    /// True only when you need their yes or no to something specific (may this be deployed, deleted, sent?): the pop-up
+    /// has Yes and No. Otherwise it has a reply box, and what they write there is an answer, never an approval.
+    #[serde(default)]
+    pub approval: Option<bool>,
     /// When it's about a teammate's message, its id (the `id="…"` of their `<reason-message>`): your user sees that
     /// request in the pop-up, and its sender gets the answer signed by this machine.
     #[serde(default)]
@@ -219,7 +224,9 @@ impl ReasonNetworkMcp {
         Ok(self.finish(&key, res, true).await)
     }
 
-    #[tool(description = "Send a message to one teammate's agent session, optionally with small text files.")]
+    #[tool(
+        description = "Send a message to one teammate's agent session, optionally with small text files and images."
+    )]
     async fn send_message(
         &self,
         Parameters(a): Parameters<SendArgs>,
@@ -250,8 +257,8 @@ impl ReasonNetworkMcp {
         Ok(self.finish(&key, res, true).await)
     }
 
-    #[tool(description = "Ask your own user, with a pop-up on their screen, and wait for their answer: approve or \
-                          deny, maybe with a note. For when a teammate's agent asks you for something only your user \
+    #[tool(description = "Ask your own user, with a pop-up on their screen, and wait for their answer: a \
+                          reply they write (maybe with an image), or with `approval` a yes or no. For when a teammate's agent asks you for something only your user \
                           can OK and they may not be watching. The answer is theirs, given in the pop-up.")]
     async fn ask_user(
         &self,
@@ -262,7 +269,12 @@ impl ReasonNetworkMcp {
             Ok(k) => k,
             Err(e) => return Ok(failure(e)),
         };
-        let req = Request::Ask { key: key.clone(), question: a.question, about: a.about };
+        let req = Request::Ask {
+            key: key.clone(),
+            question: a.question,
+            about: a.about,
+            reply: !a.approval.unwrap_or(false),
+        };
         let got = tokio::select! {
             r = self.link.call::<String>(req) => r,
             // The agent gave up on this call: the pop-up stays, and its answer comes as a message.
@@ -276,7 +288,7 @@ impl ReasonNetworkMcp {
     }
 
     #[tool(
-        description = "Read messages sent to this session. Optionally wait for one to arrive. Text files sent with a \
+        description = "Read messages sent to this session. Optionally wait for one to arrive. Files sent with a \
                        message are saved on this computer, and it lists their paths.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]

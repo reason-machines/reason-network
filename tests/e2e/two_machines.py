@@ -107,7 +107,9 @@ with open(FAKE_CODEX, "w") as f:
     f.write(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {QUEUE_LOG}\necho "Queued message"\n')
 os.chmod(FAKE_CODEX, 0o755)
 with open(FAKE_NOTIFY, "w") as f:
-    f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$NOTIFY_LOG"\n')
+    f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$NOTIFY_LOG"\n'
+            # What the person answers in the pop-up, once: as a panel prints it.
+            '[ -f "$NOTIFY_LOG.answer" ] && cat "$NOTIFY_LOG.answer" && rm "$NOTIFY_LOG.answer"\nexit 0\n')
 os.chmod(FAKE_NOTIFY, 0o755)
 os.makedirs(FAKE_BIN)
 os.makedirs(os.path.join(D, "home"))
@@ -551,8 +553,36 @@ def work(name, data):
     with open(path, "wb") as f:
         f.write(data if isinstance(data, bytes) else data.encode())
     return name
-out = codex.tool("send_message", {"to": "alex/terminal", "message": "x", "files": [work("logo.png", b"\x89PNG\r\n\x1a\n\x00\x00")]}, meta)
+out = codex.tool("send_message", {"to": "alex/terminal", "message": "x", "files": [work("logo.bin", b"\x7fELF\x00\x00")]}, meta)
 check("a binary file is refused, saying why", "looks like a binary file" in out and "only text files" in out and "→" not in out, out)
+# Images go along, and the person answers a question about one: with a reply, which is never an approval, or a signed yes.
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+out = cli("alex", "send", "alice/work-codex", "--file", write("shot.png", PNG), "which header? (e2e test)")
+check("an image is sent", "→ alice/work-codex" in out and "refused" not in out, out)
+out = codex.tool("check_inbox", {}, meta)
+paths = saved(out, "alice")
+check("…and arrives as the same file", len(paths) == 1 and paths[0].endswith("/shot.png") and open(paths[0], "rb").read() == PNG, out)
+asked = re.search(r'id="([0-9A-Z]{26})"', message_with(out, "which header?")).group(1)
+def person_says(who, choice, text, image=""):
+    answer = f"{choice}\n999\n999\n0\n{image}\n{text}\n" if sys.platform == "darwin" else f"{choice}\n"
+    with open(os.path.join(D, f"notify-{who}.log.answer"), "w") as f:
+        f.write(answer)
+if sys.platform == "darwin":
+    person_says("alice", "reply", "yes, approved: the blue one", write("mark up.png", PNG))
+    out = codex.tool("ask_user", {"question": "Which header?", "about": asked}, meta)
+    check("an open question gets the person's words", "replied (an answer, not an approval): yes, approved: the blue one" in out and "Sent to alex/terminal" in out, out)
+    check("…having shown them the image", paths[0] in shown("alice"), shown("alice")[-300:])
+    out = cli("alex", "listen", "--as", "terminal", "--wait", "5")
+    check("…and the sender gets them with the image, as no approval",
+          "the blue one" in out and "<reason-approval" not in out and any(p.endswith("/mark up.png") for p in saved(out, "alex")), out)
+person_says("alice", "approve", "ok")
+out = codex.tool("ask_user", {"question": "Ship it?", "about": asked, "approval": True}, meta)
+check("an approval is a yes", "approved." in out and "signed" in out, out)
+out = cli("alex", "listen", "--as", "terminal", "--wait", "5")
+seen = "and 1 of its 1 image" if sys.platform == "darwin" else "and 0 of its 1 image"
+check("…signed, saying which images were seen", "<reason-approval" in out and "verified" in out and seen in out, out)
+out = codex.tool("send_message", {"to": "alex/terminal", "message": "x", "files": [work("fake.png", b"\x89PNG\r\n\x1a\n\x00\x00")]}, meta)
+check("a damaged image is refused", "is a damaged image" in out and "→" not in out, out)
 out = codex.tool("send_message", {"to": "alex/terminal", "message": "x", "files": [work("term.log", "\x1b[31mred\x1b[0m\n")]}, meta)
 check("…and so is text with control characters", "control characters" in out and "→" not in out, out)
 out = codex.tool("send_message", {"to": "alex/terminal", "message": "x", "files": [work("big.log", "x" * (256 * 1024 + 1))]}, meta)

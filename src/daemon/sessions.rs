@@ -2172,7 +2172,7 @@ mod tests {
         // Bob has sent all the files this machine takes from him in an hour.
         let hour = crate::files::QUOTA_SENDER_HOUR;
         d.inner.lock().unwrap().quota.admit("bob", 0, hour, 0, 0, std::time::Instant::now()).unwrap();
-        let file = crate::proto::Attachment { name: "log.txt".into(), content: "x".into(), path: None };
+        let file = crate::proto::Attachment { name: "log.txt".into(), content: "x".into(), image: false, path: None };
         let msg = Message { files: vec![file], ..from_bob(&d, "api-claude") };
         let (state, note, to) = d.receive_readdressed(bob.public(), msg).unwrap();
         // Tried again later, when the name may be another chat's: Bob's receipt keeps the name it was sent to.

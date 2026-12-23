@@ -818,6 +818,7 @@ mod tests {
             request: "please rename billing".into(),
             note: "ok".into(),
             at: 1,
+            images: None,
         };
         let signed = Signed::new(approval, &k, "acme", "approval");
         assert!(signed.verify("acme", "approval"));
@@ -828,6 +829,9 @@ mod tests {
             |a: &mut crate::proto::Approval| a.asker = "mallory/api".into(),
             |a: &mut crate::proto::Approval| a.approved = false,
             |a: &mut crate::proto::Approval| a.request = "drop the table".into(),
+            |a: &mut crate::proto::Approval| {
+                a.images = Some(crate::proto::SeenImages { sent: 1, shown: vec!["0".repeat(64)] })
+            },
         ] {
             let mut forged = signed.clone();
             change(&mut forged.body);
@@ -836,6 +840,8 @@ mod tests {
         let mut wrong = signed.clone();
         wrong.by = key().public();
         assert!(!wrong.verify("acme", "approval"));
+        // Without images it is signed as before there were any, so an older engine still verifies it.
+        assert!(!serde_json::to_string(&signed).unwrap().contains("images"));
     }
 
     fn random_secret() -> String {

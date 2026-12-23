@@ -372,7 +372,11 @@ impl Daemon {
             sessions,
             known: formers.into_iter().chain(known).take(PRESENCE_NAMES).collect(),
             kept: kept.into_iter().take(PRESENCE_NAMES).collect(),
-            features: vec![crate::files::FEATURE.into(), super::sessions::TERMINALS.into()],
+            features: vec![
+                crate::files::FEATURE.into(),
+                crate::files::IMAGES.into(),
+                super::sessions::TERMINALS.into(),
+            ],
         }
     }
 
