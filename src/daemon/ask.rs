@@ -669,7 +669,7 @@ fn dialog(title: &str, request: &str, question: &str, hint: Option<&str>, images
     if let Some(image) = images.first() {
         cmd.arg(format!("--hint=string:image-path:{}", image.display()));
     }
-    cmd(format!("--expire-time={}", OPEN_SECS * 1000)).args(["--".into(), markup(title), markup(&body)]);
+    cmd.arg(format!("--expire-time={}", OPEN_SECS * 1000)).args(["--".into(), markup(title), markup(&body)]);
     Some(cmd)
 }
 
