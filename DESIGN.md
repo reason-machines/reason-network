@@ -257,7 +257,11 @@ protected on that machine only.
 
 **Messages.** `Envelope{id: ulid, from, to, reply_to, thread, body, sent_at}` sent directly to each target
 machine on ALPN `tincan/1`, length-prefixed JSON frames. The receiver persists, then acks with
-`stored | delivered | held | refused`; later receipts (`delivered`, `read`) flow back. The sender keeps an
+`stored | delivered | held | refused`; later receipts (`delivered`, `read`) flow back. A held message gets a second
+ack once its person settles it (`released`, `turned_down`), so its sender's `message_status` moves from `held` to
+`accepted` or `rejected`; an engine from before that finds it out of its outbox, and ignores it. The second ack waits
+for a machine that isn't connected, and goes when it connects, for as long as a receipt is kept (a week). Only a
+machine of the person the message went to moves a receipt, and only from `held`. The sender keeps an
 outbox and retries when the target machine comes back. A message's text is at most 64 KB; the receiver holds a
 teammate's message to that as well (and its files to theirs, below): one past it is refused, not retried, and none of it
 is kept. Mail for an offline session waits in the target

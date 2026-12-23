@@ -138,7 +138,8 @@ pub struct LinkInfo {
 #[derive(Clone)]
 struct Link {
     id: u64,
-    /// What this machine tells the other of itself: hello, team state, presence. Written first. Only this machine
+    /// What this machine tells the other of itself: hello, team state, presence, and what came of a held message from
+    /// there (see `Daemon::answer_held`). Written first. Only this machine
     /// adds to it (a presence when its sessions change, the team's state when that does), whatever the other sends:
     /// full, the other has taken nothing for a long while, and the link is dropped. A new one starts with the team
     /// state and presence of then. (Leaving one out for a full link would leave that machine with an old team: a
@@ -1081,6 +1082,11 @@ impl Net {
         self.wake.notify_one();
     }
 
+    /// Tells one machine something: true if it is connected and it went on its way.
+    pub fn tell(&self, peer: &EndpointId, w: &Wire) -> bool {
+        self.links.lock().unwrap().get(peer).is_some_and(|l| l.tx.try_send(for_peer(w, peer)).is_ok())
+    }
+
     pub fn broadcast(&self, w: &Wire) {
         for (peer, l) in self.links.lock().unwrap().iter() {
             if let Err(mpsc::error::TrySendError::Full(_)) = l.tx.try_send(for_peer(w, peer)) {
@@ -1299,6 +1305,9 @@ impl Net {
         }
         let _ = tx.try_send(Wire::Presence { presence: daemon.presence().await });
         mail.flush(daemon.outbox_for(&peer));
+        for ack in daemon.answers_for(&peer) {
+            let _ = tx.try_send(ack);
+        }
         drop(daemon);
 
         let res = loop {

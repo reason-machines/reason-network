@@ -159,6 +159,9 @@ pub struct Daemon {
     /// Agent CLIs a test runs in place of the ones on this machine.
     #[cfg(test)]
     fake_bins: Mutex<HashMap<&'static str, std::path::PathBuf>>,
+    /// What `answer_held` told teammates' machines: (machine, message, state).
+    #[cfg(test)]
+    told: Mutex<Vec<(String, String, String)>>,
 }
 
 struct Inner {
@@ -374,6 +377,8 @@ impl Daemon {
             capped: Default::default(),
             #[cfg(test)]
             fake_bins: Default::default(),
+            #[cfg(test)]
+            told: Default::default(),
         };
         if let Err(e) = daemon.find_sources(&mut daemon.inner.lock().unwrap()) {
             log(&format!("finding where mail from before notices came from: {e:#}"));
