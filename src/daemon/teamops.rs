@@ -22,6 +22,9 @@ fn is_private(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Where the store keeps the name of the team this machine was removed from, until its person is told.
+const REMOVED_FROM: &str = "removed_from";
+
 impl Daemon {
     pub fn team_state(&self) -> Option<TeamState> {
         self.inner.lock().unwrap().team.clone()
@@ -192,7 +195,10 @@ impl Daemon {
         if gone {
             log("this machine was removed from the team");
             let mut g = self.inner.lock().unwrap();
-            g.team = None;
+            // The person is told by the daemon that starts next: what this one starts may end with it.
+            if let Some(team) = g.team.take().filter(|_| removed.contains(&me)) {
+                let _ = g.store.set(REMOVED_FROM, &team.shown_name());
+            }
             let _ = self.save_team(&g);
             let _ = g.store.delete_prefix("presence:");
             let _ = g.store.scrub();
@@ -201,6 +207,21 @@ impl Daemon {
         } else if relay_changed {
             log("the team's relay changed; restarting to use it");
             self.restart_soon();
+        }
+    }
+
+    /// Tells the person, once, that a teammate removed this machine from its team (see `merge_state`), unless it is in
+    /// one again.
+    pub(super) fn tell_removed(&self) {
+        let g = self.inner.lock().unwrap();
+        let Ok(Some(team)) = g.store.get(REMOVED_FROM) else { return };
+        // Not told if that can't be written down: it would be told at every start.
+        if g.store.delete_prefix(REMOVED_FROM).is_ok() && g.team.is_none() {
+            // A teammate chose the name.
+            let team = crate::render::quoted(&team, 60).map_or("its team".into(), |name| format!("the team {name}"));
+            super::notify::tell(format!(
+                "This computer was removed from {team}. Its agents can't message teammates until it joins again."
+            ));
         }
     }
 

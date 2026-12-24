@@ -346,6 +346,10 @@ for _ in range(30):
         break
     time.sleep(1)
 check("eve's machine hears it was removed", "not in a team" in run(eve, "team")[1])
+run(eve, "stop")
+run(eve, "team")  # another start doesn't tell again
+told = shown("alice")  # eve's notifications go to alice's log, and so do those of the machines that left before
+check("…and tells its person, once", os.name == "nt" or told.count('This computer was removed from the team "vibes".') == 1, told)
 new_link = re.search(r"(https://\S+#rn1-\S+)", cli("alex", "link")).group(1)
 new_secret = link_secret(new_link)
 check("the link changed", new_secret != link_secret(eve_link))
