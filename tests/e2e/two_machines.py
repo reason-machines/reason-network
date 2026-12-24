@@ -372,7 +372,9 @@ out = cli("alex", "folder", PRIVATE, "off")
 check("folder <path> off turns Reason Network off there", "Reason Network is off in" in out and "private on` undoes it" in out, out)
 check("…in the config's [folders]", re.search(r'\[folders\]\n".*private" = "off"', open(os.path.join(H["alex"], "config.toml")).read()) is not None)
 out = cli("alex", "folder", os.path.join(PRIVATE, "sub"), "on")
-check("…and a folder in it stays off", "sub is still off: it is in" in out, out)
+check("…and a folder in it can be on", "Reason Network is on in" in out and re.search(r'private.sub" = "on"', open(os.path.join(H["alex"], "config.toml")).read()) is not None, out)
+out = cli("alex", "folder", PRIVATE, "off")
+check("…which turning it off again says", "but on in" in out and "sub: teammates" in out, out)
 time.sleep(3)
 
 # --- sessions on both machines ---
@@ -747,7 +749,7 @@ out = cli("alice", "team")
 check("alice's machine learns it was removed when it reconnects", "not in a team" in out, out)
 
 out = cli("alex", "folder", PRIVATE, "on")
-check("folder <path> on puts it back", "Reason Network is on in" in out and "private" not in open(os.path.join(H["alex"], "config.toml")).read(), out)
+check("folder <path> on puts it back", "Reason Network is on in" in out and '= "off"' not in open(os.path.join(H["alex"], "config.toml")).read(), out)
 
 claude.close()
 cli("alex", "stop")

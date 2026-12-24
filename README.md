@@ -93,6 +93,7 @@ reason-network listen --as terminal                            # replies to what
 reason-network link                                            # the invite line again: Join the Reason Network: <link>
 reason-network setup                                           # which agents are on it, and how messages are handled
 reason-network folder ~/personal off                           # sessions in ~/personal stay off the network (on undoes it)
+reason-network folder / off                                    # share nothing but the folders you turn on (folder ~/work on)
 ```
 
 With the Reason CLI, `reason network who` and `reason network send` work too, and

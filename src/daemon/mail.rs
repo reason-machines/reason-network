@@ -1035,7 +1035,7 @@ impl Daemon {
             if key.is_none()
                 && remembered
                     .as_ref()
-                    .is_none_or(|r| self.cfg.off_in(&r.cwd) && !(self.cfg.all_folders_off && policy == Policy::Hold))
+                    .is_none_or(|r| self.off_remembered(r) && !(self.cfg.all_folders_off && policy == Policy::Hold))
             {
                 return Ok(("refused".into(), format!("no session called {} on {}", msg.to, self.machine)));
             }

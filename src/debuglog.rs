@@ -1206,9 +1206,10 @@ mod tests {
     fn an_id_glued_to_letters_is_still_an_id() {
         let me = iroh::SecretKey::generate().public();
         let known = [(me.to_string(), me.to_z32())];
-        // First 20 hex characters with a digit among them, as all but a vanishing few ids have.
+        // First 20 hex characters with a digit and a letter among them, as all but a vanishing few ids have.
         let first20 = |id: &iroh::EndpointId| {
-            Some(id.to_string()[..20].to_string()).filter(|h| h.bytes().any(|b| b.is_ascii_digit()))
+            Some(id.to_string()[..20].to_string())
+                .filter(|h| h.bytes().any(|b| b.is_ascii_digit()) && h.bytes().any(|b| b.is_ascii_alphabetic()))
         };
         let other = iroh::SecretKey::generate().public();
         if let Some(h) = first20(&other) {

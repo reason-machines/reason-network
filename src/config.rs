@@ -41,8 +41,8 @@ pub struct Config {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub debug_log: bool,
     pub inbound: Inbound,
-    /// Folders whose sessions stay off the network, e.g. `"~/personal" = "off"` (`reason-network folder`). The deepest
-    /// entry that holds a session's folder decides; `off` is the only value so far.
+    /// Folders whose sessions stay off the network, e.g. `"~/personal" = "off"` (`reason-network folder`), and folders
+    /// in those that don't (`"on"`). The deepest entry that holds a session's folder decides.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub folders: BTreeMap<String, String>,
 }
@@ -135,8 +135,7 @@ impl Config {
     /// of earlier releases drop it on reconnect only then.)
     pub fn off_message(&self, cwd: &str) -> String {
         let by_unreadable = self.all_folders_off
-            || folder_rule(&self.folders, &home(), cwd)
-                .is_some_and(|(entry, _)| self.unreadable_folders.iter().any(|f| f == entry));
+            || self.off_entry(cwd).is_some_and(|entry| self.unreadable_folders.iter().any(|f| f == entry));
         match self.warning() {
             Some(warning) if by_unreadable => warning,
             Some(warning) => format!("{OFF_HERE}; {warning}"),
@@ -189,12 +188,12 @@ impl Config {
         if let Some(value) = table.get("folders") {
             if let Some(folders) = value.as_table() {
                 for (folder, value) in folders {
-                    // `on` loads as written, as it does when the rest of the file parses (it is ignored, see
-                    // `rule_holds`). Anything else that isn't `off` may be a misspelled one, so the folder stays off.
+                    // `on` loads as written, as it does when the rest of the file parses. Anything else that isn't
+                    // `off` may be a misspelled one, so the folder stays off.
                     let rule = match value.as_str() {
                         Some(rule @ ("off" | "on")) => rule,
                         _ => {
-                            errors.push(format!("folders.{folder}: expected \"off\""));
+                            errors.push(format!("folders.{folder}: expected \"off\" or \"on\""));
                             cfg.unreadable_folders.push(folder.clone());
                             "off"
                         }
@@ -300,18 +299,24 @@ impl Config {
 
     /// Whether sessions working in `cwd` stay off the network.
     pub fn off_in(&self, cwd: &str) -> bool {
-        if self.all_folders_off {
-            return true;
-        }
-        if self.folders.is_empty() {
-            return false;
-        }
-        let off = |cwd: &str| folder_rule(&self.folders, &home(), cwd).is_some_and(|(_, v)| v == "off");
-        // An agent may report the folder by a path with a link in it (`/var/…` for macOS's `/private/var/…`).
-        off(cwd) || std::fs::canonicalize(cwd).is_ok_and(|real| off(&real.display().to_string()))
+        self.all_folders_off || self.off_entry(cwd).is_some()
     }
 
-    /// `folders` entries this version ignores: a value other than `off`, or not a full path.
+    /// The `folders` entry that keeps `cwd` off, if one does. An agent may report the folder by a path with a link in
+    /// it (`/var/…` for macOS's `/private/var/…`), so where it really is counts too: a link in a folder that is on
+    /// doesn't put on what it leads to.
+    fn off_entry(&self, cwd: &str) -> Option<&str> {
+        if self.folders.is_empty() {
+            return None;
+        }
+        let home = home();
+        off_rule(&self.folders, &home, cwd).or_else(|| {
+            let real = real(Path::new(&expand(cwd, &home))).display().to_string();
+            off_rule(&self.folders, &home, &real)
+        })
+    }
+
+    /// `folders` entries this version ignores: a value other than `off` and `on`, or not a full path.
     pub fn odd_folders(&self) -> Vec<(&String, &String)> {
         self.folders.iter().filter(|(k, v)| !rule_holds(k, v, &home())).collect()
     }
@@ -321,23 +326,35 @@ fn home() -> String {
     paths::user_home().to_string_lossy().into_owned()
 }
 
-/// The `folders` entry that decides for `cwd`: of those that hold it, the deepest. Either path counts as written or by
-/// where its links lead (a folder not yet made included), so a link can't take a session out of an off folder.
-fn folder_rule<'a>(folders: &'a BTreeMap<String, String>, home: &str, cwd: &str) -> Option<(&'a str, &'a str)> {
+/// The `off` entry that decides for `cwd`: of those that hold it, the deepest with no `on` entry inside it that holds
+/// `cwd` too. Either path counts as written or by where its links lead (a folder not yet made included), so a link
+/// can't take a session out of an off folder.
+fn off_rule<'a>(folders: &'a BTreeMap<String, String>, home: &str, cwd: &str) -> Option<&'a str> {
     let at = cwd_forms(cwd, home);
-    folders
-        .iter()
-        .filter(|(k, v)| rule_holds(k, v, home))
-        .filter_map(|(k, v)| {
-            let held = [parts(k, home), entry_parts(k, home)]
-                .into_iter()
-                .filter(|p| at.iter().any(|a| a.starts_with(p)))
-                .map(|p| p.len())
-                .max()?;
-            Some((k, v, held))
-        })
-        .max_by_key(|(_, _, depth)| *depth)
-        .map(|(k, v, _)| (k.as_str(), v.as_str()))
+    let holding = |state: &str| -> Vec<(&'a str, [Vec<String>; 2])> {
+        folders
+            .iter()
+            .filter(|(k, v)| *v == state && rule_holds(k, v, home))
+            .map(|(k, _)| (k.as_str(), entry_forms(k, home)))
+            .filter(|(_, forms)| forms.iter().any(|p| at.iter().any(|a| a.starts_with(p))))
+            .collect()
+    };
+    let on = holding("on");
+    holding("off")
+        .into_iter()
+        .filter(|(_, off)| !on.iter().any(|(_, on)| inside(on, off)))
+        .max_by_key(|(_, forms)| forms.iter().map(Vec::len).max())
+        .map(|(k, _)| k)
+}
+
+/// An entry's folder names, as written and as the folder really is.
+fn entry_forms(folder: &str, home: &str) -> [Vec<String>; 2] {
+    [parts(folder, home), entry_parts(folder, home)]
+}
+
+/// Whether the entry `a` names a folder in `b`'s (not the same one).
+fn inside(a: &[Vec<String>; 2], b: &[Vec<String>; 2]) -> bool {
+    a.iter().any(|a| b.iter().any(|b| a.len() > b.len() && a.starts_with(b)))
 }
 
 /// `cwd`'s folder names as written, with its links followed, and with only the links above each of its folders followed
@@ -358,14 +375,25 @@ fn cwd_forms(cwd: &str, home: &str) -> Vec<Vec<String>> {
 }
 
 fn rule_holds(folder: &str, value: &str, home: &str) -> bool {
-    value == "off" && full(&expand(folder, home))
+    matches!(value, "off" | "on") && full(&expand(folder, home))
 }
 
-/// `~` is the home folder.
+/// `~` is the home folder; `UNC\server\share` is `\\server\share`, as `folder` saved a network folder up to 0.12.18.
 fn expand(path: &str, home: &str) -> String {
-    match path.trim().strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("{home}{rest}"),
-        _ => path.trim().to_string(),
+    let path = path.trim();
+    match (path.strip_prefix('~'), path.strip_prefix(r"UNC\")) {
+        (Some(rest), _) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("{home}{rest}"),
+        (_, Some(share)) => format!(r"\\{share}"),
+        _ => path.to_string(),
+    }
+}
+
+/// A path without the `\\?\` Windows puts before one whose links were followed (`\\?\UNC\server\share` for a network
+/// folder, `\\server\share`).
+fn plain(path: &str) -> String {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) => rest.strip_prefix(r"UNC\").map_or(rest.to_string(), |share| format!(r"\\{share}")),
+        None => path.to_string(),
     }
 }
 
@@ -378,8 +406,7 @@ fn full(path: &str) -> bool {
 
 /// A path's folder names, `~` expanded, either slash, `..` taken back; without case where the file system ignores it.
 fn parts(path: &str, home: &str) -> Vec<String> {
-    let path = expand(path, home);
-    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    let path = plain(&expand(path, home));
     let mut out: Vec<String> = Vec::new();
     for p in path.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".") {
         if p == ".." {
@@ -400,12 +427,16 @@ fn entry_parts(folder: &str, home: &str) -> Vec<String> {
     parts(&real(Path::new(&path)).display().to_string(), home)
 }
 
-/// Sets `folder`'s entry in the config file, keeping the rest of the file as it is: `off`, or none (`on`). Returns the
-/// entry's name (`~/personal`), and whether that changes which sessions are off.
+/// Sets `folder`'s entry in the config file, keeping the rest of the file as it is: `off`, or for `on` none, unless a
+/// folder it is in is off. Returns the entry's name (`~/personal`), and whether that changes the file's entry for it.
 pub fn set_folder(folder: &str, off: bool) -> Result<(String, bool)> {
     let home = home();
-    let path = real(&std::path::absolute(expand(folder, &home))?).display().to_string();
-    let name = util::tilde(path.strip_prefix(r"\\?\").unwrap_or(&path));
+    // `/` is every folder, on Windows too, where it would come back as one drive.
+    let path = match folder.trim() {
+        "/" => "/".to_string(),
+        _ => real(&std::path::absolute(expand(folder, &home))?).display().to_string(),
+    };
+    let name = util::tilde(&plain(&path));
     let file = paths::config();
     let text = match std::fs::read_to_string(&file) {
         Ok(s) => s,
@@ -419,12 +450,16 @@ pub fn set_folder(folder: &str, off: bool) -> Result<(String, bool)> {
     // The same folder, however it was written.
     let same: Vec<String> =
         table.iter().map(|(k, _)| k.to_string()).filter(|k| entry_parts(k, &home) == parts(&name, &home)).collect();
-    let was_off = same.iter().any(|k| table.get(k).and_then(|v| v.as_str()) == Some("off"));
+    let had = |state: &str| same.iter().any(|k| table.get(k).and_then(|v| v.as_str()) == Some(state));
+    let (was_off, was_on) = (had("off"), had("on"));
     for k in &same {
         table.remove(k);
     }
-    if off {
-        table.insert(&name, toml_edit::value("off"));
+    let rest: BTreeMap<String, String> =
+        table.iter().map(|(k, v)| (k.to_string(), v.as_str().unwrap_or("off").to_string())).collect();
+    let on = !off && off_rule(&rest, &home, &name).is_some();
+    if off || on {
+        table.insert(&name, toml_edit::value(if off { "off" } else { "on" }));
     }
     if table.is_empty() {
         doc.remove("folders");
@@ -433,7 +468,7 @@ pub fn set_folder(folder: &str, off: bool) -> Result<(String, bool)> {
         paths::ensure_home()?;
         util::write_atomic(&file, doc.to_string())?;
     }
-    Ok((name, was_off != off))
+    Ok((name, (was_off, was_on) != (off, on)))
 }
 
 /// `path` as agents report their folder, links followed (on macOS, /tmp is /private/tmp), even before it exists.
@@ -456,11 +491,17 @@ fn real(path: &Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
-/// The entry that keeps `folder` off when it has none of its own (`~/personal` for `~/personal/notes`).
+/// The entry that still keeps `folder` off.
 pub fn off_by(folder: &str) -> Option<String> {
-    let cfg = Config::load();
-    let (k, v) = folder_rule(&cfg.folders, &home(), folder)?;
-    (v == "off").then(|| k.to_string())
+    Config::load().off_entry(folder).map(str::to_string)
+}
+
+/// The entries that are on inside `folder`.
+pub fn on_inside(folder: &str) -> Vec<String> {
+    let (cfg, home) = (Config::load(), home());
+    let folder = entry_forms(folder, &home);
+    let on = cfg.folders.iter().filter(|(k, v)| *v == "on" && rule_holds(k, v, &home));
+    on.filter(|(k, _)| inside(&entry_forms(k, &home), &folder)).map(|(k, _)| k.clone()).collect()
 }
 
 #[cfg(test)]
@@ -574,20 +615,19 @@ mod tests {
 
     #[test]
     fn a_file_that_parses_loads_as_written() {
-        // `on` isn't a value yet: the folder is ignored (`doctor` lists it), not read as unreadable and kept off.
-        let cfg = Config::read_private("[folders]\n\"/work\" = \"on\"\n");
+        let cfg = Config::read_private("[folders]\n\"/work\" = \"on\"\n\"/other\" = \"work\"\n");
         assert!(cfg.warning().is_none() && cfg.lan);
-        assert!(!cfg.off_in("/work/api"));
-        assert_eq!(cfg.odd_folders().len(), 1);
+        assert!(!cfg.off_in("/work/api") && !cfg.off_in("/other"));
+        // Another value is ignored (`doctor` lists it), not read as unreadable and kept off.
+        assert_eq!(cfg.odd_folders(), [(&"/other".to_string(), &"work".to_string())]);
     }
 
     #[test]
     fn a_folder_value_that_reads_is_kept_when_another_setting_does_not() {
-        // The same `on`, with a `port` that can't be read: the folder is still ignored, not turned off.
-        let cfg = Config::read_private("port = \"41641\"\n[folders]\n\"/work\" = \"on\"\n");
+        // An `on`, with a `port` that can't be read: still on, and what is off around it still off.
+        let cfg = Config::read_private("port = \"41641\"\n[folders]\n\"/\" = \"off\"\n\"/work\" = \"on\"\n");
         assert!(cfg.warning().is_some_and(|w| w.contains("port") && !w.contains("folders")));
-        assert!(!cfg.off_in("/work/api"));
-        assert_eq!(cfg.odd_folders().len(), 1);
+        assert!(!cfg.off_in("/work/api") && cfg.off_in("/other"));
         // What may be a misspelled `off` keeps the folder off, and the warning names it.
         let cfg = Config::read_private("port = \"41641\"\n[folders]\n\"/work\" = \"OFF\"\n");
         assert!(cfg.off_in("/work/api"));
@@ -729,7 +769,7 @@ bob = false
     #[test]
     fn the_deepest_folder_that_holds_a_session_decides() {
         let f = folders(&[("~/work", "off"), ("/Users/alex/work/oss", "off"), ("/srv", "off")]);
-        let rule = |cwd: &str| folder_rule(&f, "/Users/alex", cwd).map(|(k, _)| k);
+        let rule = |cwd: &str| off_rule(&f, "/Users/alex", cwd);
         assert_eq!(rule("/Users/alex/work/oss/engine"), Some("/Users/alex/work/oss"));
         assert_eq!(rule("/Users/alex/work/api/"), Some("~/work"));
         assert_eq!(rule("/Users/alex/work"), Some("~/work"));
@@ -744,29 +784,102 @@ bob = false
     fn home_and_windows_paths() {
         let home = r"C:\Users\alex";
         let f = folders(&[("~/Personal", "off"), (r"D:\scratch", "off")]);
-        let off = |cwd: &str| folder_rule(&f, home, cwd).is_some();
+        let off = |cwd: &str| off_rule(&f, home, cwd).is_some();
         assert!(off(r"C:\Users\alex\Personal\taxes"));
         assert!(off("C:/Users/alex/Personal"));
         assert!(off(r"\\?\C:\Users\alex\Personal"));
         assert!(off(r"D:\scratch\x") && !off(r"D:\scratchpad") && !off(r"C:\Users\alex"));
+        // A network folder, as the command saves it now and as it did up to 0.12.18, however a session's is written.
+        assert_eq!(plain(r"\\?\UNC\nas\team\private"), r"\\nas\team\private");
+        for entry in [r"\\nas\team\private", r"UNC\nas\team\private"] {
+            let f = folders(&[(entry, "off")]);
+            for cwd in [r"\\nas\team\private\x", r"\\?\UNC\nas\team\private\x"] {
+                assert_eq!(off_rule(&f, home, cwd), Some(entry), "{cwd}");
+            }
+            assert_eq!(off_rule(&f, home, r"\\nas\team\api"), None);
+        }
         // `~` alone is the home folder; `~alex` is no one's.
         let f = folders(&[("~", "off"), ("~alex", "off")]);
-        assert!(folder_rule(&f, "/h/alex", "/h/alex/x").is_some());
-        assert!(folder_rule(&f, "/h/alex", "/h/bob").is_none());
+        assert!(off_rule(&f, "/h/alex", "/h/alex/x").is_some());
+        assert!(off_rule(&f, "/h/alex", "/h/bob").is_none());
     }
 
     #[test]
-    fn only_off_counts_and_the_rest_is_ignored() {
+    fn a_value_that_is_not_known_is_ignored() {
         let f = folders(&[("~/work", "off"), ("~/work/team", "work"), ("relative", "off")]);
         let cfg = Config { folders: f.clone(), ..Config::default() };
         // `work` (a network to come) isn't understood yet: the folder above it decides.
-        assert_eq!(folder_rule(&f, "/h/alex", "/h/alex/work/team/x"), Some(("~/work", "off")));
-        assert!(folder_rule(&f, "/h/alex", "/relative").is_none());
+        assert_eq!(off_rule(&f, "/h/alex", "/h/alex/work/team/x"), Some("~/work"));
+        assert!(off_rule(&f, "/h/alex", "/relative").is_none());
         assert_eq!(cfg.odd_folders().len(), 2);
         // No entries: nothing is off.
         assert!(!Config::default().off_in("/h/alex/work"));
         let parsed: Config = toml::from_str("[folders]\n\"~/personal\" = \"off\"\n").unwrap();
         assert!(parsed.off_in(&format!("{}/personal/x", home())));
+    }
+
+    #[test]
+    fn with_everything_off_only_the_folders_turned_on_are_on() {
+        let f = folders(&[("/", "off"), ("~/work", "on"), ("~/work/secret", "off"), ("~/work/secret/demo", "on")]);
+        let rule = |cwd: &str| off_rule(&f, "/h/alex", cwd);
+        assert_eq!(rule("/h/alex/work"), None);
+        assert_eq!(rule("/h/alex/work/api"), None);
+        assert_eq!(rule("/h/alex/work/secret/x"), Some("~/work/secret"));
+        assert_eq!(rule("/h/alex/work/secret/demo/x"), None);
+        // Anything else is off, a folder made later and one that isn't known (`/`) included.
+        for cwd in ["/h/alex", "/h/alex/workshop", "/h/alex/new", "/srv", "/", ""] {
+            assert_eq!(rule(cwd), Some("/"), "{cwd}");
+        }
+        // Every drive, on Windows.
+        assert_eq!(off_rule(&f, r"C:\Users\alex", r"D:\scratch"), Some("/"));
+        assert_eq!(off_rule(&f, r"C:\Users\alex", r"C:\Users\alex\work\api"), None);
+        // One folder both on and off (written two ways) is off.
+        let f = folders(&[("~/work", "on"), ("/h/alex/work", "off")]);
+        assert_eq!(off_rule(&f, "/h/alex", "/h/alex/work/api"), Some("/h/alex/work"));
+    }
+
+    #[test]
+    fn turning_a_folder_on_writes_an_entry_only_inside_one_that_is_off() {
+        with_config_file("turning_a_folder_on_writes_an_entry_only_inside_one_that_is_off", "# mine\n", |dir| {
+            let dir = real(dir).join("made-later");
+            let (work, secret) =
+                (dir.join("work").display().to_string(), dir.join("work/secret").display().to_string());
+            let text = || std::fs::read_to_string(crate::paths::config()).unwrap();
+            // Nothing is off: nothing to write.
+            assert!(!set_folder(&work, false).unwrap().1);
+            assert_eq!(text(), "# mine\n");
+            assert_eq!(set_folder("/", true).unwrap(), ("/".into(), true));
+            assert!(Config::load().off_in(&work) && on_inside("/").is_empty());
+            let (name, changed) = set_folder(&work, false).unwrap();
+            assert!(changed && !set_folder(&work, false).unwrap().1, "the second time nothing changes");
+            assert!(!Config::load().off_in(&secret) && Config::load().off_in(&dir.display().to_string()));
+            assert_eq!((off_by(&name), on_inside("/")), (None, vec![name.clone()]));
+            assert!(set_folder(&secret, true).unwrap().1);
+            assert!(Config::load().off_in(&secret) && !Config::load().off_in(&work));
+            // Off again: its entry says so, and `/` on takes the rest back.
+            assert!(set_folder(&work, true).unwrap().1);
+            assert!(Config::load().off_in(&work) && on_inside("/").is_empty());
+            assert_eq!(set_folder("/", false).unwrap(), ("/".into(), true));
+            assert!(Config::load().off_in(&work) && !Config::load().off_in(&dir.display().to_string()));
+            assert!(text().contains("# mine\n") && Config::load().odd_folders().is_empty());
+        });
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn turning_a_network_folder_off_keeps_its_sessions_off() {
+        with_config_file("turning_a_network_folder_off_keeps_its_sessions_off", "", |dir| {
+            // The same folder over this computer's own share of the drive, as far as the user may read that.
+            let local = plain(&dir.canonicalize().unwrap().display().to_string());
+            let share = format!(r"\\localhost\{}", local.replacen(':', "$", 1));
+            if !Path::new(&share).exists() {
+                assert!(std::env::var_os("CI").is_none(), "{share} can be read on GitHub's computers");
+                return eprintln!("skipped: {share} can't be read");
+            }
+            let (name, changed) = set_folder(&share, true).unwrap();
+            assert!(changed && name.starts_with(r"\\"), "{name}");
+            assert!(Config::load().off_in(&format!(r"{share}\x")) && Config::load().odd_folders().is_empty());
+        });
     }
 
     #[test]
@@ -844,6 +957,26 @@ bob = false
         let cfg = Config { folders: folders(&[(&entry, "off")]), ..Config::default() };
         assert!(cfg.off_in(&d.join("outer").join("personal").join("link").join("work").display().to_string()));
         assert!(!cfg.off_in(&d.join("outer").join("x").display().to_string()));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_does_not_put_on_a_folder_that_is_off() {
+        let d = temp();
+        let (x, personal) = (d.join("x"), d.join("real").join("personal"));
+        std::os::unix::fs::symlink(&personal, x.join("link")).unwrap();
+        std::os::unix::fs::symlink(&x, personal.join("link")).unwrap();
+        let s = |p: &Path| p.display().to_string();
+        // Only `x` is on: a link in it leads out of it, also to a folder not yet made.
+        let cfg = Config { folders: folders(&[("/", "off"), (&s(&x), "on")]), ..Config::default() };
+        assert!(!cfg.off_in(&s(&x.join("work"))) && !cfg.off_in(&s(&real(&x).join("work"))));
+        assert!(cfg.off_in(&s(&x.join("link"))) && cfg.off_in(&s(&x.join("link").join("new").join("deeper"))));
+        // A link that leads into it is it, unless the folder the link is in was turned off itself.
+        assert!(!cfg.off_in(&s(&personal.join("link").join("work"))));
+        let entries = [("/", "off"), (&s(&x) as &str, "on"), (&s(&personal), "off")];
+        let cfg = Config { folders: folders(&entries), ..Config::default() };
+        assert!(cfg.off_in(&s(&personal.join("link").join("work"))) && !cfg.off_in(&s(&x.join("work"))));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

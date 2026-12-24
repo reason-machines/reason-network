@@ -1697,12 +1697,16 @@ pub async fn doctor() -> Result<()> {
     if let Some(warning) = cfg.warning() {
         println!("! {warning}");
     }
-    let (odd, off): (Vec<_>, Vec<_>) = cfg.folders.iter().partition(|e| cfg.odd_folders().contains(e));
-    if !off.is_empty() {
-        println!("- Reason Network is off in {}", off.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", "));
+    let (odd, set): (Vec<_>, Vec<_>) = cfg.folders.iter().partition(|e| cfg.odd_folders().contains(e));
+    let names = |state: &str| set.iter().filter(|(_, v)| *v == state).map(|(k, _)| k.as_str()).collect::<Vec<_>>();
+    if !names("off").is_empty() {
+        println!("- Reason Network is off in {}", names("off").join(", "));
+        if !names("on").is_empty() {
+            println!("  and on in {}", names("on").join(", "));
+        }
     }
     for (k, v) in odd {
-        let why = if v == "off" { "not a full path" } else { "\"off\" is the only setting so far" };
+        let why = if v == "off" { "not a full path" } else { "it can be \"off\" or \"on\"" };
         println!("  ! folders: \"{k}\" = \"{v}\" is ignored: {why}");
     }
     let svc = service_installed();
