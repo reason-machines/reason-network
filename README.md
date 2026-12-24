@@ -71,11 +71,12 @@ Step-by-step guides:
   agent handoff. Reuse `idempotency_key` for a retry of the same `send_message`; receipts are kept seven days.
 - **ZCode Desktop too.** `setup` adds the MCP server to `~/.zcode/cli/config.json` (or `~/.agents/mcp.json` while
   ZCode reads that instead); reload MCP once, and it sees messages when it checks its inbox.
-- **Small text files go along.** A message can carry up to 10 text files (markdown, code, JSON, logs, config; 256 KB
-  each, 512 KB in all); agents send them from their own folder, never hidden files. The recipient's engine saves copies
+- **Small files go along.** A message can carry up to 10 files: text (markdown, code, JSON, logs, config; 256 KB
+  each, 512 KB in all) and PNG or JPEG images (1 MB each, 1.5 MB in all); agents send them from their own folder, never hidden files. The recipient's engine saves copies
   under `~/.reason/network/inbox`, never executable and never opened for you, and the message says where they are.
 - **Your sign-off, even when you're away from your agent.** When a teammate's agent asks yours for something only you
-  can OK, your agent asks you with a pop-up (`ask_user`): Approve or Deny, with a note. The answer goes straight back
+  can OK, your agent asks you with a pop-up (`ask_user`): Yes or No, with a note, or a reply box for an open question,
+  with the images they sent. The answer goes straight back
   to your agent as yours, not as a message anyone could send. With `notify`, a message also pops up on the person's
   screen as a heads-up. (On macOS notifications come from Script Editor: allow them once in System Settings.)
 - **A menu bar icon** on macOS shows who's online and what they're doing.
