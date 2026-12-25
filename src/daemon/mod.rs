@@ -65,6 +65,7 @@ pub async fn run(service: bool) -> Result<()> {
         }
     }
     log(&format!("listening on {} as {}@{}", paths::socket().display(), daemon.person, daemon.machine));
+    daemon.tell_removed();
     if daemon.team_state().is_some()
         && let Err(e) = daemon.start_net().await
     {

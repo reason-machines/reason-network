@@ -31,18 +31,29 @@ impl Daemon {
         if shown.contains_key(&person) {
             return (false, format!("not popped up: {} had one from {person} a moment ago", self.machine));
         }
-        let Some(mut cmd) = command(&title, &util::one_line(&msg.body, 200)) else {
+        let Some(cmd) = command(&title, &util::one_line(&msg.body, 200)) else {
             return (false, format!("not popped up: {} has no desktop to show it on", self.machine));
         };
         shown.insert(person, Instant::now());
-        std::thread::spawn(move || {
-            match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output() {
-                Ok(o) if o.status.success() => {}
-                Ok(o) => log(&format!("notification failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
-                Err(e) => log(&format!("notification failed: {e}")),
-            }
-        });
+        std::thread::spawn(move || show(cmd));
         (true, format!("popped up for {} ({})", self.person, self.machine))
+    }
+}
+
+/// Tells this machine's person `body`, from Reason Network itself, where there is a desktop.
+pub(super) fn tell(body: String) {
+    std::thread::spawn(move || {
+        if let Some(cmd) = command("Reason Network", &body) {
+            show(cmd);
+        }
+    });
+}
+
+fn show(mut cmd: Command) {
+    match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => log(&format!("notification failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => log(&format!("notification failed: {e}")),
     }
 }
 
