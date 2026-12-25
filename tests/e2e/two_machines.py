@@ -324,7 +324,12 @@ for _ in range(30):
 _, out = run(lena, "team")
 check("the joined machine connects to the founder's", re.search(r"lou\s+pad\s+(direct|relay)", out) is not None and CUT in out and LONG not in out, out)
 run(lena, "listen", "--as", "notes", "--wait", "0")
-_, out = run(lou, "send", "lena/notes", "hello across a team with a long name")
+# The other machine hears of a session that just registered a moment later; until then a send to it is refused.
+for _ in range(50):
+    _, out = run(lou, "send", "lena/notes", "hello across a team with a long name")
+    if "no session called 'lena/notes'" not in out:
+        break
+    time.sleep(0.1)
 _, out = run(lena, "listen", "--as", "notes", "--wait", "30")
 check("…and a message reaches it", "hello across a team with a long name" in out, out)
 for e in (lena, lou):
