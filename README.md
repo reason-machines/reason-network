@@ -156,6 +156,9 @@ python3 tests/e2e/hooks.py && python3 tests/e2e/codex_busy.py && python3 tests/e
 python3 tests/e2e/tray_memory.py --output /tmp/tray-memory.json  # macOS desktop; keep the test menu closed
 ```
 
+`python3 tests/incoming_check/run.py` scores the prompt for checking incoming messages against made-up ones. It uses your
+own Claude plan, so CI doesn't run it. Nothing in the app uses the prompt yet.
+
 The tray memory check uses synthetic local data and writes its measurements to JSON. Separately open a test submenu,
 close it, and reopen it after several updates to verify that the menu still works; see the script's instructions.
 
