@@ -494,6 +494,13 @@ check("…and only that one arrived", "broadcast from alex" in out and "a script
 for to in ("alex/*", "*@laptop"):
     out = codex.tool("send_message", {"to": to, "message": "an agent's broadcast (e2e test, ignore)"}, meta)
     check(f"an agent can't send to a group ({to})", "agents message one session, not a group" in out and "→" not in out, out)
+# Work can need many messages in a short time: every one arrives, and the sender is told how many it was.
+outs = [codex.tool("send_message", {"to": "alex/terminal", "message": f"burst {i} (e2e test, ignore)"}, meta) for i in range(1, 15)]
+check("a burst to a teammate's session is never refused", all("→ alex/terminal@laptop" in o and "refused" not in o for o in outs), outs[-1])
+check("…and its sender is told how many it sent", "You've sent that session" in outs[-1], outs[-1])
+time.sleep(1)
+out = cli("alex", "listen", "--as", "terminal", "--wait", "5")
+check("…and all of it arrives", all(f"burst {i} (e2e" in out for i in range(1, 15)), out)
 out = cli("alex", "send", "nobody", "x")
 check("unknown name fails helpfully", "no session called 'nobody'" in out, out)
 

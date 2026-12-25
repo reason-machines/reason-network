@@ -174,7 +174,7 @@ struct Inner {
     in_flight: HashMap<String, Instant>,
     /// Sessions waiting in `check_inbox` right now (they get new mail there instead of a push).
     polling: HashMap<String, usize>,
-    /// Recent agent-to-agent message times per (from, to), for the loop guard.
+    /// When this machine's agents sent each other session a message lately, per (from, to) (see `count_pair`).
     pairs: HashMap<(String, String), VecDeque<Instant>>,
     /// When the inbox folder was last swept of files no longer kept (ms).
     swept: i64,
