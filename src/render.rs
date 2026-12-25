@@ -47,19 +47,8 @@ pub fn directory(d: &Directory, agent: bool, paint: Paint) -> String {
     );
     let _ = writeln!(out, "{team} {}", paint.on(DIM, &format!("· you are {} on {}", d.person, d.machine)));
 
-    let cells: Vec<[String; 4]> = d
-        .sessions
-        .iter()
-        .map(|s| {
-            let age = s.since.map(|t| util::ago(t, now));
-            let status = match (s.status.as_str(), age) {
-                ("live", Some(a)) => format!("up {a}"),
-                (st, Some(a)) => format!("{st} {a}"),
-                (st, None) => st.to_string(),
-            };
-            [s.name.clone(), s.agent.clone(), status, place(s)]
-        })
-        .collect();
+    let cells: Vec<[String; 4]> =
+        d.sessions.iter().map(|s| [s.name.clone(), s.agent.clone(), status(s, now), place(s)]).collect();
     let mut width = [0; 4];
     for (_, row) in cells.iter().enumerate().filter(|(i, _)| !agent || d.sessions[*i].tier != Tier::None) {
         for (w, c) in width.iter_mut().zip(row) {
@@ -449,6 +438,15 @@ fn spells_reason(word: &[char]) -> bool {
         }
     }
     false
+}
+
+/// What it is doing and for how long: `busy 2m`, `idle 3h`, `up 5m` (running, activity unknown).
+pub fn status(s: &SessionInfo, now: i64) -> String {
+    match (s.status.as_str(), s.since.map(|t| util::ago(t, now))) {
+        ("live", Some(a)) => format!("up {a}"),
+        (st, Some(a)) => format!("{st} {a}"),
+        (st, None) => st.to_string(),
+    }
 }
 
 /// Where a session works: `repo@branch`, else its directory, shortened to the last two components.
