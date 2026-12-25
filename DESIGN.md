@@ -574,16 +574,18 @@ Or paste the invite line into any agent.
 | `reason` | `false` | list your live Reason sessions (set by `reason-network setup`) |
 | `debug_log` | `false` | write the networking library's events to `debug.log`, on this computer only (read when the daemon starts) |
 | `inbound` | accept | see above |
-| `folders` | none | folders whose sessions are never shared, e.g. `"~/personal" = "off"` (`reason-network folder <path> off`, `on` undoes it) |
+| `folders` | none | folders whose sessions are never shared, e.g. `"~/personal" = "off"` (`reason-network folder <path> off`, `on` undoes it); `"on"` puts back one inside a folder that is off, so `"/" = "off"` and `"~/work" = "on"` share only `~/work` |
 
 A session in a folder that is off (by its own folder or any other its agent names, links followed) never registers:
 its tools say its user turned Reason Network off for the folder, its hooks print nothing, and its agent sends no files
-from there. The person's own terminal isn't held to it (an agent's shell is). Agents that share one MCP process across
+from there. The person's own terminal isn't held to it (an agent's shell is). With `/` off, a
+session whose folder isn't known is off too. Releases up to 0.12.18 ignore `on`: there the folder stays off. Agents that share one MCP process across
 sessions (Cursor, opencode, Codex's app-server) don't tell it which folder a call comes from: the session's hooks mark
 it off by its id, and while one of them is mid-turn (until its turn ends, at most 10 minutes after its last prompt or
 tool call), every call of that agent that names no session, from folders that are on too, is refused with "try again
 in a few minutes", never handed another session's identity. Known limit: a session of such an agent whose hooks don't
-run (Codex before `/hooks` trusts them) is judged by the MCP process's folder.
+run (Codex before `/hooks` trusts them) is judged by the MCP process's folder; and one whose MCP process works in a
+folder that is off (`/`, the home folder) has no tools, though the session's own folder is on.
 
 ## Troubleshooting
 

@@ -260,7 +260,8 @@ enum Cmd {
     },
     /// Use your own iroh relay for the team, so its machines never contact n0 (or `default` for Reason's relays)
     Relay { url: String },
-    /// Keep the agent sessions in a folder (and the folders in it) off the network, or put them back on
+    /// Keep the agent sessions in a folder (and the folders in it) off the network, or put them back on. `/` is every
+    /// folder: with it off, only the ones you turn on are shared
     Folder {
         path: String,
         #[arg(value_parser = ["off", "on"])]
@@ -696,9 +697,17 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 let _ = Link::new(None).call::<TeamInfo>(Request::Team).await;
             }
             if off {
+                let place = if name == "/" { "every folder" } else { &name };
+                let but = match config::on_inside(&name) {
+                    on if on.is_empty() => String::new(),
+                    on => format!(", but on in {}", on.join(", ")),
+                };
                 println!(
-                    "Reason Network is off in {name}: teammates don't see its sessions and can't message them. `{CLI} folder {name} on` undoes it."
+                    "Reason Network is off in {place}{but}: teammates don't see its sessions and can't message them. `{CLI} folder {name} on` undoes it."
                 );
+                if name == "/" {
+                    println!("`{CLI} folder <path> on` shares the sessions in one folder.");
+                }
             } else if let Some(by) = config::off_by(&name) {
                 println!("{name} is still off: it is in {by}.");
             } else {

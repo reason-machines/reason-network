@@ -309,7 +309,7 @@ impl Daemon {
 
     /// Claude Code sessions outside the folders that are off.
     fn shared(&self, mut claude: Vec<ClaudeSession>) -> Vec<ClaudeSession> {
-        claude.retain(|c| !c.cwd.as_deref().is_some_and(|d| self.cfg.off_in(d)));
+        claude.retain(|c| !self.cfg.off_in(c.cwd.as_deref().unwrap_or("/")));
         claude
     }
 
@@ -318,7 +318,11 @@ impl Daemon {
         let live: HashSet<&str> =
             g.live.values().flat_map(|l| std::iter::once(l.name.as_str()).chain(l.former.as_deref())).collect();
         let mut known = g.store.sessions().unwrap_or_default();
-        known.retain(|r| !live.contains(r.name.as_str()) && !self.cfg.off_in(&r.cwd));
+        known.retain(|r| !live.contains(r.name.as_str()) && !self.off_remembered(r));
+        // The terminal, last used in a folder that is off now: it goes by no folder, as when it is back.
+        for r in known.iter_mut().filter(|r| self.cfg.off_in(&r.cwd)) {
+            (r.cwd, r.repo, r.branch) = ("/".into(), None, None);
+        }
         known
     }
 
@@ -1380,6 +1384,49 @@ mod tests {
         let free = free.lock().unwrap();
         assert!(free.len() > 2 && free.iter().all(|free| *free), "{free:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_every_folder_off_only_what_is_known_to_be_in_one_that_is_on_is_shown() {
+        let cfg = crate::config::Config {
+            folders: [("/".to_string(), "off".to_string()), ("/work/api".to_string(), "on".to_string())].into(),
+            share_unmanaged: true,
+            ..Default::default()
+        };
+        let d = super::super::test_daemon(cfg);
+        // Remembered: the person's terminal, last used in a folder that is off now, and an agent's session at `/`.
+        for (key, name, cwd) in [
+            (super::super::sessions::TERMINAL, "terminal", "/work/private"),
+            ("codex:1", "codex", "/"),
+            ("codex:2", "api-codex", "/work/api"),
+        ] {
+            let r = Remembered {
+                name: name.into(),
+                key: key.into(),
+                agent: key.split(':').next().unwrap().into(),
+                cwd: cwd.into(),
+                repo: Some("acme/repo".into()),
+                branch: Some("main".into()),
+                doing: None,
+                tier: Tier::Pull,
+                last_seen: util::now_ms(),
+                attached: true,
+                mailbox: key == super::super::sessions::TERMINAL,
+            };
+            d.inner.lock().unwrap().store.upsert_session(&r, &d.person).unwrap();
+        }
+        let g = d.inner.lock().unwrap();
+        let mut names: Vec<String> = d.candidates(&g, &HashMap::new()).into_iter().map(|c| c.name).collect();
+        names.sort();
+        assert_eq!(names, ["api-codex", "terminal"]);
+        // Nor is it said, here, where the terminal was.
+        let terminal = d.remembered(&g).into_iter().find(|r| r.name == "terminal").unwrap();
+        assert_eq!((terminal.cwd.as_str(), terminal.repo, terminal.branch), ("/", None, None));
+        // Claude Code's own list may not say where a session works.
+        let claude = |v: serde_json::Value| -> ClaudeSession { serde_json::from_value(v).unwrap() };
+        let list =
+            vec![claude(serde_json::json!({ "pid": 1 })), claude(serde_json::json!({ "pid": 2, "cwd": "/work/api" }))];
+        assert_eq!(d.shared(list).iter().map(|c| c.pid).collect::<Vec<_>>(), [2]);
     }
 
     #[test]

@@ -57,6 +57,18 @@ impl Daemon {
         }
     }
 
+    /// Whether the session `key` in `cwd` stays off the network. The person's own terminal goes by no folder (`/`) in one
+    /// that is off, and that isn't held to `/` being off: only a config file that can't be read stops it.
+    pub(super) fn off(&self, key: &str, cwd: &str) -> bool {
+        if key == TERMINAL && cwd == "/" { self.cfg.all_folders_off } else { self.cfg.off_in(cwd) }
+    }
+
+    /// Whether a session gone for now stays off the network. The terminal, wherever it was last used, can still get an
+    /// answer: it goes by no folder when it is back.
+    pub(super) fn off_remembered(&self, r: &Remembered) -> bool {
+        self.off(&r.key, if r.key == TERMINAL { "/" } else { &r.cwd })
+    }
+
     /// Registers (or refreshes) a session. Returns its mail that is waiting, for the caller to deliver.
     pub(super) fn register(self: &Arc<Self>, conn: Option<u64>, reg: SessionReg, git: GitInfo) -> Result<Registered> {
         let (registered, pending) = self.register_quiet(conn, reg, git)?;
@@ -86,7 +98,7 @@ impl Daemon {
         others: Elsewhere,
     ) -> Result<(Registered, (String, Vec<Message>))> {
         // Every session comes in here: one in a folder that is off never does.
-        if self.cfg.off_in(&reg.cwd) {
+        if self.off(&reg.key, &reg.cwd) {
             bail!(OFF_HERE);
         }
         let now = util::now_ms();
@@ -497,7 +509,7 @@ impl Daemon {
         let now = util::now_ms();
         let mut native_dirs: Vec<String> = cwd.iter().chain(&dirs).cloned().collect();
         // In a folder that is off, by any folder the agent names: never a session here, only noted as off.
-        if cwd.iter().chain(&dirs).any(|d| self.cfg.off_in(d)) {
+        if cwd.iter().chain(&dirs).any(|d| self.off(&key, d)) {
             let mut g = self.inner.lock().unwrap();
             if agent == "antigravity" {
                 g.store.remember_native_app(&key, None, &[])?;
@@ -2596,6 +2608,39 @@ mod tests {
         let g = d.inner.lock().unwrap();
         assert_eq!(g.live.keys().collect::<Vec<_>>(), ["codex:2"]);
         assert!(g.store.session_by_key("codex:1").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn with_every_folder_off_the_persons_terminal_still_works_and_a_session_with_no_folder_is_off() {
+        let folders = [("/".to_string(), "off".to_string()), ("/work/api".to_string(), "on".to_string())];
+        let d = Arc::new(super::super::test_daemon(crate::config::Config {
+            folders: folders.into(),
+            ..Default::default()
+        }));
+        let call = |agent: &str, id: &str, cwd: Option<&str>| HookCall {
+            through_reason: Some(false),
+            agent: agent.into(),
+            event: "start".into(),
+            session_id: id.into(),
+            cwd: cwd.map(str::to_string),
+            pid: None,
+            mail: false,
+            transcript: None,
+            doing: None,
+            name: (agent == "cli").then(|| id.to_string()),
+            dirs: Vec::new(),
+            keep: agent == "cli",
+            codex_home: None,
+        };
+        assert!(d.hook(call("cli", "terminal", Some("/"))).await.unwrap().address.is_some());
+        assert!(d.hook(call("codex", "on", Some("/work/api/src"))).await.unwrap().address.is_some());
+        // Not known where, at `/` itself, or a mailbox that isn't the terminal's.
+        for off in [call("codex", "a", None), call("codex", "b", Some("/")), call("cli", "reviews", Some("/"))] {
+            assert_eq!(d.hook(off).await.unwrap_err().to_string(), OFF_HERE);
+        }
+        let mut live: Vec<String> = d.inner.lock().unwrap().live.keys().cloned().collect();
+        live.sort();
+        assert_eq!(live, ["cli:terminal", "codex:on"]);
     }
 
     #[test]
