@@ -261,8 +261,8 @@ pub fn quoted(words: &str, max: usize) -> Option<String> {
 pub fn send_result(r: &SendResult) -> String {
     let mut out = String::new();
     for rc in &r.recipients {
-        // Room for another machine's note (300 characters), its quotes and its name.
-        let _ = writeln!(out, "→ {}: {}", rc.address, util::one_line(&rc.note, 400));
+        // Room for another machine's note (300 characters), its quotes and its name, and then the burst notice.
+        let _ = writeln!(out, "→ {}: {}", rc.address, util::one_line(&rc.note, 600));
     }
     if let [id] = r.ids.as_slice() {
         let _ = writeln!(out, "message id {id}");

@@ -29,8 +29,11 @@ use ulid::Ulid;
 const MAX_BODY: usize = 64 * 1024;
 /// Messages per minute accepted from one teammate's machine; more are deferred, not dropped.
 const RATE_LIMIT: usize = 60;
-/// Agent-to-agent messages allowed between one pair in `LOOP_WINDOW`; past that it is probably a loop.
-const LOOP_LIMIT: usize = 12;
+/// From this many messages from one agent session to another in `LOOP_WINDOW` on, each send tells the sender so. It goes
+/// out all the same: work can need that many.
+const BURST_NOTICE: usize = 12;
+/// More than this in `LOOP_WINDOW` is no work any more but a loop, and refused.
+const LOOP_LIMIT: usize = 100;
 const LOOP_WINDOW: Duration = Duration::from_secs(600);
 /// A push or hook not confirmed within this long is shown through the inbox and hooks again.
 const IN_FLIGHT_TTL: Duration = Duration::from_secs(90);
@@ -73,23 +76,37 @@ impl Inner {
         Some((thread.to_string(), self.store.codex_home(&r.key).ok().flatten()))
     }
 
-    /// Records an agent-to-agent message; false if this pair has been talking suspiciously much.
-    fn loop_ok(&mut self, from: &str, to: &str) -> bool {
+    /// Counts an agent-to-agent message this machine sends. Returns how many the pair is at in `LOOP_WINDOW` with it, or
+    /// `None` (and it isn't counted) past `LOOP_LIMIT`. Not where a teammate's machine takes one: what waited here while
+    /// that was offline gets there all at once.
+    fn count_pair(&mut self, from: &str, to: &str, now: Instant) -> Option<usize> {
         // A person typing in a terminal (`<person>/terminal`) isn't an agent loop (as before, when such messages came
         // from the person).
         if from.ends_with("/terminal") {
-            return true;
+            return Some(0);
         }
         let q = self.pairs.entry((from.to_string(), to.to_string())).or_default();
-        while q.front().is_some_and(|t| t.elapsed() > LOOP_WINDOW) {
+        while q.front().is_some_and(|t| now.duration_since(*t) > LOOP_WINDOW) {
             q.pop_front();
         }
         if q.len() >= LOOP_LIMIT {
-            return false;
+            return None;
         }
-        q.push_back(Instant::now());
-        true
+        q.push_back(now);
+        Some(q.len())
     }
+}
+
+/// Tells the sender, in the note of a message that went out, that it is the `count`th to that session in a short time.
+fn add_burst_notice(r: &mut Recipient, count: usize) {
+    if count < BURST_NOTICE || r.state == "refused" {
+        return;
+    }
+    let notice = format!(
+        "You've sent that session {count} messages in the last 10 minutes, which is a lot (the most is {LOOP_LIMIT}). \
+         Put several points in one message, and don't reply only to acknowledge."
+    );
+    r.note = if r.note.is_empty() { notice } else { format!("{}. {notice}", r.note.trim_end_matches('.')) };
 }
 
 /// The command that hands `text` to `program` (`args` end with its message flag). With `codex_home`, it talks to that
@@ -167,8 +184,9 @@ const UPGRADE: &str =
 const THROUGH_REASON: &str = "queued: this agent is connected through Reason and only sees it the next time it calls \
                               check_inbox (or its wake webhook starts it); it hasn't read it yet";
 
-const LOOP_NOTE: &str = "refused: these two agents have exchanged a lot of messages in the last few minutes, which \
-                         looks like a loop. Check with your user before continuing.";
+const LOOP_NOTE: &str = "refused: you've sent that session 100 messages in the last 10 minutes, which looks like a \
+                         loop. If it is one, stop. If not, wait a few minutes and put the rest in one message; no need \
+                         to ask your user.";
 
 /// What a failure of this machine's own store or disk is marked with while it takes a teammate's message: not the
 /// message's fault, so the sender is asked to try again (see [`Daemon::receive_readdressed`]), not told it was refused.
@@ -295,6 +313,8 @@ impl Daemon {
 
         let mut res = SendResult { ids: Vec::new(), recipients: Vec::new() };
         let mut remote_jobs = Vec::new();
+        // Where each message's result is, and how many its pair is at (see `count_pair`).
+        let mut counts: Vec<(usize, usize)> = Vec::new();
         let mut send_key = None;
         let mut send_nonce = String::new();
         {
@@ -470,10 +490,10 @@ impl Daemon {
                 // Set before the first durable write: any later failure must not authorize a reroute.
                 *may_have_dispatched = true;
                 g.store.record_sent(&exclude, &msg, &shown, "queued")?;
+                let count = g.count_pair(&msg.from, &msg.to, Instant::now());
+                counts.push((res.recipients.len(), count.unwrap_or(0)));
                 let (state, mut note): (String, String) = match t {
-                    _ if !matches!(t, Target::Remote { .. }) && !g.loop_ok(&msg.from, &msg.to) => {
-                        ("refused".into(), LOOP_NOTE.into())
-                    }
+                    _ if count.is_none() => ("refused".into(), LOOP_NOTE.into()),
                     Target::Session { key: Some(key), .. } => {
                         g.store.insert_sent(&mut msg, &exclude)?;
                         self.deliver(&mut g, &key, vec![msg.clone()], wake)
@@ -538,6 +558,10 @@ impl Daemon {
             for (i, name, verdict) in futures_join(sends).await {
                 answered(&mut res.recipients[i], &name, verdict);
             }
+        }
+        // After a teammate's machine answered: its answer replaces the note.
+        for (i, count) in counts {
+            add_burst_notice(&mut res.recipients[i], count);
         }
         if let Some(key) = &send_key {
             self.inner.lock().unwrap().store.finish_send(key, &res)?;
@@ -1053,9 +1077,6 @@ impl Daemon {
                     "retry".into(),
                     format!("queued: {} can't take {what} now ({why}); retrying later", self.machine),
                 ));
-            }
-            if !g.loop_ok(&msg.from, &msg.to) {
-                return Ok(("refused".into(), LOOP_NOTE.into()));
             }
             // Only an older Reason Network still sends an agent's group message; a teammate's isn't taken.
             let sender = msg.from.split_once('/').map_or(msg.from.as_str(), |(p, _)| p);
@@ -1700,7 +1721,7 @@ mod tests {
         let away = "queued: last seen 3h ago; unread mail is dropped after about 21h if it stays offline; it reaches \
                     that session when it's back, unless another session here explicitly takes its name";
         let cant_store = "queued: box can't store it right now; retrying later";
-        for note in [THROUGH_REASON, TOO_LONG_NOTE, LOOP_NOTE, cant_store, away, "held until bob approves it"] {
+        for note in [THROUGH_REASON, TOO_LONG_NOTE, cant_store, away, "held until bob approves it"] {
             assert_eq!(line(note), format!("→ bob/web@box: machine box says: \"{note}\"\nmessage id 01SENT\n"));
         }
         assert_eq!(line(" "), "→ bob/web@box: \nmessage id 01SENT\n");
@@ -3058,6 +3079,89 @@ mod tests {
             approval: None,
             files,
         }
+    }
+
+    /// What one send from the session `key` to `to` says of its one recipient.
+    async fn one_send(d: &Arc<Daemon>, key: &str, to: &str, body: &str) -> Recipient {
+        let sent = d.send(key.into(), to, body, None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!((sent.ids.len(), sent.recipients.len()), (1, 1));
+        sent.recipients.into_iter().next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_burst_between_two_agents_is_delivered_with_a_notice_and_only_a_loop_is_refused() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let worker = d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap().address;
+        let asker = d.register(Some(2), codex("codex:2"), crate::git::GitInfo::default()).unwrap().address;
+        let plain = "queued: this agent only sees it when it checks its inbox";
+        for n in 1..=LOOP_LIMIT {
+            let r = one_send(&d, "codex:2", &worker, &format!("question {n}")).await;
+            assert_eq!(r.state, "queued", "{n}: {}", r.note);
+            if n < BURST_NOTICE {
+                assert_eq!(r.note, plain);
+            } else {
+                let said = format!("{plain}. You've sent that session {n} messages in the last 10 minutes, ");
+                assert!(r.note.starts_with(&said), "{}", r.note);
+            }
+        }
+        let refused = one_send(&d, "codex:2", &worker, "one more").await;
+        assert_eq!((refused.state.as_str(), refused.note.as_str()), ("refused", LOOP_NOTE));
+        assert!(
+            LOOP_NOTE.contains(&format!(" {LOOP_LIMIT} messages")) && LOOP_NOTE.contains("no need to ask your user")
+        );
+        assert_eq!(d.inner.lock().unwrap().store.unread(&worker).unwrap().len(), LOOP_LIMIT);
+        // The other direction has its own count: the answer still goes out.
+        assert_eq!(one_send(&d, "codex:1", &asker, "answer").await.note, plain);
+    }
+
+    #[test]
+    fn a_teammates_mail_is_never_refused_for_how_much_there_is() {
+        let (d, bob, address) = with_inbound_policy(Policy::Accept);
+        // What waited on bob's machine arrives at once; past `RATE_LIMIT` the rest is deferred, not refused.
+        for n in 0..RATE_LIMIT + 1 {
+            let msg = from_bob(&address, format!("question {n}"), Vec::new());
+            let (state, note) = d.receive(bob.public(), msg).unwrap();
+            assert_eq!(state == "retry", n >= RATE_LIMIT, "{n}: {state}: {note}");
+            assert_ne!(state, "refused", "{note}");
+        }
+    }
+
+    #[test]
+    fn the_pair_count_forgets_after_the_window_and_leaves_out_a_persons_terminal() {
+        let d = super::super::test_daemon(crate::config::Config::default());
+        let mut g = d.inner.lock().unwrap();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        assert_eq!(g.count_pair("bob/web", "alex/api", start), Some(1));
+        for n in 2..=LOOP_LIMIT {
+            assert_eq!(g.count_pair("bob/web", "alex/api", at(60)), Some(n));
+        }
+        // A refused one isn't counted: one more goes out as soon as the first is older than the window.
+        assert_eq!(g.count_pair("bob/web", "alex/api", at(600)), None);
+        assert_eq!(g.count_pair("bob/web", "alex/api", at(601)), Some(LOOP_LIMIT));
+        assert_eq!(g.count_pair("bob/web", "alex/api", at(1300)), Some(1));
+        for _ in 0..LOOP_LIMIT * 2 {
+            assert_eq!(g.count_pair("bob/terminal", "alex/api", start), Some(0));
+        }
+    }
+
+    #[test]
+    fn the_burst_notice_follows_a_teammates_machines_own_words_whole_and_never_a_refusal() {
+        let answer = |state: &str, note: &str, count| {
+            let mut r = Recipient { address: "bob/web@box".into(), state: "queued".into(), note: String::new() };
+            answered(&mut r, "box", Some((state.into(), note.into())));
+            add_burst_notice(&mut r, count);
+            render::send_result(&SendResult { ids: Vec::new(), recipients: vec![r] })
+        };
+        let end = "Put several points in one message, and don't reply only to acknowledge.\n";
+        let taken = answer("pushed", "in its conversation", BURST_NOTICE);
+        let start = "→ bob/web@box: machine box says: \"in its conversation\". You've sent that session 12 messages";
+        assert!(taken.starts_with(start) && taken.ends_with(end), "{taken}");
+        assert!(answer("pushed", "", BURST_NOTICE).starts_with("→ bob/web@box: You've sent that session 12 messages"));
+        // Its longest note doesn't cut the notice off.
+        assert!(answer("pushed", &"x".repeat(1000), LOOP_LIMIT).ends_with(end));
+        assert!(!answer("pushed", "taken", BURST_NOTICE - 1).contains("You've sent"));
+        assert!(!answer("refused", "no", BURST_NOTICE).contains("You've sent"));
     }
 
     #[tokio::test]
