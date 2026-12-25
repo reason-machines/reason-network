@@ -568,7 +568,12 @@ impl Daemon {
             Request::Remove { who } => json!(self.remove(&who)?),
             Request::Leave { force } => json!(self.leave(force).await?),
             Request::SetRelay { url } => json!(self.set_relay(url).await?),
-            Request::Held => json!(self.inner.lock().unwrap().store.held()?),
+            Request::Held => {
+                let g = self.inner.lock().unwrap();
+                let mut held = g.store.held()?;
+                held.extend(g.store.waiting_for_check()?);
+                json!(held)
+            }
             Request::Settle { ids, release } => json!(self.settle(&ids, release)?),
             Request::Shutdown => {
                 self.restart_soon();
