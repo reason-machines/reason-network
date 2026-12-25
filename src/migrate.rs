@@ -94,7 +94,24 @@ pub async fn run(log: fn(&str)) {
     }
     #[cfg(unix)]
     if swap {
-        setup::unregister_legacy_service(&exe);
-        setup::stop_legacy_service();
+        let gone = setup::unregister_legacy_service(&exe);
+        setup::stop_legacy_service(&gone);
     }
+}
+
+/// On macOS the login service takes a new name once the Reason app is there (`setup::service_name`). An update brings
+/// the new binary to the service under the old name: its daemon puts the new service in, whose daemon waits for this
+/// one's lock, and then takes the old one away, which ends this daemon.
+#[cfg(target_os = "macos")]
+pub async fn move_service(log: fn(&str)) {
+    let Ok(exe) = setup::exe() else { return };
+    if util::from_source() || paths::env_var_os("NO_SERVICE").is_some() {
+        return;
+    }
+    let Some(before) = setup::service_to_move() else { return };
+    match setup::install_service_from_daemon(&exe).await {
+        Ok(s) => log(&format!("login service moved to its new name: {s}")),
+        Err(e) => return log(&format!("login service kept its old name, the new one didn't install: {e:#}")),
+    }
+    setup::retire_service(&before);
 }
