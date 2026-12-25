@@ -44,6 +44,7 @@ mod tests {
                 tier: Tier::Turn,
                 name: None,
                 claude_dir: None,
+                unsigned_push: false,
             };
             d.register(conn, reg, Default::default()).unwrap().name
         };

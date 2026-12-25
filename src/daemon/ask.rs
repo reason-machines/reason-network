@@ -881,6 +881,7 @@ mod tests {
             tier: crate::proto::Tier::Pull,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         let to = d.register(None, reg, crate::git::GitInfo::default()).unwrap().address;
         let (mut one, mut two) = (request(), request());
@@ -943,6 +944,7 @@ mod tests {
             tier: crate::proto::Tier::Pull,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         let address = d.register(None, reg, crate::git::GitInfo::default()).unwrap().address;
         d.answer_later("codex:1", "ship it?", &Answer::Approved(String::new()));

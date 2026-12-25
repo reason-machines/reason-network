@@ -358,6 +358,24 @@ Claude Code may list its inbox after starting the server: the server registers a
 until then the daemon posts into the one the registry lists, or leaves the mail for `check_inbox` and says so. A server
 asked to push with no inbox says so, and the mail is unread again: nobody is told it was delivered.
 
+**Mail Claude Code would hold.** A session that skips permission prompts holds a post into its inbox that doesn't come
+with its own messaging token, unless `crossSessionInbound` is `accept` ("Held message from another session", a
+deliberate hold of senders it can't place). Claude Code gives the token to a server it starts once its inbox listens,
+so nearly every session takes teammates' mail straight away. Two kinds of session would hold it: one whose server
+started before its inbox listened (a startup race: the server registers with `unsigned_push`), and one with no server
+of its own (the daemon posts itself). For those, `setup --claude-hooks` adds Reason Network's own hooks to
+`~/.claude/settings.json` (`hook claude-code clicked-post-tool-use`, `clicked-user-prompt-submit`, `clicked-stop`;
+opt-in, kept up to date by `setup`, checked by `doctor`, taken out by `setup --remove`). They hand over the session's
+unread mail as hook context after a tool call or with a prompt; the `Stop` hook (`asyncRewake`) waits in the background
+while the session is idle and wakes it with the mail. The daemon leaves mail for them only while one waits or Claude
+Code's registry says the session is busy; otherwise (an idle session whose turn ended with Escape or an error, which
+runs no `Stop` hook) it posts as before, and Claude Code asks. A hook hands over what fits in Claude Code's 10,000
+characters of context and leaves the rest for the next one; a single message too long for it goes in a file under the
+state folder (`long/<id>.txt`), with its start. The hooks do nothing in a process Claude Code's registry doesn't list
+(Cursor, Copilot CLI and Devin run Claude Code's hooks too), and a waiting one gives up after seconds when the daemon
+can't be reached or doesn't know its session. Limit: mail that arrives while a turn runs, which then ends with Escape,
+waits for the next prompt.
+
 ## Getting messages into agents
 
 The hard part. Each session advertises a **delivery tier** so senders know when it will be seen:

@@ -36,7 +36,7 @@ const BURST_NOTICE: usize = 12;
 const LOOP_LIMIT: usize = 100;
 const LOOP_WINDOW: Duration = Duration::from_secs(600);
 /// A push or hook not confirmed within this long is shown through the inbox and hooks again.
-const IN_FLIGHT_TTL: Duration = Duration::from_secs(90);
+pub(super) const IN_FLIGHT_TTL: Duration = Duration::from_secs(90);
 /// How often a Codex session's rollout is checked while mail waits for a hook of its turn.
 const CODEX_TURN_POLL: Duration = Duration::from_secs(2);
 /// An offline Codex thread seen within this long gets its wake mail through `codex queue`, so the first message starts
@@ -647,6 +647,12 @@ impl Daemon {
             _ if l.last_hook.is_some() => Channel::Hook,
             _ => Channel::Pull,
         };
+        if (matches!(channel, Channel::ClaudeDirect(_))
+            || (matches!(channel, Channel::ClaudeSocket(_)) && l.reg.unsigned_push))
+            && let Some(left) = self.for_hooks(l)
+        {
+            return left;
+        }
         let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
         let cli = matches!(channel, Channel::ClaudeDirect(_));
         let text = render::for_agent(&msgs, Some(&l.reg.agent), cli);
@@ -1466,6 +1472,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         d.register(Some(1), reg("codex:1", "/work/api"), crate::git::GitInfo::default()).unwrap();
         let to = d.register(Some(2), reg("codex:2", "/work/web"), crate::git::GitInfo::default()).unwrap().address;
@@ -1487,6 +1494,7 @@ mod tests {
             tier: Tier::Pull,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         }
     }
 
@@ -2398,6 +2406,7 @@ mod tests {
             tier: Tier::Push,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         let from = d.register(Some(7), claude, Default::default()).unwrap().address;
         for body in ["one", "two", "three"] {
@@ -2868,6 +2877,7 @@ mod tests {
             tier,
             name: None,
             claude_dir: None,
+            unsigned_push: false,
         };
         let to = d.register(Some(7), claude(Tier::Pull), crate::git::GitInfo::default()).unwrap().address;
         let send = |body: &'static str| d.send("codex:1".into(), &to, body, None, true, false, None, Vec::new());

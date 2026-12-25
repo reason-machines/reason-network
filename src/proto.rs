@@ -57,6 +57,10 @@ pub struct SessionReg {
     /// names it. The daemon may run with another's (one started by another profile, or by no Claude at all).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_dir: Option<String>,
+    /// It pushes into Claude Code without the session's own token, which Claude Code gave it none of: Claude Code takes
+    /// what it posts as a stranger's, and holds that for its user when the session skips permission prompts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsigned_push: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +189,8 @@ pub enum Request {
     },
     /// An agent hook fired (`reason network hook`): keeps hook-only sessions alive and returns mail to inject.
     Hook(HookCall),
+    /// A Reason Network hook in Claude Code asks for the mail its person let through (see `daemon::letters`).
+    ClaudeMail(ClaudeMail),
     /// For agents whose MCP calls carry no session id (Cursor, opencode): the hook-known session of this agent
     /// that is most likely making the call.
     Attach {
@@ -536,6 +542,30 @@ pub struct InviteInfo {
     /// The same invite as a long `rn1-…` string, for when the inviting machine will be offline.
     pub ticket: String,
     pub hours: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaudeMail {
+    pub session_id: String,
+    pub pid: Option<u32>,
+    /// This run of the hook, by an id of its own.
+    pub hook: String,
+    /// Wait for mail: the session is idle.
+    pub wait: bool,
+    /// It asked before, and goes on waiting.
+    pub again: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClaudeMailReply {
+    /// Whether the session is known here (yet).
+    pub known: bool,
+    /// Nothing more to wait for.
+    pub done: bool,
+    pub key: String,
+    /// The messages, framed, and their ids, to acknowledge with `Delivered` once shown.
+    pub text: Option<String>,
+    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

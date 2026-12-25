@@ -10,6 +10,13 @@ use std::{
 };
 
 pub async fn run(agent_name: &str, event: &str, session: Option<String>, state: Option<String>, doing: Option<String>) {
+    // Their own event names: `hook claude-code stop` and the rest keep their meaning, and an engine from before these
+    // knows none of them, so it takes no mail through them.
+    if agent::from_client_name(agent_name).unwrap_or(agent_name) == agent::CLAUDE_CODE
+        && let Some(event) = event.strip_prefix(CLICKED)
+    {
+        return claude(event).await;
+    }
     let cfg = crate::config::Config::load();
     let input = if session.is_none() { read_stdin(Duration::from_secs(3)) } else { String::new() };
     let link = Link::new(None);
@@ -26,6 +33,89 @@ pub async fn run(agent_name: &str, event: &str, session: Option<String>, state: 
         // Printed, so the agent has it: now it counts as read.
         let _ = tokio::time::timeout(Duration::from_secs(3), link.call::<Value>(Request::Delivered { key, ids })).await;
     }
+}
+
+/// What names the events of the hooks `setup --claude-hooks` adds: `clicked-stop` and so on.
+pub const CLICKED: &str = "clicked-";
+
+/// How long the waiting hook tries a daemon that can't be reached (it may be restarting), and one that doesn't know its
+/// session yet (it may be registering). Then it ends, and the next turn's starts another: hooks waiting on nothing
+/// don't pile up.
+const NO_DAEMON: Duration = Duration::from_secs(10);
+const UNKNOWN: Duration = Duration::from_secs(30);
+
+/// Claude Code's hooks from `setup --claude-hooks`: they hand its session the mail Claude Code would hold (see
+/// `daemon::claude_mail`). After a tool call or with a prompt, as context. As a turn ends (`stop`, run in the
+/// background), it waits for some and wakes the session with it: Claude Code reads stderr when such a hook exits with 2.
+async fn claude(event: &str) {
+    // Says, as every hook does, when the settings can't be read.
+    let cfg = crate::config::Config::load();
+    let v: Value = serde_json::from_str(&read_stdin(Duration::from_secs(3))).unwrap_or(Value::Null);
+    let Some(session_id) = claude_session(&v) else { return };
+    // In a folder that is off, it hears nothing.
+    if v["cwd"].as_str().is_some_and(|d| cfg.off_in(d)) {
+        return;
+    }
+    let (wait, name) = match event {
+        "stop" => (true, ""),
+        "post-tool-use" => (false, "PostToolUse"),
+        "user-prompt-submit" => (false, "UserPromptSubmit"),
+        _ => return,
+    };
+    let pid = agent::hook_agent_pid();
+    // Cursor, Copilot CLI and Devin run Claude Code's hooks too: only Claude Code lists the process in its registry.
+    if !pid.is_some_and(|p| crate::paths::claude_sessions().join(format!("{p}.json")).is_file()) {
+        return;
+    }
+    let hook = ulid::Ulid::generate().to_string();
+    let link = Link::existing();
+    let mut again = false;
+    let started = std::time::Instant::now();
+    let reply = loop {
+        let call = ClaudeMail { session_id: session_id.clone(), pid, hook: hook.clone(), wait, again };
+        let asked = link.call::<ClaudeMailReply>(Request::ClaudeMail(call));
+        let reply = if wait {
+            asked.await
+        } else {
+            // The agent is waiting on us.
+            let Ok(reply) = tokio::time::timeout(Duration::from_secs(5), asked).await else { return };
+            reply
+        };
+        match reply {
+            Ok(r) if r.text.is_some() => break r,
+            Ok(r) if !wait || r.done => return,
+            Ok(r) if r.known => again = true,
+            // An engine from before this: it won't know it next time either.
+            Err(e) if !wait || e.to_string().contains("bad request") => return,
+            Err(_) if started.elapsed() < NO_DAEMON => tokio::time::sleep(Duration::from_secs(2)).await,
+            Ok(_) if started.elapsed() < UNKNOWN => tokio::time::sleep(Duration::from_secs(5)).await,
+            _ => return,
+        }
+        // Claude Code is gone: so is what we wait for.
+        if !pid.is_some_and(crate::util::pid_alive) {
+            return;
+        }
+    };
+    let text = reply.text.unwrap_or_default();
+    let shown = if wait {
+        writeln!(std::io::stderr(), "{text}")
+    } else {
+        let out = json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } });
+        writeln!(std::io::stdout(), "{out}").and_then(|_| std::io::stdout().flush())
+    };
+    if shown.is_ok() {
+        let read = Request::Delivered { key: reply.key, ids: reply.ids };
+        let _ = tokio::time::timeout(Duration::from_secs(3), link.call::<Value>(read)).await;
+    }
+    if wait {
+        std::process::exit(2);
+    }
+}
+
+/// The session a Claude Code hook runs for. None in a subagent, whose hooks carry its parent's id: the mail is not its.
+fn claude_session(v: &Value) -> Option<String> {
+    let id = v["session_id"].as_str().filter(|s| !s.is_empty())?;
+    v["agent_id"].is_null().then(|| id.to_string())
 }
 
 /// The `CODEX_HOME` a Codex hook runs with, for the daemon to run `codex queue` against: only a full path to a folder
@@ -226,6 +316,13 @@ fn format_for(agent: &str, event: &str, ev: &str, text: &str) -> String {
 mod tests {
     use super::{antigravity_holds_mail, codex_home, format_for, grok_ignores, takes_mail, transcript_of};
     use serde_json::json;
+
+    #[test]
+    fn a_subagent_of_a_claude_session_takes_none_of_its_mail() {
+        assert_eq!(super::claude_session(&json!({ "session_id": "s" })).as_deref(), Some("s"));
+        assert_eq!(super::claude_session(&json!({ "session_id": "s", "agent_id": "sub" })), None);
+        assert_eq!(super::claude_session(&json!({ "session_id": "" })), None);
+    }
 
     #[test]
     fn formats() {
