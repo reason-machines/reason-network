@@ -34,7 +34,7 @@ const RATE_LIMIT: usize = 60;
 /// out all the same: work can need that many.
 const BURST_NOTICE: usize = 12;
 /// More than this in `LOOP_WINDOW` is no work any more but a loop, and refused.
-const LOOP_LIMIT: usize = 100;
+pub(super) const LOOP_LIMIT: usize = 100;
 const LOOP_WINDOW: Duration = Duration::from_secs(600);
 /// What a machine answers, a second time, for a held message once its person settles it (see `Daemon::answer_held`).
 pub(crate) const RELEASED: &str = "released";
