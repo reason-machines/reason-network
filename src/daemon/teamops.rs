@@ -70,7 +70,10 @@ impl Daemon {
     fn save_team(&self, g: &Inner) -> Result<()> {
         self.known_to_debug_log(g.team.as_ref());
         match &g.team {
-            Some(t) => g.store.set("team", &serde_json::to_string(t)?),
+            Some(t) => {
+                g.store.delete_prefix(REMOVED_FROM)?;
+                g.store.set("team", &serde_json::to_string(t)?)
+            }
             None => g.store.delete_prefix("team"),
         }
     }
@@ -231,10 +234,6 @@ impl Daemon {
     /// too, until the machine is in a team again: what is shown once can be missed.
     pub(super) fn tell_removed(&self) {
         let g = self.inner.lock().unwrap();
-        if g.team.is_some() {
-            let _ = g.store.delete_prefix(REMOVED_FROM);
-            return;
-        }
         let Some(removed) = removed_from(&g.store) else { return };
         // Not told if that can't be written down: it would be told at every start.
         if matches!(g.store.get(REMOVED_TOLD), Ok(None)) && g.store.set(REMOVED_TOLD, "").is_ok() {
@@ -790,10 +789,13 @@ mod tests {
         d.inner.lock().unwrap().store.set(REMOVED_FROM, "vi\"bes\nx").unwrap();
         assert!(said().starts_with("not in a team any more"), "{}", said());
         assert!(said().ends_with("This computer was removed from the team \"vi'bes x\"."), "{}", said());
-        let team = TeamState::found("acme", &d.person, &d.machine, &d.key);
-        d.inner.lock().unwrap().team = Some(team);
-        d.tell_removed();
-        d.inner.lock().unwrap().team = None;
+        let mut g = d.inner.lock().unwrap();
+        g.store.set(REMOVED_TOLD, "").unwrap();
+        g.team = Some(TeamState::found("acme", &d.person, &d.machine, &d.key));
+        d.save_team(&g).unwrap();
+        assert_eq!(g.store.prefixed(REMOVED_FROM).unwrap(), [], "a later removal is told again");
+        g.team = None;
+        drop(g);
         assert!(said().starts_with("not in a team yet"), "{}", said());
     }
 

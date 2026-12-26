@@ -1808,7 +1808,9 @@ pub async fn doctor() -> Result<()> {
         }
         Err(e) if e.to_string().contains("not in a team") => {
             println!("✓ daemon running");
-            println!("- not in a team yet: run `{CLI}`");
+            let removed = e.to_string().contains(crate::daemon::REMOVED);
+            let why = if removed { "this computer was removed from its team" } else { "not in a team yet" };
+            println!("- {why}: run `{CLI}`");
         }
         Err(e) if crate::client::daemon_not_running(&e) => println!("- daemon not running; runtime health unavailable"),
         Err(e) => println!("✗ daemon: {}", crate::shown(&format!("{e:#}"))),

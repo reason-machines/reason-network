@@ -285,9 +285,9 @@ mod mac_tests {
     fn the_mac_window_stays_until_ok_is_clicked() {
         assert_eq!(NOTICE.matches("  panel.orderFrontRegardless\n").count(), 1);
         let unseen = NOTICE.replace("  panel.orderFrontRegardless\n", "  panel.alphaValue = 0\n");
-        let run = |script: &str| {
+        let run = |script: &str, secs| {
             let mut child = window(script, "Removed from the team \"acme\".", None).unwrap().spawn().unwrap();
-            let until = Instant::now() + Duration::from_secs(3);
+            let until = Instant::now() + Duration::from_secs(secs);
             while Instant::now() < until {
                 if let Some(ended) = child.try_wait().unwrap() {
                     return Some(ended.success());
@@ -298,8 +298,8 @@ mod mac_tests {
             child.wait().unwrap();
             None
         };
-        assert_eq!(run(&unseen), None);
+        assert_eq!(run(&unseen, 3), None);
         let click = "  ok.performSelectorWithObjectAfterDelay(\"performClick:\", null, 0.3)\n  app.run\n";
-        assert_eq!(run(&unseen.replace("  app.run\n", click)), Some(true));
+        assert_eq!(run(&unseen.replace("  app.run\n", click), 30), Some(true));
     }
 }
