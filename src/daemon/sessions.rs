@@ -1960,6 +1960,80 @@ mod tests {
         assert_eq!(d.inner.lock().unwrap().store.unread_count(&d.addr("api-claude")).unwrap(), 0);
     }
 
+    #[tokio::test]
+    async fn bobs_machine_hears_what_alex_made_of_his_held_mail() {
+        let (d, bob) = with_bob(memory_store(), true);
+        let d = Arc::new(d);
+        join(&d, claude("a"));
+        let (keep, drop) = (from_bob(&d, "api-claude"), from_bob(&d, "api-claude"));
+        for m in [&keep, &drop] {
+            assert_eq!(d.receive(bob.public(), m.clone()).unwrap().0, "held");
+        }
+        d.settle(std::slice::from_ref(&keep.id), true).unwrap();
+        d.settle(std::slice::from_ref(&drop.id), false).unwrap();
+        let told = d.told.lock().unwrap().clone();
+        // Kept for Bob's machine, and sent again on each new link to it: nothing says one arrived.
+        let kept: Vec<String> = d
+            .answers_for(&bob.public())
+            .into_iter()
+            .map(|w| match w {
+                crate::net::Wire::Ack { id, state, .. } => format!("{id} {state}"),
+                _ => panic!("not an ack"),
+            })
+            .collect();
+        assert_eq!(kept, [format!("{} released", keep.id), format!("{} turned_down", drop.id)]);
+        assert_eq!(d.answers_for(&bob.public()).len(), 2);
+        let bob = bob.public().to_string();
+        assert_eq!(told, [(bob.clone(), keep.id, "released".to_string()), (bob, drop.id, "turned_down".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_held_messages_receipt_moves_on_only_when_its_recipients_machine_says_so() {
+        let (d, bob) = with_bob(memory_store(), false);
+        let mallory = iroh::SecretKey::generate().public();
+        let sent = |d: &Daemon, to: &str| {
+            let m = Message { from: d.addr("api"), to: to.into(), sent_at: util::now_ms(), ..from_bob(d, "api") };
+            d.inner.lock().unwrap().store.record_sent("codex:1", &m, to, "held").unwrap();
+            m.id
+        };
+        let stage = |d: &Daemon, id: &str| {
+            d.inner.lock().unwrap().store.delivery_status("codex:1", &[id.to_string()]).unwrap()[0]["stage"].clone()
+        };
+        // Bob's machine holds a message for him: its receipt says held, not accepted.
+        let waiting =
+            Message { from: d.addr("api"), to: "bob/web".into(), sent_at: util::now_ms(), ..from_bob(&d, "api") };
+        d.inner.lock().unwrap().store.record_sent("codex:1", &waiting, "bob/web", "queued").unwrap();
+        d.inner.lock().unwrap().store.outbox_add(&bob.public().to_string(), &waiting, Some("codex:1")).unwrap();
+        d.acked(&bob.public(), &waiting.id, "held", "held until bob approves it", None, true);
+        assert_eq!(stage(&d, &waiting.id), "held");
+        let (kept, dropped, elsewhere) = (sent(&d, "bob/web"), sent(&d, "bob/web"), sent(&d, "carol/web"));
+        // Not from a machine of the team, nor from Bob's for Carol's message, nor an answer from before this.
+        d.acked(&mallory, &kept, "released", "", None, false);
+        d.acked(&bob.public(), &elsewhere, "released", "", None, false);
+        d.acked(&bob.public(), &dropped, "queued", "", None, false);
+        assert_eq!([stage(&d, &kept), stage(&d, &elsewhere), stage(&d, &dropped)], ["held", "held", "held"]);
+        d.acked(&bob.public(), &kept, "released", "", None, false);
+        d.acked(&bob.public(), &dropped, "turned_down", "", None, false);
+        assert_eq!([stage(&d, &kept), stage(&d, &dropped)], ["accepted", "rejected"]);
+        // `held` only from the machine a message went to, as it leaves the outbox: not from another member's machine,
+        // nor from Bob's once it is out.
+        let carol = iroh::SecretKey::generate();
+        let mut team = d.team_state().unwrap();
+        team.put_member(&d.key, carol.public(), "carol", "mini", true);
+        d.inner.lock().unwrap().team = Some(team);
+        let taken =
+            Message { from: d.addr("api"), to: "bob/web".into(), sent_at: util::now_ms(), ..from_bob(&d, "api") };
+        d.inner.lock().unwrap().store.record_sent("codex:1", &taken, "bob/web", "queued").unwrap();
+        d.inner.lock().unwrap().store.outbox_add(&bob.public().to_string(), &taken, Some("codex:1")).unwrap();
+        d.acked(&carol.public(), &taken.id, "held", "", None, true);
+        d.acked(&bob.public(), &taken.id, "queued", "", None, true);
+        assert_eq!(stage(&d, &taken.id), "accepted");
+        d.acked(&carol.public(), &taken.id, "held", "", None, true);
+        d.acked(&bob.public(), &taken.id, "held", "", None, true);
+        d.acked(&carol.public(), &kept, "held", "", None, true);
+        assert_eq!([stage(&d, &taken.id), stage(&d, &kept)], ["accepted", "accepted"]);
+    }
+
     /// Alex's daemon, with Bob's machine in the team and mail from teammates held when `hold`.
     fn with_bob(store: crate::store::Store, hold: bool) -> (Daemon, iroh::SecretKey) {
         let inbound = if hold {

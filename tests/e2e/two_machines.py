@@ -470,6 +470,16 @@ out = cli("alex", "who")
 check("alex sees what alice's codex is doing, read from its plan", "work-codex" in out and "testing cross-machine Reason Network" in out, out)
 
 # --- messages across machines ---
+def stage(who, id):
+    """What `message_status` says on `who`'s machine of message `id` it sent."""
+    import socket
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(30)
+        sock.connect(os.path.join(H[who], "network.sock"))
+        sock.sendall(json.dumps({"id": 1, "op": "delivery_status", "from": "cli:terminal", "ids": [id]}).encode() + b"\n")
+        return as_json(sock.makefile().readline()).get("result", [{}])[0].get("stage")
+
+
 def counts(who):
     """Today's (sent, received) on `who`'s machine, from the daemon's team reply, where the Reason CLI reads them."""
     import socket
@@ -688,6 +698,8 @@ before = inbox("alice")
 totals = {who: counts(who) for who in H}
 out = cli("alex", "send", "alice/work-codex", "--file", notes, "held message")
 check("message to alice is held by her policy", "held until alice approves" in out, out)
+held_id = re.search(r"message id (\w+)", out).group(1)
+check("…and its sender's status says held", stage("alex", held_id) == "held", stage("alex", held_id))
 check("a held message counts as sent, and as received only once approved",
       counts("alex")[0] == totals["alex"][0] + 1 and counts("alice") == totals["alice"], (totals, counts("alex"), counts("alice")))
 out = codex.tool("check_inbox", {}, meta)
@@ -698,10 +710,37 @@ check("Reason Network held lists it", "held message" in out and "notes.md (saved
 approved = cli("alice", "approve", "--all")
 out = codex.tool("check_inbox", {}, meta)
 check("approved message is delivered", "held message" in out, out)
+for _ in range(20):
+    if stage("alex", held_id) != "held":
+        break
+    time.sleep(0.5)
+check("…and its sender's status moves on from held", stage("alex", held_id) == "accepted", stage("alex", held_id))
+sent = cli("alex", "send", "alice/work-codex", "held, then turned down")
+turned = re.search(r"message id (\w+)", sent).group(1)
+cli("alice", "reject", turned)
+for _ in range(20):
+    if stage("alex", turned) != "held":
+        break
+    time.sleep(0.5)
+check("…and one she turns down says rejected", stage("alex", turned) == "rejected", stage("alex", turned))
 # (With any of the quota test's messages that came back while alex was held.)
 n = int(re.search(r"Delivered (\d+)", approved).group(1))
 check("…and counted as received now", n >= 1 and counts("alice")[1] == totals["alice"][1] + n, (approved, totals, counts("alice")))
 check("…with its files saved now", [os.path.basename(p) for p in saved(message_with(out, "held message"), "alice")] == ["notes.md"], out)
+# Settled while the sender's machine is off: it hears once it is back.
+sent = cli("alex", "send", "alice/work-codex", "held, approved while alex is off")
+away = re.search(r"message id (\w+)", sent).group(1)
+before = stage("alex", away)
+cli("alex", "stop")
+cli("alice", "approve", away)
+cli("alex", "team")  # starts it again
+for _ in range(40):
+    if stage("alex", away) != "held":
+        break
+    time.sleep(0.5)
+after = stage("alex", away)
+check("a sender whose machine was off hears what came of its held message", (before, after) == ("held", "accepted"), (before, after))
+codex.tool("check_inbox", {}, meta)
 # Refused: nothing of it is kept.
 text = open(cfg).read()
 open(cfg, "w").write(text.replace('alex = "hold"', 'alex = "refuse"'))
