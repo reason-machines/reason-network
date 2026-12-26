@@ -206,13 +206,16 @@ impl Store {
         Ok(())
     }
 
-    /// The answers kept for machine `target`: (message, state). They stay for as long as a receipt is kept, and go
-    /// only then.
-    pub fn answers_for(&self, target: &str) -> Result<Vec<(String, String)>> {
+    /// The answers kept for machine `target`: (message, state), the newest `limit`, newest first. They stay for as
+    /// long as a receipt is kept, and go only then.
+    pub fn answers_for(&self, target: &str, limit: usize) -> Result<Vec<(String, String)>> {
         self.db.execute("DELETE FROM answers WHERE created_at < ?1", [crate::util::now_ms() - RECEIPT_KEEP_MS])?;
-        let mut st =
-            self.db.prepare_cached("SELECT id, state FROM answers WHERE target = ?1 ORDER BY created_at, rowid")?;
-        let answers = st.query_map([target], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = self.db.prepare_cached(
+            "SELECT id, state FROM answers WHERE target = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+        )?;
+        let answers = st
+            .query_map(params![target, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(answers)
     }
 

@@ -100,8 +100,8 @@ pub struct Link {
     /// `mcp --no-register`: says so to each daemon it connects to, before it registers anything, with the agent
     /// process it serves once that is known (see [`Request::Unlisted`]). `None` for every other client.
     unlisted: Option<Mutex<Option<u32>>>,
-    /// The last call made with [`Link::keep`]: made again first on each new connection, so a restarted daemon knows
-    /// whoever this client speaks for before anything else is asked.
+    /// The last call made with [`Link::keep`]: made again on each new connection, after `Unlisted` and the sessions
+    /// registered again, so a restarted daemon knows whoever this client speaks for before anything else is asked.
     kept: Mutex<Option<Request>>,
 }
 
@@ -160,7 +160,7 @@ impl Link {
         Ok(serde_json::from_value(v)?)
     }
 
-    /// A call that is made again on every new connection (the latest one kept), before any other call there.
+    /// A call that is made again on every new connection (the latest one kept), before any new call there.
     pub async fn keep<T: DeserializeOwned>(self: &Arc<Self>, req: Request) -> Result<T> {
         let r = self.call(req.clone()).await?;
         *self.kept.lock().unwrap() = Some(req);
