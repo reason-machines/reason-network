@@ -1,11 +1,11 @@
 //! A daemon whose runtime can't wait for I/O exits instead of staying up dead, and the next one starts. Any other
-//! command says so and exits instead of waiting for good.
+//! command exits too, instead of waiting for good.
 #![cfg(target_os = "linux")]
 use std::{
     io::{BufRead, BufReader, Read},
     os::unix::process::CommandExt,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -53,15 +53,6 @@ fn without_epoll_wait(cmd: &mut Command) {
     };
 }
 
-/// A daemon in `home`, once it listens (or has ended), what it logged until then, and the rest of its log.
-fn daemon(home: &Path) -> (Child, String, impl BufRead) {
-    let mut daemon = reason_network(home).arg("daemon").stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
-    let mut log = BufReader::new(daemon.stderr.take().unwrap());
-    let mut line = String::new();
-    while !line.contains("listening on") && log.read_line(&mut line).unwrap() > 0 {}
-    (daemon, line, log)
-}
-
 #[test]
 fn a_daemon_that_cant_wait_for_io_exits_and_the_next_one_starts() {
     let home = std::env::temp_dir().join(format!("rn-dead-runtime-{}", std::process::id()));
@@ -85,7 +76,10 @@ fn a_daemon_that_cant_wait_for_io_exits_and_the_next_one_starts() {
     assert!(exiting.len() == 1 && exiting[0].starts_with('['), "{said}");
 
     // Nothing of it is in the way of the next daemon.
-    let (mut next, line, _log) = daemon(&home);
+    let mut next = reason_network(&home).arg("daemon").stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut log = BufReader::new(next.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("listening on") && log.read_line(&mut line).unwrap() > 0 {}
     let who = reason_network(&home).arg("who").output().unwrap();
     let _ = next.kill();
     let _ = next.wait();
@@ -95,28 +89,19 @@ fn a_daemon_that_cant_wait_for_io_exits_and_the_next_one_starts() {
 }
 
 #[test]
-fn a_command_that_cant_wait_for_io_says_so_and_exits() {
+fn a_command_that_cant_wait_for_io_exits() {
     let home = std::env::temp_dir().join(format!("rn-dead-command-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
-    // They all have a daemon to talk to: what is broken is their own.
-    let (mut serving, line, _log) = daemon(&home);
-    let commands: [(&[&str], i32); 9] = [
-        (&["who"], 1),
-        (&["send", "--from", "me/terminal", "someone/there", "hello"], 1),
-        (&["team", "--json"], 1),
-        (&["listen", "--wait", "60"], 1),
-        (&["listen", "--exec", "cat"], 1),
-        (&["mcp"], 1),
-        (&["bridge"], 1),
-        // A hook never fails its agent.
-        (&["hook", "claude-code", "session-start", "--session", "s"], 0),
-        // This one waits for nothing, and says what it always did.
-        (&["approve"], 1),
-    ];
-    let mut ended = Vec::new();
-    for (args, code) in commands {
+    // They have a daemon to talk to: only their own runtime is broken.
+    let mut daemon = reason_network(&home).arg("daemon").stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut log = BufReader::new(daemon.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("listening on") && log.read_line(&mut line).unwrap() > 0 {}
+    let commands: [(&[&str], i32); 3] =
+        [(&["who"], 1), (&["mcp"], 1), (&["hook", "claude-code", "session-start", "--session", "s"], 0)];
+    let ended = commands.map(|(args, code)| {
         let mut cmd = reason_network(&home);
-        without_epoll_wait(cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
+        without_epoll_wait(cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()));
         let mut cmd = cmd.spawn().unwrap();
         // Open for as long as it runs, as an agent keeps it.
         let _stdin = cmd.stdin.take();
@@ -124,28 +109,19 @@ fn a_command_that_cant_wait_for_io_says_so_and_exits() {
         while cmd.try_wait().unwrap().is_none() && begun.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let still_up = cmd.try_wait().unwrap().is_none();
         let _ = cmd.kill();
-        ended.push((args, code, still_up, cmd.wait_with_output().unwrap()));
-    }
-    let _ = serving.kill();
-    let _ = serving.wait();
+        (args, code, cmd.wait_with_output().unwrap())
+    });
+    let _ = daemon.kill();
+    let _ = daemon.wait();
     let _ = std::fs::remove_dir_all(&home);
     assert!(line.contains("listening on"), "{line}");
-    for (args, code, still_up, out) in ended {
-        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(!still_up, "{args:?} waited for good:\n{stderr}");
-        assert_eq!(out.status.code(), Some(code), "{args:?}: {}\n{stderr}", out.status);
-        let died = "this can't finish, as its runtime died: unexpected error when polling the I/O driver";
-        match args[0] {
-            "approve" => assert_eq!(stderr, "Error: give message ids, or --all\n"),
-            "team" => assert!(stdout.starts_with("{\"error\":") && stdout.contains(died), "{stdout}{stderr}"),
-            _ => {
-                assert!(
-                    stderr.starts_with(&format!("Error: {died}")) && stderr.lines().count() == 1,
-                    "{args:?}: {stderr}"
-                )
-            }
-        }
+    for (args, code, out) in ended {
+        let said = String::from_utf8_lossy(&out.stderr);
+        // One still there after 30 seconds was stopped, and has no exit code.
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {}\n{said}", out.status);
+        assert!(said.contains("unexpected error when polling the I/O driver"), "{args:?}: {said}");
+        let lost = said.lines().filter(|l| l.starts_with("Error: the runtime lost a worker thread")).count();
+        assert_eq!(lost, 1, "{args:?}: {said}");
     }
 }

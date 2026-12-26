@@ -31,7 +31,7 @@ mod usage;
 mod util;
 mod wizard;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use client::Link;
 use proto::*;
@@ -363,33 +363,14 @@ enum Cmd {
 fn main() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
-    if matches!(cmd, Some(Cmd::Daemon { .. })) {
-        return daemon::runtime::daemon().block_on(command(cmd));
-    }
-    let (hook, json) = (matches!(cmd, Some(Cmd::Hook { .. })), cmd.as_ref().is_some_and(fails_in_json));
-    let died = move |why: &str| {
+    // What it exits with if its runtime dies.
+    let code = match cmd {
+        Some(Cmd::Daemon { .. }) => daemon::runtime::DIED,
         // A hook never fails its agent.
-        if hook {
-            eprintln!("Error: {why}");
-            return 0;
-        }
-        if let Err(e) = json_error::<()>(json, anyhow!("{why}")) {
-            eprintln!("Error: {e:?}");
-        }
-        1
+        Some(Cmd::Hook { .. }) => 0,
+        _ => 1,
     };
-    daemon::runtime::run(died, command(cmd))
-}
-
-/// With --json, every failure of these is JSON too.
-fn fails_in_json(cmd: &Cmd) -> bool {
-    matches!(
-        cmd,
-        Cmd::Init { json: true, .. }
-            | Cmd::Join { json: true, .. }
-            | Cmd::Link { json: true, .. }
-            | Cmd::Team { json: true }
-    )
+    daemon::runtime::build(code).block_on(command(cmd))
 }
 
 async fn command(cmd: Option<Cmd>) -> Result<()> {
@@ -420,7 +401,14 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
             std::process::exit(0)
         }
         Some(cmd) => {
-            let json = fails_in_json(&cmd);
+            // With --json, every failure is JSON too.
+            let json = matches!(
+                cmd,
+                Cmd::Init { json: true, .. }
+                    | Cmd::Join { json: true, .. }
+                    | Cmd::Link { json: true, .. }
+                    | Cmd::Team { json: true }
+            );
             cli(cmd).await.or_else(|e| json_error(json, e))
         }
         // `reason network` alone: get set up if needed, else show who's around.
