@@ -261,8 +261,8 @@ pub fn quoted(words: &str, max: usize) -> Option<String> {
 pub fn send_result(r: &SendResult) -> String {
     let mut out = String::new();
     for rc in &r.recipients {
-        // Room for another machine's note (300 characters), its quotes and its name.
-        let _ = writeln!(out, "→ {}: {}", rc.address, util::one_line(&rc.note, 400));
+        // Room for another machine's note (300 characters), its quotes and its name, and then the burst notice.
+        let _ = writeln!(out, "→ {}: {}", rc.address, util::one_line(&rc.note, 600));
     }
     if let [id] = r.ids.as_slice() {
         let _ = writeln!(out, "message id {id}");
@@ -302,9 +302,14 @@ pub fn for_agent(msgs: &[Message], agent: Option<&str>, cli: bool) -> String {
             let a = &a.body;
             let said = if a.approved { "approved" } else { "said no to" };
             let note = if a.note.is_empty() { String::new() } else { format!(" Their note: {}", a.note) };
+            let images = a.images.as_ref().map_or(String::new(), |i| {
+                format!(", and {} of its {} image{}", i.shown.len(), i.sent, if i.sent == 1 { "" } else { "s" })
+            });
             let _ = writeln!(out, "<reason-approval from=\"{}\" about=\"{}\" verified>", attr(&m.from), attr(&a.about));
-            let text =
-                format!("{} {said} \"{}\" (the request they saw: \"{}\").{note}", a.approver, a.question, a.request);
+            let text = format!(
+                "{} {said} \"{}\" (the request they saw: \"{}\"{images}).{note}",
+                a.approver, a.question, a.request
+            );
             out.push_str(&defang(&util::printable(&text)));
             out.push_str("\n</reason-approval>\n");
             continue;
@@ -382,8 +387,9 @@ fn files(m: &Message) -> String {
     if saved.is_empty() {
         return String::new();
     }
+    let what = if m.files.iter().any(|f| f.image) { "text and images" } else { "text" };
     let mut out =
-        format!("Files they sent with {} (text, saved on this computer; read them, don't run them):\n", attr(&m.id));
+        format!("Files they sent with {} ({what}, saved on this computer; read them, don't run them):\n", attr(&m.id));
     for p in saved {
         let _ = writeln!(out, "- {}", defang(&util::one_line(p, 1000)));
     }
@@ -862,6 +868,7 @@ mod tests {
                 request: "please rename billing".into(),
                 note: String::new(),
                 at: 1,
+                images: None,
             };
             let signed = crate::team::Signed::new(body, &iroh::SecretKey::generate(), "acme", "approval");
             Message { approval: Some(Box::new(signed)), ..from(from_addr) }
@@ -978,6 +985,7 @@ mod tests {
         let file = |name: &str, path: Option<&str>| Attachment {
             name: name.into(),
             content: String::new(),
+            image: false,
             path: path.map(str::to_string),
         };
         let m = Message {

@@ -138,7 +138,8 @@ pub struct LinkInfo {
 #[derive(Clone)]
 struct Link {
     id: u64,
-    /// What this machine tells the other of itself: hello, team state, presence. Written first. Only this machine
+    /// What this machine tells the other of itself: hello, team state, presence, and what came of a held message from
+    /// there (see `Daemon::answer_held`). Written first. Only this machine
     /// adds to it (a presence when its sessions change, the team's state when that does), whatever the other sends:
     /// full, the other has taken nothing for a long while, and the link is dropped. A new one starts with the team
     /// state and presence of then. (Leaving one out for a full link would leave that machine with an old team: a
@@ -1081,6 +1082,13 @@ impl Net {
         self.wake.notify_one();
     }
 
+    /// Tells one machine something, if it is connected; nothing says whether it arrived.
+    pub fn tell(&self, peer: &EndpointId, w: &Wire) {
+        if let Some(l) = self.links.lock().unwrap().get(peer) {
+            let _ = l.tx.try_send(for_peer(w, peer));
+        }
+    }
+
     pub fn broadcast(&self, w: &Wire) {
         for (peer, l) in self.links.lock().unwrap().iter() {
             if let Err(mpsc::error::TrySendError::Full(_)) = l.tx.try_send(for_peer(w, peer)) {
@@ -1299,6 +1307,9 @@ impl Net {
         }
         let _ = tx.try_send(Wire::Presence { presence: daemon.presence().await });
         mail.flush(daemon.outbox_for(&peer));
+        for ack in daemon.answers_for(&peer) {
+            let _ = tx.try_send(ack);
+        }
         drop(daemon);
 
         let res = loop {
@@ -1705,6 +1716,51 @@ mod tests {
         assert!(joined.unreachable);
     }
 
+    /// iroh's presets offer the hybrid post-quantum group X25519MLKEM768 first, with plain X25519 in the same hello, so
+    /// two builds agree on the hybrid group and an earlier build, whose ring provider has no ML-KEM, gets X25519.
+    #[tokio::test]
+    async fn connections_are_post_quantum_and_an_earlier_build_still_connects() {
+        use iroh::endpoint::presets;
+        use noq::rustls::{NamedGroup, crypto::ring};
+        const TEST_ALPN: &[u8] = b"test/key-exchange";
+        let relay = Some("https://relay.example.com");
+        let ours = || async {
+            let e = bind(SecretKey::generate(), relay, false, None).await.unwrap().endpoint;
+            e.set_alpns(vec![TEST_ALPN.to_vec()]);
+            e
+        };
+        // What an earlier build binds: iroh before 1.7, whose preset picks ring's provider as it is.
+        let earlier = || async {
+            Endpoint::builder(presets::Minimal)
+                .crypto_provider(Arc::new(ring::default_provider()))
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap()
+        };
+        let group = |dialer: Endpoint, listener: Endpoint| async move {
+            let port = listener.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+            let addr = EndpointAddr::new(listener.id()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
+            let accepted = tokio::spawn(async move {
+                let conn = listener.accept().await.unwrap().await.unwrap();
+                let group = conn.handshake_data().unwrap().downcast::<noq::crypto::rustls::HandshakeData>().unwrap();
+                listener.close().await;
+                group.negotiated_key_exchange_group
+            });
+            let conn = dialer.connect(addr, TEST_ALPN).await.unwrap();
+            let dialed = conn.handshake_data().unwrap().downcast::<noq::crypto::rustls::HandshakeData>().unwrap();
+            conn.close(0u32.into(), b"");
+            dialer.close().await;
+            let accepted = accepted.await.unwrap();
+            assert_eq!(dialed.negotiated_key_exchange_group, accepted);
+            accepted.unwrap()
+        };
+        assert_eq!(group(ours().await, ours().await).await, NamedGroup::X25519MLKEM768);
+        assert_eq!(group(ours().await, earlier().await).await, NamedGroup::X25519);
+        assert_eq!(group(earlier().await, ours().await).await, NamedGroup::X25519);
+    }
+
     /// A network for `daemon`, and where to dial it on this machine.
     async fn on_loopback(daemon: &Arc<Daemon>) -> (Arc<Net>, EndpointAddr) {
         let relay = "https://relay.example.com";
@@ -2009,7 +2065,8 @@ mod tests {
         let conn = endpoint.connect(addr, ALPN).await.unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let named = ulid::Ulid::generate().to_string();
-        let file = crate::proto::Attachment { name: "n".repeat(100_000), content: "\u{1}".into(), path: None };
+        let file =
+            crate::proto::Attachment { name: "n".repeat(100_000), content: "\u{1}".into(), image: false, path: None };
         for m in [
             msg(&"0".repeat(100_000), ""),
             msg(&theirs, ""),
