@@ -297,6 +297,14 @@ enum Cmd {
     Doctor,
     /// Update to the latest release (with the Reason CLI, `reason update` does it)
     Upgrade,
+    /// Re-apply agent wiring after the daemon installs this release: that of these agents
+    #[command(hide = true)]
+    RefreshWiring {
+        /// Print the agents whose wiring is exactly what this build writes, and change nothing
+        #[arg(long)]
+        unchanged: bool,
+        agents: Vec<String>,
+    },
     /// Called by agents' hooks
     #[command(hide = true)]
     Hook {
@@ -328,7 +336,12 @@ enum Cmd {
         wait: u64,
     },
     /// Run the MCP server on stdio (what agents launch)
-    Mcp,
+    Mcp {
+        /// Keep this agent's session out of the team's directory (also REASON_NETWORK_NO_REGISTER=1), e.g. for
+        /// scheduled tasks: it still sends, and replies to what it sent still reach it
+        #[arg(long)]
+        no_register: bool,
+    },
     /// Local JSON-lines transport for native agent adapters
     Bridge,
     /// Run the App-managed Antigravity delivery sidecar
@@ -346,7 +359,7 @@ fn main() -> Result<()> {
 }
 
 async fn command(cmd: Option<Cmd>) -> Result<()> {
-    if !matches!(cmd, Some(Cmd::Doctor)) {
+    if !matches!(cmd, Some(Cmd::Doctor | Cmd::RefreshWiring { .. })) {
         paths::migrate();
     }
     match cmd {
@@ -355,7 +368,9 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
             debuglog::flush();
             r
         }
-        Some(Cmd::Mcp) => mcp::run().await,
+        Some(Cmd::RefreshWiring { unchanged: true, .. }) => setup::print_unchanged(),
+        Some(Cmd::RefreshWiring { agents, .. }) => setup::refresh_wiring(&agents).await,
+        Some(Cmd::Mcp { no_register }) => mcp::run(no_register || paths::env_var_os("NO_REGISTER").is_some()).await,
         Some(Cmd::AntigravitySidecar) => antigravity::run().await,
         Some(Cmd::Bridge) => bridge::run().await,
         // Blocks this (the main) thread with AppKit's event loop; its daemon calls run on the runtime's workers.
@@ -530,6 +545,10 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 }
             };
             print!("{}", shown(&render::send_result(&r)));
+            // Queued mail is accepted. A mixed receipt may also have delivered mail, so don't signal a total failure.
+            if !r.recipients.is_empty() && r.recipients.iter().all(|rc| rc.state == "refused") {
+                bail!("message refused");
+            }
         }
         Cmd::Status { doing, name } => {
             let Some(key) = current_session() else {
@@ -750,7 +769,8 @@ async fn cli(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Daemon { .. }
-        | Cmd::Mcp
+        | Cmd::RefreshWiring { .. }
+        | Cmd::Mcp { .. }
         | Cmd::Bridge
         | Cmd::AntigravitySidecar
         | Cmd::Hook { .. }

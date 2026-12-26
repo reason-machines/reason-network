@@ -86,7 +86,7 @@ isn't kept, and it doesn't push later sessions to `-2`, `-3`.
   this computer. The CLI sets `reclaim` on its local `SetStatus` request. A relay retrying a hosted assistant's name
   leaves that flag unset, so the offline owner keeps its name and mail.
   After a reclaim, both conversations' unread mail goes to the new owner. Mail held for approval still needs approval.
-  Wake mail is delivered as on registration. FYI mail waits for its next natural pause.
+  Wake mail is delivered as on registration. FYI mail waits for its next natural pause, or accompanies a pushed wake message.
   The former owner gets a free name if it resumes. Live names, names kept on other machines, and permanent mailboxes
   cannot be reclaimed. During the first six hours after daemon startup, the old owner must have been seen live by
   this daemon and gone offline again. Startup grace uses the daemon's monotonic clock so changing the system time
@@ -214,7 +214,7 @@ that was removed while away is first sent the state that says so; strangers lear
 team id, the team link's secret, the inviting machine's relay and LAN address hints, and the keys of the inviting
 machine and up to two other members (online ones first).
 The link secret is a reusable invite in the team state (any member can show the link and any online member can
-redeem it), replaced with `reason-network link --new` and whenever someone is removed; removed machines are never sent it.
+redeem it), replaced with `reason-network link --new`, whenever someone is removed, and when it is shown after the machine that made it has left; removed machines are never sent it.
 It travels as the invite line, `Join the Reason Network: <team link>`, which the joiner pastes to their agent: they
 sign in with Reason, and their computer joins with a sign-in proof (see below). Four-word one-time codes
 (`reason-network invite --code`, ~41 bits) derive a temporary iroh key the inviting machine listens on, for joining
@@ -257,7 +257,12 @@ protected on that machine only.
 
 **Messages.** `Envelope{id: ulid, from, to, reply_to, thread, body, sent_at}` sent directly to each target
 machine on ALPN `tincan/1`, length-prefixed JSON frames. The receiver persists, then acks with
-`stored | delivered | held | refused`; later receipts (`delivered`, `read`) flow back. The sender keeps an
+`stored | delivered | held | refused`; later receipts (`delivered`, `read`) flow back. A held message gets a second
+ack once its person settles it (`released`, `turned_down`), so its sender's `message_status` moves from `held` to
+`accepted` or `rejected`; an engine from before that finds it out of its outbox, and ignores it. The second ack goes
+at once and again on each new link to the sender's machine, for as long as a receipt is kept (a week): nothing says it
+arrived, and a repeat changes nothing. Only the machine a message went to sets `held`, as it takes the message out of
+the outbox; only a machine of the person it went to moves it on, and only from `held`. The sender keeps an
 outbox and retries when the target machine comes back. A message's text is at most 64 KB; the receiver holds a
 teammate's message to that as well (and its files to theirs, below): one past it is refused, not retried, and none of it
 is kept. Mail for an offline session waits in the target
@@ -270,7 +275,7 @@ person's approval stays held across an explicit reclaim. If a kept session is fo
 the sender was told ("held until alex approves it; dropped if that session is gone for a day first"). Live sessions
 are marked seen every 10 minutes, so a daemon that stops without seeing them go keeps their names from then.
 
-**Files.** A message can carry small text files (`files: [{name, content}]`, at most 10, 256 KB each, 512 KB in all;
+**Files.** A message can carry PNG and JPEG images (below) and small text files (`files: [{name, content}]`, at most 10, 256 KB each, 512 KB in all;
 UTF-8 with no control characters but tab and line ends), inside the same envelope, so they are as authenticated as its
 text. The sender's client reads them from paths on its computer: a person's `send --file` from anywhere, an agent's
 `send_message` only from its own folder (its repository, or where it works; links resolved), none of that folder's
@@ -289,6 +294,12 @@ keeps at most 25 MB from one person, and takes at most 20 MB an hour from one pe
 message in its outbox. A machine's presence lists `features: ["files"]` when its engine takes them; an older engine
 would drop the field without a word, so for a machine that doesn't say so, the files are written out in the text as
 fenced blocks when that fits the 64 KB body limit, and the message is refused for that recipient otherwise.
+
+An image is a file with `image: true` and its bytes in base64: PNG or JPEG only, told by its first bytes and never by its
+name, at most 1 MB each and 1.5 MB in all, and 40 million pixels in all by their headers (a small file can unpack to gigabytes).
+Both daemons check that, and give the name the type's extension, so it opens as an image and nothing else. Nothing is
+stripped from one: a photo keeps its metadata. A machine that takes them lists `images` in `features`; one that doesn't
+is sent none, and the sender is told.
 
 Later (M4): an **anchor** is just a member daemon on an always-on box (VPS, Pi) with `role=anchor` that
 also holds mail for offline machines and keeps searchable team history. Same binary, no special server.
@@ -327,6 +338,19 @@ The key is `<agent>:<id>`, and it is what a name is kept for (above). Where each
 | `listen --as <name>`, `terminal` | the name | `cli:<name>` |
 | DeepSeek Harness, ZCode, other MCP clients | none | `proc:<pid>` (`REASON_NETWORK_SESSION`, when set, gives one) |
 
+`mcp --no-register` (`REASON_NETWORK_NO_REGISTER`) changes none of this: the session gets the key, name and mailbox it
+would have, and is marked unlisted. The server says so on its connection before it registers anything (`Unlisted`,
+which an older daemon refuses), with its agent's process once it knows it. A session that connection registers or
+finds, and one that process's hooks or Claude Code's registry make known while it is connected, carries the mark, kept
+with the remembered session, so it holds when its hooks bring it back, until a server without the flag registers or
+finds it. A client that names no session gets its agent's only busy one, which may be another server's: a server with
+the flag then leaves another agent process's session listed, and one without it leaves unlisted what a connected
+`--no-register` server holds. An unlisted session is left out of `who` (live or offline), of group sends, and of the
+sessions presence carries; presence names it among `known` and `kept`, as it does an offline session, so teammates'
+replies still resolve and the person's other machines don't give its name away. Sending, replies, `check_inbox`,
+`ask_user`, folders that are
+off and the repository on its messages are as for any session.
+
 A conversation keeps its name across a resume as long as its agent keeps the id (Claude Code does unless told to fork
 the session; `/clear` starts a new one).
 
@@ -352,6 +376,25 @@ Claude Code may list its inbox after starting the server: the server registers a
 until then the daemon posts into the one the registry lists, or leaves the mail for `check_inbox` and says so. A server
 asked to push with no inbox says so, and the mail is unread again: nobody is told it was delivered.
 
+**A write into the inbox is not the delivery.** It only says the bytes left. Claude Code writes each message it takes
+from its inbox into the conversation's transcript as it takes it, in a turn or not (a `queue-operation` entry,
+`enqueue`, with the text and so our message id), and the server tells the daemon a push was delivered once the
+transcript gains that id after the write. It looks in the conversation the session registered with and in the one its
+process is in now, so a message that lands after `/clear` arrived all the same. An id that doesn't turn up while the
+daemon keeps the push in flight (90 s) is not confirmed: the mail is unread again, as after a push with no inbox, and
+the session's next hook, `check_inbox` or registration shows it. Where nothing says this Claude Code writes such entries
+(no transcript yet, or none of its transcripts has one: an older Claude Code), or the pushed text names no id (an
+approval alone), the write is the delivery, as it was. So the first push into a new conversation still counts as
+delivered on the write when its server has seen no such entry before: the transcript is not there yet, or has none. From
+the first entry on, in that conversation or a later one of the same process, a push is looked for. The daemon looks the
+same way after its own post into a session without a server (above), as a session has none in the first moments after it
+is resumed; it remembers no entries from one post to the next, so there the conversation itself has to have one. If the
+post was lost and the session's server is up by then, the server pushes the mail. A message Claude Code holds for its
+user's approval is in the transcript at once too (a `system` entry), so it counts as delivered and isn't shown a second
+time. The entry says Claude Code took the message, not that the model saw it: a process killed in the moment between the
+two loses the message (seen when killed on purpose, #258). The entry that puts it in the conversation would say more,
+but for a few messages in a hundred it comes minutes later or not at all, and those would be pushed twice.
+
 ## Getting messages into agents
 
 The hard part. Each session advertises a **delivery tier** so senders know when it will be seen:
@@ -363,7 +406,7 @@ The hard part. Each session advertises a **delivery tier** so senders know when 
 | Agent | Tier | Mechanism |
 |---|---|---|
 | Claude Code | push | MCP child posts to the session's own inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`, `{"type":"user",…}` frame): delivered between tool calls, starts a turn if idle. Fallbacks: `asyncRewake` hook (documented idle wake), channels (`notifications/claude/channel`, needs a dev flag until allowlisted). |
-| Codex | push | While a turn runs (its rollout, the transcript its hooks name, records `task_started` and no end yet), however long: `PostToolUse` `additionalContext` at the next tool call, or Stop `decision:block`. If the turn ends without Stop (interrupted or failed), mail no hook took goes to `codex queue` within seconds. The directory follows the same record: a session its hooks left busy shows idle once every rollout they named (its own, and its subagents', whose hooks run as its own) records a turn's end after the last of them. Otherwise (idle, or no rollout known): `codex queue --thread <id>` / app-server `turn/start` (default daemon mode). Limit: if the daemon restarts while mail waits for a running turn, and the turn then ends without Stop before any of its hooks runs, the mail waits until the next prompt. Offline (a resumed thread fires no hook until its first turn) and seen within the last day, at send time: wake mail goes to `codex queue --thread <id>` too, which starts a turn when the thread is resumed; that turn's SessionStart registers it, and the mail counts as delivered once `codex queue` takes it (if that fails, the hooks show it, and its later offline mail waits for them until its next SessionStart or a `codex queue` that works). `codex queue` and thread names use the `CODEX_HOME` the session's hooks ran with. Hooks need one-time approval in `/hooks`. |
+| Codex | push | While a turn runs (its rollout, the transcript its hooks name, records `task_started` and no end yet), however long: `PostToolUse` `additionalContext` at the next tool call, or Stop `decision:block`. If the turn ends without Stop (interrupted or failed), mail no hook took goes to `codex queue` within seconds. The directory follows the same record: a session its hooks left busy shows idle once every rollout they named (its own, and its subagents', whose hooks run as its own) records a turn's end after the last of them. Otherwise (idle, or no rollout known): `codex queue --thread <id>` / app-server `turn/start` (default daemon mode). Limit: if the daemon restarts while mail waits for a running turn, and the turn then ends without Stop before any of its hooks runs, the mail waits until the next prompt. Offline (a resumed thread fires no hook until its first turn) and seen within the last day, at send time: wake mail goes to `codex queue --thread <id> --resume` (without the flag on a Codex that lacks it), which starts a turn at once where a shared app-server can load the thread, or else when the thread is resumed (Codex Desktop runs its own server, so its threads wait); Codex refuses an archived thread, whose mail stays unread here; that turn's SessionStart registers it, and the mail counts as delivered once `codex queue` takes it (if that fails, the hooks show it, and its later offline mail waits for them until its next SessionStart or a `codex queue` that works). `codex queue` and thread names use the `CODEX_HOME` the session's hooks ran with. Hooks need one-time approval in `/hooks`. |
 | opencode | push | Plugin (one file for 1.x and 2.x): `client.session.promptAsync` (1.x), `ctx.session.prompt` (2.x, where busy/idle come from `session.execution.*` events). |
 | pi | push | Extension (`~/.pi/agent/extensions/reason-network.ts`): registers the MCP server per session (`deferred`, with `REASON_NETWORK_SESSION`), `sendUserMessage` (`deliverAs: "steer"` mid-run, a new turn when idle), busy/idle from `agent_start`/`agent_settled`, the session name as `doing`. |
 | Hermes | pull by default; optional push | Native profile plugin over `reason-network bridge`. Explicit wake uses Hermes's permission-checked input queue and captured conversation route. Requires the companion, unreleased Hermes session APIs; see [setup and delivery](integrations/hermes/README.md). Queue acceptance acknowledges delivery, without claiming model completion; rejection leaves mail unread. |
@@ -410,28 +453,36 @@ Four tools, none of which an agent has to call unless it wants to message someon
   a PowerShell toast on Windows, at most one per person sending a minute, none for messages over 15 minutes old;
   a machine without a desktop says so. With `notify`, `to` may be your own user: then only the pop-up, on each of
   your machines that is on (an agent that needs its user).
-- `check_inbox(wait_secs?)`: unread messages; can block waiting for a reply.
-- `ask_user(question, about?)`: asks the session's own person with a pop-up on its machine and waits (up to 10
-  minutes) for Approve or Deny, with a note: on macOS and Windows a floating panel that doesn't take the keyboard
-  (Return approves once it is clicked into, Escape denies), on Linux a notification with buttons (no note; libnotify
-  0.7.10+). The answer is the tool's result, not a message: only the pop-up on that machine gives it. One question per
-  session is up at a time (asking it again waits for it, another is refused until then); it stays up an hour, and an
-  answer after the call gave up comes as an ordinary message from `<person>/terminal`. No desktop: an error, so the
-  agent asks in its own session. With `about` (the id of a teammate's message to this session), the pop-up shows that
-  request first, in its sender's words (up to 500 characters, marked where cut), then the agent's question in the room
-  left (a panel cuts the question first and the request only after it, and says how much of each it showed; a Linux
-  notification shows what its server shows; direction overrides and invisible characters are left out of what's shown
-  and signed, though glyphs drawn over each other can still hide text the panel laid out); the answer also goes to the
-  request's sender, from the asking session or the person's terminal if it has gone, as an `Approval` holding what was
-  shown (the request's id and sender, the approver, the decision, the request, the question, the note, the time),
-  signed with this machine's key like the team's own entries. The receiving machine keeps it only if the machine that
-  sent it signed it, as its own person, for the session it arrived at; anything else is dropped, and the message says
-  it didn't verify. Which request it answers is the approver's machine's word, so agents see `<reason-approval from=…
-  about=… verified>` and check `from` is the person they asked and `about` their request; older machines see the plain
-  text. It proves the approver's machine recorded its person's answer: an agent can't write one, and release builds
-  use only the system's own dialog programs, which keeps an agent from simply starting the engine with a stand-in that
-  answers. That is a speed bump, not a guarantee: software that controls the approver's machine can still sign (the
-  machine's key is a file there, and it could build its own engine).
+- `check_inbox(wait_secs?)`: unread messages; can block waiting for a reply. Hidden when Claude Code's MCP server
+  knows its push inbox; pending FYI mail comes with the next pushed wake message, before it and at most about 16 KB of
+  it at a time, without waking the session on its own. The unread notice names `check_inbox` for pull-only sessions, even before they list tools.
+- `ask_user(question, approval?, about?)`: asks the session's own person with a pop-up on its machine and waits (up to
+  10 minutes). An open question gets a reply box, with an image if they pick one; what they write is an answer, never
+  an approval, whatever it says, and is never signed as one. Only with `approval` are there Yes and No, with a note,
+  and only a click on Yes approves (Return in the note doesn't, Escape is No). On macOS and Windows it is a floating
+  panel that doesn't take the keyboard and fades out once answered; on Linux a notification with buttons (libnotify
+  0.7.10+), with no note, and no reply box: an open question there offers to be answered in the session. Images that
+  came with the request are shown, and open larger on a click; when some can't be, it says how many are. The answer is the tool's result, not a message: only
+  the pop-up on that machine gives it. One question per session is up at a time (asking it again waits for it, another
+  is refused until then); it stays up an hour, and an answer after the call gave up comes as an ordinary message from
+  `<person>/terminal`. No desktop: an error, so the agent asks in its own session. With `about` (the id of a
+  teammate's message to this session), the pop-up shows that request first, in its sender's words (up to 500
+  characters, marked where cut), then the agent's question in the room left (a panel cuts the question first and the
+  request only after it, and says how much of each it showed; a Linux notification shows what its server shows;
+  direction overrides and invisible characters are left out of what's shown and signed, though glyphs drawn over each
+  other can still hide text the panel laid out); a reply also goes to the request's sender, as an ordinary message
+  that says it is no approval; a yes or no goes to them from the asking session or the person's terminal if it has
+  gone, as an `Approval` holding what was shown (the request's id and sender, the approver, the decision, the request,
+  the question, the note, the time, and which of its images were shown, by BLAKE3 hash: only those the panel says it
+  drew, and whose file was the same before and after; a notification doesn't say, so none), signed with this machine's
+  key like the team's own entries. The receiving machine keeps it only if the machine that sent it signed it, as its
+  own person, for the session it arrived at; anything else is dropped, and the message says it didn't verify. Which
+  request it answers is the approver's machine's word, so agents see `<reason-approval from=… about=… verified>` and
+  check `from` is the person they asked and `about` their request; older machines see the plain text. It proves the
+  approver's machine recorded its person's answer: an agent can't write one, and release builds use only the system's
+  own dialog programs, which keeps an agent from simply starting the engine with a stand-in that answers. That is a
+  speed bump, not a guarantee: software that controls the approver's machine can still sign (the machine's key is a
+  file there, and it could build its own engine).
 
 For transcript-backed adapters, Reason Network reads activity from what agents record anyway (`doing.rs`): the
 session's title (Claude Code's `ai-title` transcript entries, Codex's thread names in
@@ -480,12 +531,16 @@ not approve. Nothing changes how an agent works when it isn't messaging.
   its user unless the setting is `accept`. A session without a `reason-network mcp` of its own (open before setup, or
   its server turned off or crashed) gets the daemon's post directly, as a stranger; `send` says so when the transcript
   shows that mode (state `pushed`, note `held by Claude Code…`).
-- Loop guard: rate limit per sender, and a cap on consecutive agent↔agent messages in a thread without
-  any human input.
+- Loop guard: it tells agents, and never needs a person. From the 12th message in 10 minutes from one session to
+  another, each send's note says how many there were and asks for several points in one message; they are all delivered,
+  as some work needs that many. The 101st is refused by the sender's own machine, with a note that says to stop if it is
+  a loop and to wait a few minutes if not. Each direction has its own count, and a person's terminal
+  (`<person>/terminal`) isn't counted. An engine up to 0.12.18 still refuses the 13th message to its sessions.
+- Rate limit: a machine takes 60 messages a minute from one teammate's machine; more are deferred, not dropped.
 - Group guard: an agent's `*`, `person/*` or `repo:` message is refused before it goes anywhere, so it picks one
   session. Only a sender that is `<person>/terminal` may use them: the CLI without `--from` when someone sits at the
   terminal, or `--from <you>/terminal` from a script. A machine also refuses a group message from a teammate's agent
-  (an older Reason Network's). It doesn't stop a teammate's agent from messaging your sessions one by one; the loop guard
+  (an older Reason Network's). It doesn't stop a teammate's agent from messaging your sessions one by one; the rate limit
   and the inbound policy cover that.
 - Relays see ciphertext only (and which machines talk to which); the default one is Reason's. With its own relay, a
   team's machines contact neither Reason's relay nor n0.
@@ -555,8 +610,9 @@ Or paste the invite line into any agent.
 | `share_unmanaged` | `false` | show teammates Claude Code sessions that don't have Reason Network loaded |
 | `tray` | `true` | macOS: show the menu bar icon while the background service runs |
 | `lan` | `true` | find teammates on the local network (mDNS) |
-| `auto_update` | `true` | install new releases when they come out (checked every few hours) |
+| `auto_update` | `true` | install new releases when they come out (checked every few hours). A folder set by `REASON_NETWORK_HOME` (or `TINCAN_HOME`) needs a `config.toml` or team membership |
 | `reason` | `false` | list your live Reason sessions (set by `reason-network setup`) |
+| `relay_tls` | `embedded` | `"system"` verifies relay and other non-peer TLS (e.g. pkarr publishing) against the operating system's certificate store instead of the compiled-in roots; for a TLS-inspecting proxy (read when the daemon starts) |
 | `debug_log` | `false` | write the networking library's events to `debug.log`, on this computer only (read when the daemon starts) |
 | `inbound` | accept | see above |
 | `folders` | none | folders whose sessions are never shared, e.g. `"~/personal" = "off"` (`reason-network folder <path> off`, `on` undoes it) |
@@ -573,8 +629,10 @@ run (Codex before `/hooks` trusts them) is judged by the MCP process's folder.
 ## Troubleshooting
 
 - **`reason-network doctor`** checks the daemon, the team connection (direct or relayed, per machine) and every agent.
-  An update doesn't redo what `setup` wrote into an agent, so `doctor` runs `setup` as a dry run for each agent that is
-  wired and says when it would change something; `reason-network setup` brings it up to date.
+  After a standalone auto-update, the newly installed binary refreshes the wiring of agents already set up where it was
+  still exactly what the build before it writes. Anything else in it is taken as the person's own change (an approval
+  taken back, a hook removed) and stays; so does wiring an older build left, until `setup` runs once. The daemon restarts
+  even if a refresh fails. `doctor` checks whether wiring is out of date; `reason-network setup` refreshes by hand.
 - **An agent doesn't have the Reason Network tools:** restart that session; agents load MCP servers at startup.
 - **A teammate shows as offline:** their machine is asleep or Reason Network isn't running there (`reason-network doctor` on
   their side). Messages wait in your outbox and go out when they're back. If it was off while the team changed
