@@ -64,6 +64,8 @@ mod tests {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("daemon::runtime::tests::{name}"), "--nocapture"])
             .env(CHILD, "1")
+            // A daemon that restarts removes its socket: never the one of whoever runs the tests.
+            .env("REASON_NETWORK_HOME", std::env::temp_dir().join(format!("rn-{}", std::process::id())))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -128,5 +130,34 @@ mod tests {
         let exiting: Vec<&str> = said.lines().filter(|l| l.contains(EXITING)).collect();
         assert!(said.contains("woken") && exiting.len() == 1 && exiting[0].starts_with('['), "{said}");
         assert!(!said.contains("still running"), "{said}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_lets_a_slow_reply_out_first() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (code, said) = in_a_daemon("a_restart_lets_a_slow_reply_out_first", || async {
+            let d = Arc::new(super::super::test_daemon(Default::default()));
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            tokio::spawn(d.clone().serve(server));
+            let (rd, mut wr) = client.into_split();
+            // An invite waits for the network's lock, so its reply is still owed when the restart is asked for.
+            let busy = d.net_lock.lock().await;
+            wr.write_all(b"{\"id\":1,\"op\":\"invite\"}\n").await.unwrap();
+            while Arc::strong_count(&d.replies) == 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            d.restart_soon();
+            tokio::spawn(async move {
+                let reply = BufReader::new(rd).lines().next_line().await;
+                println!("got {reply:?}");
+            });
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            drop(busy);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            println!("still running");
+        });
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains("got Ok(Some(") && !said.contains("still running"), "{said}");
     }
 }

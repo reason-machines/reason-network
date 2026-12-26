@@ -152,6 +152,8 @@ pub struct Daemon {
     asks: Mutex<HashMap<String, ask::Asking>>,
     /// Until this deadline, sessions that were live before startup get time to register again.
     startup_grace_ends: Instant,
+    /// Held once more by each request whose reply isn't written yet: a restart waits for those (see `replies_out`).
+    replies: Arc<()>,
     /// Whether the log says presence names only some of the names kept here.
     capped: std::sync::atomic::AtomicBool,
     /// Until when Reason sessions are listed without `--fields`, which the installed `reason` refused.
@@ -383,6 +385,7 @@ impl Daemon {
             asks: Mutex::new(HashMap::new()),
             startup_grace_ends: Instant::now() + sessions::startup_grace(),
             plain_until: Mutex::new(None),
+            replies: Default::default(),
             capped: Default::default(),
             #[cfg(test)]
             fake_bins: Default::default(),
@@ -425,7 +428,8 @@ impl Daemon {
     }
 
     async fn serve(self: Arc<Self>, stream: ipc::Accepted) {
-        let (rd, mut wr) = tokio::io::split(stream);
+        let (rd, wr) = tokio::io::split(stream);
+        let wr = Arc::new(tokio::sync::Mutex::new(wr));
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let conn = {
             let mut g = self.inner.lock().unwrap();
@@ -434,10 +438,11 @@ impl Daemon {
             g.conns.insert(id, tx.clone());
             id
         };
+        let out = wr.clone();
         let writer = tokio::spawn(async move {
             while let Some(mut line) = rx.recv().await {
                 line.push('\n');
-                if wr.write_all(line.as_bytes()).await.is_err() {
+                if out.lock().await.write_all(line.as_bytes()).await.is_err() {
                     break;
                 }
             }
@@ -455,14 +460,17 @@ impl Daemon {
                 }
             };
             let wait = matches!(f.body, Request::Inbox { .. } | Request::Ask { .. });
-            let (this, tx) = (self.clone(), tx.clone());
+            let (this, wr) = (self.clone(), wr.clone());
+            let owed = (!wait).then(|| self.replies.clone());
             // Each request runs on its own task: an inbox long-poll must not block the connection.
             let task = async move {
                 let reply = match this.handle(conn, f.body).await {
                     Ok(v) => Reply::ok(f.id, v),
                     Err(e) => Reply::err(f.id, e),
                 };
-                let _ = tx.send(serde_json::to_string(&reply).expect("reply serializes"));
+                let line = serde_json::to_string(&reply).expect("reply serializes") + "\n";
+                let _ = wr.lock().await.write_all(line.as_bytes()).await;
+                drop(owed);
             };
             if wait {
                 waits.spawn(task);
@@ -612,12 +620,23 @@ impl Daemon {
         }
     }
 
+    /// Waits until every reply under way is written, at most `most`.
+    async fn replies_out(&self, most: Duration) {
+        let end = Instant::now() + most;
+        while Arc::strong_count(&self.replies) > 1 && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Exits shortly (after the reply goes out). The service manager, or the next client, starts a fresh
     /// daemon, which picks up changed config and team state.
     fn restart_soon(self: &Arc<Self>) {
         let this = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(150)).await;
+            // On a busy machine a reply can take longer, and a join that worked then ended in "connection closed".
+            // Less than the 5 s a command waits for this daemon to go (`wait_exit`).
+            this.replies_out(Duration::from_secs(2)).await;
             if let Some(net) = this.net() {
                 net.shutdown().await;
             }
