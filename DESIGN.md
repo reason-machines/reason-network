@@ -581,8 +581,9 @@ Or paste the invite line into any agent.
 - **M2, adapters** (done): Codex (`codex queue` + hooks), Command Code (stdio MCP + hooks), Cursor, Gemini,
   Copilot (hooks), opencode (plugin); `setup [--remove]`, launchd/systemd service, `doctor`. Amp: MCP only, by hand.
 - **M3, ship** (done): GitHub Actions builds for macOS, Linux and Windows; `install.sh` / `install.ps1` (install and
-  join in one line, or hand over to the Reason CLI), with the release. Standalone installs update themselves; the
-  Reason CLI pins its own. Later: Homebrew.
+  join in one line, or hand over to the Reason CLI), with the release. Standalone installs update themselves, from
+  the checksums in the release's signed manifest (`src/release.rs`) once a build has the release key; the Reason CLI
+  pins its own. Later: Homebrew.
 - **M4, team features**: file-overlap warnings ("bob/api-codex is also editing src/auth.rs", from
   `PostToolUse` edit paths), anchor mailbox and history, hold/approve notifications, web dashboard.
 
