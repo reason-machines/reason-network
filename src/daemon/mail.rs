@@ -1677,6 +1677,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         let to = d.hook(hook("tool")).await.unwrap().address.unwrap();
         let res = d.send("codex:1".into(), &to, "first", None, true, false, None, Vec::new()).await.unwrap();
@@ -1924,6 +1925,7 @@ mod tests {
             name: None,
             dirs: Vec::new(),
             codex_home: home.map(str::to_string),
+            no_transcript: false,
         }
     }
 

@@ -395,12 +395,11 @@ impl Daemon {
         Ok(daemon)
     }
 
-    /// The agent's own CLI `bin` on this machine (in a test, its fake).
+    /// The agent's own CLI `bin` on this machine. In a test only its fake: never the CLI of whoever runs the tests.
     fn agent_bin(&self, bin: &str) -> Option<std::path::PathBuf> {
         #[cfg(test)]
-        if let Some(fake) = self.fake_bins.lock().unwrap().get(bin) {
-            return Some(fake.clone());
-        }
+        return self.fake_bins.lock().unwrap().get(bin).cloned();
+        #[cfg(not(test))]
         crate::agent::find_bin(bin)
     }
 

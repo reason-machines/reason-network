@@ -993,6 +993,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         reg("claude-code", "sender", 1, Some("sender"));
         // Told at its start who it is: `api-claude`.
@@ -1119,6 +1120,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         assert_eq!(d.hook(prompt).await.unwrap().address, Some(d.addr("site-codex")));
         let text = list_team(&d, None, false).await;
@@ -1315,6 +1317,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         }
     }
 

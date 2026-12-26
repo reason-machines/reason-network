@@ -332,7 +332,7 @@ The key is `<agent>:<id>`, and it is what a name is kept for (above). Where each
 | Agent | Id | From |
 |---|---|---|
 | Claude Code | session id | `CLAUDE_CODE_SESSION_ID`, hooks' `session_id`, `~/.claude/sessions/<pid>.json` |
-| Codex | thread id | `_meta.sessionId` / `threadId`, `CODEX_THREAD_ID`, hooks' `session_id` |
+| Codex | thread id | `_meta.sessionId` / `threadId`, `CODEX_THREAD_ID`, hooks' `session_id` (never a new session for a thread that keeps no transcript, such as the app's own title threads) |
 | opencode | session id | `_meta["ai.opencode/sessionID"]`, `OPENCODE_SESSION_ID`, the plugin's `--session` |
 | pi | session id | the extension's `REASON_NETWORK_SESSION` and `--session` |
 | Hermes | profile-scoped conversation id | profile name, hash of the plugin state directory, and captured route key (or session id); compaction keeps the registered identity |
