@@ -31,7 +31,7 @@ mod usage;
 mod util;
 mod wizard;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use client::Link;
 use proto::*;
@@ -363,7 +363,33 @@ enum Cmd {
 fn main() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
-    daemon::runtime::build(matches!(cmd, Some(Cmd::Daemon { .. }))).block_on(command(cmd))
+    if matches!(cmd, Some(Cmd::Daemon { .. })) {
+        return daemon::runtime::daemon().block_on(command(cmd));
+    }
+    let (hook, json) = (matches!(cmd, Some(Cmd::Hook { .. })), cmd.as_ref().is_some_and(fails_in_json));
+    let died = move |why: &str| {
+        // A hook never fails its agent.
+        if hook {
+            eprintln!("Error: {why}");
+            return 0;
+        }
+        if let Err(e) = json_error::<()>(json, anyhow!("{why}")) {
+            eprintln!("Error: {e:?}");
+        }
+        1
+    };
+    daemon::runtime::run(died, command(cmd))
+}
+
+/// With --json, every failure of these is JSON too.
+fn fails_in_json(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Init { json: true, .. }
+            | Cmd::Join { json: true, .. }
+            | Cmd::Link { json: true, .. }
+            | Cmd::Team { json: true }
+    )
 }
 
 async fn command(cmd: Option<Cmd>) -> Result<()> {
@@ -394,14 +420,7 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
             std::process::exit(0)
         }
         Some(cmd) => {
-            // With --json, every failure is JSON too.
-            let json = matches!(
-                cmd,
-                Cmd::Init { json: true, .. }
-                    | Cmd::Join { json: true, .. }
-                    | Cmd::Link { json: true, .. }
-                    | Cmd::Team { json: true }
-            );
+            let json = fails_in_json(&cmd);
             cli(cmd).await.or_else(|e| json_error(json, e))
         }
         // `reason network` alone: get set up if needed, else show who's around.

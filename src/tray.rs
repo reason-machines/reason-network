@@ -67,6 +67,7 @@ mod mac {
         let (tx, updates) = mpsc::channel();
         let (act, actions) = amsc::unbounded_channel();
         tokio::spawn(poll(tx, actions));
+        crate::daemon::runtime::left_to_workers();
 
         let parent = util::parent_pid();
         let mut shown: Option<Box<View>> = None;
