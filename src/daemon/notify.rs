@@ -83,6 +83,7 @@ function run([title, body, icon]) {
   const panel = alert.window
   panel.styleMask = panel.styleMask | 128 // non-activating
   panel.level = 8
+  panel.becomesKeyOnlyIfNeeded = true // or it takes the keyboard as it opens
   panel.collectionBehavior = 1 | 256 // on every Space, and over full-screen apps
   panel.center
   panel.orderFrontRegardless
