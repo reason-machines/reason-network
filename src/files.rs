@@ -1,10 +1,11 @@
-//! Small text files carried in a message: read from paths on the sender's computer, checked against the limits on both
+//! Small text files and images carried in a message: read from paths on the sender's computer, checked against the limits on both
 //! sides, and saved in the recipient's inbox folder (`<state home>/inbox/<folder>/<name>`, the folder named by a local
 //! id, never the sender's), never executable and never opened. They travel inside the message itself, so they are as
 //! authenticated as its text.
 
 use crate::{proto::Attachment, render};
 use anyhow::{Result, anyhow, bail};
+use data_encoding::BASE64;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Read,
@@ -21,17 +22,26 @@ const MAX_NAME: usize = 100;
 const MAX_NAME_BYTES: usize = 200;
 /// What a machine's presence lists when its engine takes files. One that doesn't would drop them.
 pub const FEATURE: &str = "files";
+/// And when it takes images among them: an older one would save their base64 as text.
+pub const IMAGES: &str = "images";
+/// An image can be this big, and a message's images this big together: in base64, with its text files, they fit a frame.
+pub const MAX_IMAGE: usize = 1024 * 1024;
+pub const MAX_IMAGES_TOTAL: usize = 1536 * 1024;
+/// And a message's images have at most this many pixels together: a small file can unpack to more than a computer's
+/// memory.
+const MAX_PIXELS: u64 = 40_000_000;
 /// A message's files are kept for a day once it was read, and at most a week unread (or held).
 pub const KEEP_MS: i64 = 86_400_000;
 pub const KEEP_UNREAD_MS: i64 = 7 * 86_400_000;
 /// The most this machine keeps of teammates' files (saved, and held for approval), and takes from one person in an
-/// hour. Past either, a teammate's machine is asked to retry later.
+/// hour, their messages' text counted too. Past either, a teammate's machine is asked to retry later.
 pub const QUOTA_TOTAL: usize = 100 * 1024 * 1024;
 pub const QUOTA_SENDER_HOUR: usize = 20 * 1024 * 1024;
 /// And keeps at most this much from one person, so no teammate can take all of it.
 pub const QUOTA_SENDER_KEPT: usize = 25 * 1024 * 1024;
 
-const TEXT_ONLY: &str = "only text files can be sent (markdown, source code, JSON, logs, config)";
+const TEXT_ONLY: &str =
+    "only text files (markdown, source code, JSON, logs, config) and PNG or JPEG images can be sent";
 
 /// Where an agent's `send_message` may read files from: its own folder (its repository, or where it works), and none of
 /// that folder's hidden files or folders, nor anything under the places that hold credentials or Reason Network's state.
@@ -145,7 +155,15 @@ fn read_from(
         }
         // However big it says it is (or grows to), no more than the limit and a byte is read.
         let mut bytes = Vec::new();
-        file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes).map_err(|e| anyhow!("can't read {p}: {e}"))?;
+        file.take(MAX_IMAGE as u64 + 1).read_to_end(&mut bytes).map_err(|e| anyhow!("can't read {p}: {e}"))?;
+        let name = path.file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned());
+        if Format::of(&bytes).is_some() {
+            if bytes.len() > MAX_IMAGE {
+                bail!("{p} is over {0} KB; an image can be at most {0} KB", MAX_IMAGE / 1024);
+            }
+            files.push(Attachment { name, content: BASE64.encode(&bytes), image: true, path: None });
+            continue;
+        }
         if bytes.len() > MAX_FILE {
             bail!(
                 "{p} is over {} KB; a file can be at most {} KB (send a link for bigger ones)",
@@ -153,9 +171,7 @@ fn read_from(
                 MAX_FILE / 1024
             );
         }
-        let content = text(p, bytes)?;
-        let name = path.file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned());
-        files.push(Attachment { name, content, path: None });
+        files.push(Attachment { name, content: text(p, bytes)?, image: false, path: None });
     }
     check(files)
 }
@@ -168,16 +184,131 @@ fn text(name: &str, bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| anyhow!("{name} isn't UTF-8 text: {TEXT_ONLY}"))
 }
 
+/// The image types that are taken. Every system draws both with its own decoder; SVG (which can hold scripts and links)
+/// and the rest are refused.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Format {
+    Png,
+    Jpeg,
+}
+
+impl Format {
+    /// By how the file starts, never by its name.
+    fn of(bytes: &[u8]) -> Option<Format> {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Some(Format::Png)
+        } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            Some(Format::Jpeg)
+        } else {
+            None
+        }
+    }
+
+    /// `name` ending as this type does, so whatever opens the file by its name takes it for an image.
+    fn named(self, name: &str) -> String {
+        let (ends, ext): (&[&str], _) = match self {
+            Format::Png => (&[".png"], ".png"),
+            Format::Jpeg => (&[".jpg", ".jpeg"], ".jpg"),
+        };
+        let lower = name.to_lowercase();
+        if ends.iter().any(|e| lower.ends_with(e)) { name.to_string() } else { shorten(&format!("{name}{ext}"), "") }
+    }
+
+    /// Its width and height, as its header gives them.
+    fn dimensions(self, b: &[u8]) -> Option<(u32, u32)> {
+        let u16_at = |i: usize| Some(u32::from(u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?)));
+        let u32_at = |i: usize| Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?));
+        match self {
+            // The header chunk comes first, and is 13 bytes.
+            Format::Png => (b.get(8..16)? == b"\0\0\0\rIHDR").then_some((u32_at(16)?, u32_at(20)?)),
+            // The markers a real one has before its data, and one frame header.
+            Format::Jpeg => {
+                let (mut i, mut size) = (2, None);
+                loop {
+                    if *b.get(i)? != 0xff {
+                        return None;
+                    }
+                    let marker = *b.get(i + 1)?;
+                    // Padding.
+                    if marker == 0xff {
+                        i += 1;
+                        continue;
+                    }
+                    let len = u16_at(i + 2)? as usize;
+                    if len < 2 {
+                        return None;
+                    }
+                    match marker {
+                        // The picture's data: the header is over.
+                        0xda => return size,
+                        // The frame header of a kind that is in use: length, precision, height, width.
+                        0xc0..=0xc2 | 0xc9 | 0xca if size.is_none() => size = Some((u16_at(i + 7)?, u16_at(i + 5)?)),
+                        // Tables, the restart interval, application data and comments.
+                        0xc4 | 0xcc | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => {}
+                        _ => return None,
+                    }
+                    i += 2 + len;
+                }
+            }
+        }
+    }
+}
+
+/// The type of an image and its pixels, if it is one that is taken: small enough, as a file and unpacked.
+fn image(name: &str, bytes: &[u8]) -> Result<(Format, u64)> {
+    if bytes.len() > MAX_IMAGE {
+        bail!("{name} is over {0} KB; an image can be at most {0} KB", MAX_IMAGE / 1024);
+    }
+    let format = Format::of(bytes).ok_or_else(|| anyhow!("{name} isn't a PNG or JPEG image"))?;
+    match format.dimensions(bytes) {
+        Some((w, h)) if w > 0 && h > 0 => {
+            let pixels = u64::from(w) * u64::from(h);
+            if pixels > MAX_PIXELS {
+                bail!("{name} is {w} x {h}; an image can have at most {} million pixels", MAX_PIXELS / 1_000_000);
+            }
+            Ok((format, pixels))
+        }
+        _ => bail!("{name} is a damaged image"),
+    }
+}
+
+/// The hash of the image saved at `path`, if it is still one that is taken.
+pub fn image_hash(path: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(MAX_IMAGE as u64 + 1).read_to_end(&mut bytes).ok()?;
+    image("", &bytes).ok()?;
+    Some(blake3::hash(&bytes).to_hex().to_string())
+}
+
 /// Holds files to the limits and gives them safe, distinct names. Both sides run it: the sender's daemon, and the
 /// recipient's, which takes nothing a peer sends on trust. Text has no control characters but tab and line ends.
 pub fn check(files: Vec<Attachment>) -> Result<Vec<Attachment>> {
     if files.len() > MAX_FILES {
         bail!(too_many(files.len()));
     }
-    let mut total = 0;
+    let (mut total, mut images, mut pixels) = (0, 0, 0);
     let mut taken = HashSet::new();
     let mut out = Vec::with_capacity(files.len());
     for f in files {
+        if f.image {
+            // Longer than the biggest image is in base64: not worth decoding.
+            if f.content.len() > MAX_IMAGE.div_ceil(3) * 4 {
+                bail!("{} is over {1} KB; an image can be at most {1} KB", f.name, MAX_IMAGE / 1024);
+            }
+            let bytes = BASE64.decode(f.content.as_bytes()).map_err(|_| anyhow!("{} is a damaged image", f.name))?;
+            let (format, unpacked) = image(&f.name, &bytes)?;
+            images += bytes.len();
+            if images > MAX_IMAGES_TOTAL {
+                bail!("the images come to more than {0} KB; a message carries at most {0} KB", MAX_IMAGES_TOTAL / 1024);
+            }
+            pixels += unpacked;
+            if pixels > MAX_PIXELS {
+                bail!("the images come to more than {} million pixels together", MAX_PIXELS / 1_000_000);
+            }
+            let name = distinct(&format.named(&safe_name(&f.name)), &mut taken);
+            out.push(Attachment { name, content: f.content, image: true, path: None });
+            continue;
+        }
         if f.content.len() > MAX_FILE {
             bail!(too_big(&f.name, f.content.len()));
         }
@@ -193,12 +324,12 @@ pub fn check(files: Vec<Attachment>) -> Result<Vec<Attachment>> {
             );
         }
         let name = distinct(&safe_name(&f.name), &mut taken);
-        out.push(Attachment { name, content: f.content, path: None });
+        out.push(Attachment { name, content: f.content, image: false, path: None });
     }
     Ok(out)
 }
 
-/// The text of files, in bytes.
+/// What files take in a message (their text, and images in base64), in bytes.
 pub fn size(files: &[Attachment]) -> usize {
     files.iter().map(|f| f.content.len()).sum()
 }
@@ -260,13 +391,9 @@ fn reserved(name: &str) -> bool {
 /// Zero-width, direction, tag and other invisible characters (and line separators), which could make a name read as
 /// another.
 fn invisible(c: char) -> bool {
-    matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{3164}' | '\u{FEFF}')
-        || matches!(c, '\u{FFA0}' | '\u{2028}' | '\u{2029}')
-        || ('\u{200B}'..='\u{200F}').contains(&c)
-        || ('\u{202A}'..='\u{202E}').contains(&c)
-        || ('\u{2060}'..='\u{206F}').contains(&c)
+    crate::util::hidden(c)
+        || matches!(c, '\u{34F}' | '\u{180E}' | '\u{2028}' | '\u{2029}' | '\u{200C}' | '\u{200D}')
         || ('\u{FE00}'..='\u{FE0F}').contains(&c)
-        || ('\u{E0000}'..='\u{E007F}').contains(&c)
 }
 
 /// `name` with `suffix` (such as `-2`) before its extension, cut to [`MAX_NAME`] characters and [`MAX_NAME_BYTES`]
@@ -327,7 +454,7 @@ pub fn save(dir: &Path, files: &[Attachment]) -> Result<Vec<Attachment>> {
     let mut saved = Vec::with_capacity(files.len());
     for (i, f) in files.iter().enumerate() {
         match save_one(dir, f) {
-            Ok(name) => saved.push(Attachment { name, content: String::new(), path: None }),
+            Ok(name) => saved.push(Attachment { name, content: String::new(), image: f.image, path: None }),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(dir);
                 return Err(anyhow!("can't save file {} of the message: {}", i + 1, e.kind()));
@@ -338,6 +465,11 @@ pub fn save(dir: &Path, files: &[Attachment]) -> Result<Vec<Attachment>> {
 }
 
 fn save_one(dir: &Path, f: &Attachment) -> std::io::Result<String> {
+    let bytes = if f.image {
+        std::borrow::Cow::Owned(BASE64.decode(f.content.as_bytes()).map_err(std::io::Error::other)?)
+    } else {
+        std::borrow::Cow::Borrowed(f.content.as_bytes())
+    };
     let mut name = f.name.clone();
     for n in 2.. {
         let mut opts = std::fs::OpenOptions::new();
@@ -346,7 +478,7 @@ fn save_one(dir: &Path, f: &Attachment) -> std::io::Result<String> {
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         match opts.open(dir.join(&name)) {
             Ok(mut file) => {
-                std::io::Write::write_all(&mut file, f.content.as_bytes())?;
+                std::io::Write::write_all(&mut file, &bytes)?;
                 mark_downloaded(&dir.join(&name));
                 return Ok(name);
             }
@@ -391,23 +523,27 @@ pub fn located(dir: &Path, files: &[Attachment]) -> Vec<Attachment> {
         .map(|f| Attachment {
             name: f.name.clone(),
             content: String::new(),
+            image: f.image,
             path: Some(dir.join(&f.name).display().to_string()),
         })
         .collect()
 }
 
-/// What each teammate sent in files in the last hour, against [`QUOTA_SENDER_HOUR`] and [`QUOTA_TOTAL`].
+/// What each teammate sent in text and files in the last hour, against [`QUOTA_SENDER_HOUR`] and [`QUOTA_TOTAL`].
 #[derive(Default)]
 pub struct Quota {
     recent: HashMap<String, VecDeque<(Instant, usize)>>,
 }
 
 impl Quota {
-    /// Takes `bytes` of files from `sender`, with `kept` bytes of teammates' files on this machine already (`from_sender`
-    /// of them that person's), or says why not (a teammate's machine retries later).
-    pub fn admit(
+    /// Whether a message of `text` bytes with `bytes` of files from `sender` may be taken, with `kept` bytes of teammates'
+    /// files on this machine already (`from_sender` of them that person's), or why not (a teammate's machine retries
+    /// later). Text counts toward the hour only: files that wait to be read here don't hold up a message without any.
+    /// Nothing is counted until `record`, once the message is stored.
+    pub fn check(
         &mut self,
         sender: &str,
+        text: usize,
         bytes: usize,
         kept: usize,
         from_sender: usize,
@@ -429,10 +565,31 @@ impl Quota {
         while q.front().is_some_and(|(at, _)| now.duration_since(*at) > Duration::from_secs(3600)) {
             q.pop_front();
         }
-        if q.iter().map(|(_, b)| b).sum::<usize>() + bytes > QUOTA_SENDER_HOUR {
-            return Err(format!("it takes {} MB of files an hour from {sender} at most", QUOTA_SENDER_HOUR >> 20));
+        if q.iter().map(|(_, b)| b).sum::<usize>() + text + bytes > QUOTA_SENDER_HOUR {
+            let of_files = if bytes > 0 { " of files" } else { "" };
+            return Err(format!("it takes {} MB{of_files} an hour from {sender} at most", QUOTA_SENDER_HOUR >> 20));
         }
-        q.push_back((now, bytes));
+        Ok(())
+    }
+
+    /// Counts `bytes` (text and files) stored from `sender` towards the hourly quota.
+    pub fn record(&mut self, sender: &str, bytes: usize, now: Instant) {
+        self.recent.entry(sender.to_string()).or_default().push_back((now, bytes));
+    }
+
+    /// `check`, then `record` if it may be taken.
+    #[cfg(test)]
+    pub fn admit(
+        &mut self,
+        sender: &str,
+        text: usize,
+        bytes: usize,
+        kept: usize,
+        from_sender: usize,
+        now: Instant,
+    ) -> Result<(), String> {
+        self.check(sender, text, bytes, kept, from_sender, now)?;
+        self.record(sender, text + bytes, now);
         Ok(())
     }
 }
@@ -453,11 +610,112 @@ pub fn inline(body: &str, files: &[Attachment], recipient: &str, max: usize) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn file(name: &str, content: &str) -> Attachment {
-        Attachment { name: name.into(), content: content.into(), path: None }
+        Attachment { name: name.into(), content: content.into(), image: false, path: None }
+    }
+
+    /// The front of a PNG of that size, in base64: as much of it as is checked.
+    pub(crate) fn png(w: u32, h: u32) -> String {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(w.to_be_bytes());
+        b.extend(h.to_be_bytes());
+        BASE64.encode(&b)
+    }
+
+    /// A JPEG's frame header, and the start of its data.
+    fn frame(h: u16, w: u16) -> Vec<u8> {
+        let ([a, b], [c, d]) = (h.to_be_bytes(), w.to_be_bytes());
+        vec![0xff, 0xc2, 0, 11, 8, a, b, c, d, 1, 1, 0x11, 0]
+    }
+    const DATA: [u8; 4] = [0xff, 0xda, 0, 2];
+
+    #[test]
+    fn jpeg_headers() {
+        let check = |parts: &[&[u8]]| {
+            let content = BASE64.encode(&[&[0xff, 0xd8], parts.concat().as_slice()].concat());
+            check(vec![Attachment { name: "a.jpg".into(), content, image: true, path: None }])
+        };
+        let small = frame(8, 8);
+        assert!(check(&[&[0xff, 0xdb, 0, 3, 9], &small, &[0xff, 0xc4, 0, 2], &DATA]).is_ok());
+        for odd in [0x00, 0x01, 0xc8, 0xd0, 0xd7, 0xd8, 0xd9, 0xf0] {
+            assert!(check(&[&[0xff, odd, 0, 2], &small, &DATA]).is_err(), "{odd:x}");
+        }
+        assert!(check(&[&[0xff, 0xe0, 0, 0], &small, &DATA]).is_err());
+        assert!(check(&[&small, &small, &DATA]).is_err());
+        assert!(check(&[&DATA, &small]).is_err());
+        assert!(check(&[&small]).is_err());
+    }
+
+    #[test]
+    fn image_limits_for_a_message() {
+        let img = |w, h| Attachment { name: "a.png".into(), content: png(w, h), image: true, path: None };
+        assert!(check(vec![img(5000, 4000), img(5000, 4000)]).is_ok());
+        let e = check(vec![img(5000, 4000), img(5000, 4000), img(1, 1)]).unwrap_err().to_string();
+        assert!(e.contains("40 million pixels together"), "{e}");
+    }
+
+    #[test]
+    fn images_are_checked_by_what_they_are() {
+        let img = |name: &str, content: String| Attachment { name: name.into(), content, image: true, path: None };
+        let jpeg = |h: u16, w: u16| {
+            let mut b = vec![0xff, 0xd8, 0xff, 0xe0, 0, 4, 1, 2, 0xff];
+            b.extend(frame(h, w));
+            b.extend(DATA);
+            BASE64.encode(&b)
+        };
+        // Named for their type, whatever the sender called them.
+        let named = [("shot.PNG", png(9, 9)), ("run.sh", png(9, 9)), ("a.jpeg", jpeg(3, 4)), ("b.png", jpeg(3, 4))];
+        let out = check(named.into_iter().map(|(n, c)| img(n, c)).collect()).unwrap();
+        let names: Vec<&str> = out.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["shot.PNG", "run.sh.png", "a.jpeg", "b.png.jpg"]);
+        assert!(out.iter().all(|f| f.image));
+        let big = |n: usize| {
+            let mut b = BASE64.decode(png(9, 9).as_bytes()).unwrap();
+            b.resize(n, 0);
+            BASE64.encode(&b)
+        };
+        assert!(check(vec![img("a", big(MAX_IMAGE))]).is_ok());
+        for (content, want) in [
+            (BASE64.encode(b"<svg onload='x()'/>"), "isn't a PNG or JPEG"),
+            (BASE64.encode(b"GIF89a"), "isn't a PNG or JPEG"),
+            ("not base64!".into(), "damaged"),
+            (png(0, 9), "damaged"),
+            (BASE64.encode(b"\x89PNG\r\n\x1a\n"), "damaged"),
+            (BASE64.encode(&[0xff, 0xd8, 0xff, 0xe0, 0, 0]), "damaged"),
+            // A small file that unpacks to gigabytes.
+            (png(50_000, 50_000), "million pixels"),
+            (jpeg(65_535, 65_535), "million pixels"),
+            (big(MAX_IMAGE + 1), "at most 1024 KB"),
+            (big(MAX_IMAGE * 3), "at most 1024 KB"),
+        ] {
+            let e = check(vec![img("a.png", content)]).unwrap_err().to_string();
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        let e = check(vec![img("a", big(MAX_IMAGE)), img("b", big(MAX_IMAGE))]).unwrap_err().to_string();
+        assert!(e.contains("the images come to more than 1536 KB"), "{e}");
+    }
+
+    #[test]
+    fn an_image_arrives_as_the_file_it_was() {
+        let d = temp();
+        let bytes = BASE64.decode(png(640, 480).as_bytes()).unwrap();
+        std::fs::write(d.join("shot"), &bytes).unwrap();
+        let sent = read(&["shot".into()], &d).unwrap();
+        assert_eq!((sent[0].name.as_str(), sent[0].image), ("shot.png", true));
+        // Over the wire and saved, it is the same bytes, and still known for an image.
+        let wire: Vec<Attachment> = serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
+        let dir = d.join("inbox").join("01FOLDER");
+        let saved = located(&dir, &save(&dir, &check(wire).unwrap()).unwrap());
+        assert!(saved[0].image);
+        let path = PathBuf::from(saved[0].path.as_ref().unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(image_hash(&path), Some(blake3::hash(&bytes).to_hex().to_string()));
+        // A text file is on the wire as it was before images.
+        assert_eq!(serde_json::to_string(&file("a", "x")).unwrap(), r#"{"name":"a","content":"x"}"#);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     fn temp() -> PathBuf {
@@ -852,18 +1110,22 @@ mod tests {
         let mut q = Quota::default();
         let t = Instant::now();
         let mb = 1 << 20;
-        assert!(q.admit("bob", 15 * mb, 0, 0, t).is_ok());
-        let e = q.admit("bob", 6 * mb, 15 * mb, 15 * mb, t).unwrap_err();
+        assert!(q.admit("bob", 0, 15 * mb, 0, 0, t).is_ok());
+        let e = q.admit("bob", 0, 6 * mb, 15 * mb, 15 * mb, t).unwrap_err();
         assert!(e.contains("20 MB of files an hour from bob"), "{e}");
         // Another teammate has their own hour; an hour later bob has his again.
-        assert!(q.admit("alice", 6 * mb, 15 * mb, 0, t).is_ok());
-        assert!(q.admit("bob", 6 * mb, 21 * mb, 15 * mb, t + Duration::from_secs(3601)).is_ok());
-        let e = q.admit("carol", mb, QUOTA_TOTAL, 0, t).unwrap_err();
+        assert!(q.admit("alice", 0, 6 * mb, 15 * mb, 0, t).is_ok());
+        assert!(q.admit("bob", 0, 6 * mb, 21 * mb, 15 * mb, t + Duration::from_secs(3601)).is_ok());
+        let e = q.admit("carol", 0, mb, QUOTA_TOTAL, 0, t).unwrap_err();
         assert!(e.contains("100 MB of teammates' files at most"), "{e}");
         // Nor does one teammate keep more than 25 MB of it, however slowly sent.
-        let e = q.admit("bob", 5 * mb, 21 * mb, 21 * mb, t + Duration::from_secs(7300)).unwrap_err();
+        let e = q.admit("bob", 0, 5 * mb, 21 * mb, 21 * mb, t + Duration::from_secs(7300)).unwrap_err();
         assert!(e.contains("25 MB of files from bob at most"), "{e}");
-        assert!(q.admit("dave", 5 * mb, 21 * mb, 0, t + Duration::from_secs(7300)).is_ok());
+        assert!(q.admit("dave", 0, 5 * mb, 21 * mb, 0, t + Duration::from_secs(7300)).is_ok());
+        // A message's text counts toward its sender's hour, and is taken however many files wait to be read here.
+        assert!(q.admit("erin", 15 * mb, 5 * mb, 0, 0, t).is_ok());
+        assert!(q.admit("erin", 1, 0, 0, 0, t).unwrap_err().contains("20 MB an hour from erin"));
+        assert!(q.admit("frank", mb, 0, QUOTA_TOTAL, QUOTA_SENDER_KEPT, t).is_ok());
     }
 
     #[test]

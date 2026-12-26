@@ -57,6 +57,8 @@ struct Cand {
     /// For the default name a session here went by before its title named it, the name it goes by now: it reaches that
     /// session by name only.
     former: Option<String>,
+    /// A session here that is in no directory (`mcp --no-register`): in no group, reached by its name only.
+    unlisted: bool,
 }
 
 enum Place {
@@ -75,10 +77,24 @@ impl Daemon {
         let claude = self.shared(tokio::task::spawn_blocking(move || claude::scan_in(&dirs)).await?);
         let mut cwds: Vec<String> = self.inner.lock().unwrap().live.values().map(|l| l.reg.cwd.clone()).collect();
         cwds.extend(claude.iter().filter_map(|c| c.cwd.clone()));
+        cwds.sort();
+        cwds.dedup();
+        // All at once: each lookup has a deadline, and one slow folder mustn't add up with the others.
+        let lookups: Vec<_> = cwds
+            .into_iter()
+            .map(|cwd| {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    let info = this.git(&cwd).await;
+                    (cwd, info)
+                })
+            })
+            .collect();
         let mut gits: HashMap<String, GitInfo> = HashMap::new();
-        for cwd in cwds {
-            let info = self.git(&cwd).await;
-            gits.insert(cwd, info);
+        for lookup in lookups {
+            if let Ok((cwd, info)) = lookup.await {
+                gits.insert(cwd, info);
+            }
         }
 
         // With Claude Code on Reason Network, every open Claude session is on it: sessions started before Reason Network was set
@@ -148,6 +164,7 @@ impl Daemon {
             })
             .await?;
         self.name_after_titles(&titles);
+        self.end_codex_turns().await?;
 
         let mut g = self.inner.lock().unwrap();
         self.prune(&mut g);
@@ -157,7 +174,9 @@ impl Daemon {
             }
         }
         let mut rows = Vec::new();
-        let mut matched = HashSet::new();
+        // Claude Code processes with a session here; and those a `mcp --no-register` server serves, which have none
+        // yet and are not to be shown as sessions without Reason Network either.
+        let mut matched: HashSet<u32> = g.unlisted_conns.values().flatten().copied().collect();
         for l in g.live.values() {
             let mut row = self.row(&l.name, &l.reg.agent, &l.reg.cwd, Some(&l.git));
             row.since = Some(l.since);
@@ -166,12 +185,17 @@ impl Daemon {
                 row.since = Some(*at);
             }
             // Claude Code's registry knows whether the session is busy or idle.
-            if let Some(c) = claude.iter().find(|c| claude_match(c, &l.reg)) {
-                matched.insert(c.pid);
-                if let Some(st) = &c.status {
-                    row.status = st.clone();
-                    row.since = c.status_updated_at.or(row.since);
-                }
+            let in_registry = claude.iter().find(|c| claude_match(c, &l.reg));
+            matched.extend(in_registry.map(|c| c.pid));
+            // In no directory (`mcp --no-register`): no row, nor one for its Claude Code process.
+            if l.unlisted {
+                continue;
+            }
+            if let Some(c) = in_registry
+                && let Some(st) = &c.status
+            {
+                row.status = st.clone();
+                row.since = c.status_updated_at.or(row.since);
             }
             row.doing = l.doing.clone().or_else(|| doings.get(&l.reg.key).cloned());
             row.tier = l.reg.tier;
@@ -328,7 +352,11 @@ impl Daemon {
         // A session's former default name (see `Live::former`) reaches it from teammates' machines too, and stays its
         // own on the person's other machines: a live one's, and an offline one's while its name is kept.
         let offline_formers = g.store.formers().unwrap_or_default();
-        let formers: Vec<String> = g.live.values().filter_map(|l| l.former.clone()).collect();
+        // So does the name of a live session that is in no directory (`mcp --no-register`), which is not among
+        // `sessions`: teammates' machines hear it as they do an offline session's, so a reply to what it sent reaches
+        // it and nobody is shown it.
+        let unlisted = g.live.values().filter(|l| l.unlisted).map(|l| l.name.clone());
+        let formers: Vec<String> = g.live.values().filter_map(|l| l.former.clone()).chain(unlisted).collect();
         let kept: Vec<String> = formers
             .iter()
             .cloned()
@@ -357,7 +385,11 @@ impl Daemon {
             sessions,
             known: formers.into_iter().chain(known).take(PRESENCE_NAMES).collect(),
             kept: kept.into_iter().take(PRESENCE_NAMES).collect(),
-            features: vec![crate::files::FEATURE.into(), super::sessions::TERMINALS.into()],
+            features: vec![
+                crate::files::FEATURE.into(),
+                crate::files::IMAGES.into(),
+                super::sessions::TERMINALS.into(),
+            ],
         }
     }
 
@@ -370,7 +402,8 @@ impl Daemon {
         let mut rows = self.local_rows(me.as_deref(), true).await?;
         if all {
             let g = self.inner.lock().unwrap();
-            for r in self.remembered(&g) {
+            let unlisted = g.store.unlisted()?;
+            for r in self.remembered(&g).into_iter().filter(|r| !unlisted.contains(&r.key)) {
                 let git = GitInfo { root: None, repo: r.repo.clone(), branch: r.branch.clone() };
                 let mut row = self.row(&r.name, &r.agent, &r.cwd, Some(&git));
                 row.status = "offline".into();
@@ -446,6 +479,7 @@ impl Daemon {
                     repo: l.git.repo.clone(),
                     place: Place::Local(Some(l.reg.key.clone())),
                     former: former.cloned(),
+                    unlisted: l.unlisted,
                 });
             }
         }
@@ -462,6 +496,7 @@ impl Daemon {
                     repo: r.repo.clone(),
                     place: Place::Local(None),
                     former: is_former,
+                    unlisted: false,
                 });
             }
         }
@@ -478,6 +513,7 @@ impl Daemon {
                     repo: s.repo.clone(),
                     place: Place::Remote(*id, rem.online),
                     former: None,
+                    unlisted: false,
                 });
             }
             for n in rem.presence.known.iter().filter(|n| !names.contains(n.as_str())) {
@@ -489,6 +525,7 @@ impl Daemon {
                     repo: None,
                     place: Place::Remote(*id, rem.online),
                     former: None,
+                    unlisted: false,
                 });
             }
         }
@@ -534,7 +571,7 @@ impl Daemon {
             },
         };
         let live_matching = |f: &dyn Fn(&Cand) -> bool| -> Vec<Target> {
-            cands.iter().filter(|c| c.live && c.former.is_none() && f(c)).map(|c| target(c)).collect()
+            cands.iter().filter(|c| c.live && c.former.is_none() && !c.unlisted && f(c)).map(|c| target(c)).collect()
         };
 
         let targets = if spec == "*" {
@@ -564,7 +601,7 @@ impl Daemon {
             // Messages go to agents, never to a person.
             let mut theirs: Vec<String> = cands
                 .iter()
-                .filter(|c| c.person == spec && c.live)
+                .filter(|c| c.person == spec && c.live && !c.unlisted)
                 .map(|c| format!("{}/{}", c.person, c.name))
                 .collect();
             theirs.sort();
@@ -1009,6 +1046,144 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Four Codex chats, each in its own folder and held by its own connection (as the Codex app holds them), whose
+    /// last turns ended three hours ago.
+    fn long_idle_chats(d: &Arc<Daemon>) {
+        for (conn, folder) in ["api", "docs", "site", "web"].into_iter().enumerate() {
+            let reg = SessionReg {
+                key: format!("codex:{folder}"),
+                agent: "codex".into(),
+                cwd: format!("/work/{folder}"),
+                agent_session_id: Some(folder.into()),
+                pid: None,
+                tier: Tier::Turn,
+                name: None,
+                claude_dir: None,
+            };
+            d.register(Some(conn as u64 + 1), reg, GitInfo::default()).unwrap();
+        }
+        let ended = util::now_ms() - 3 * 3_600_000;
+        d.inner.lock().unwrap().live.values_mut().for_each(|l| l.status = Some(("idle".into(), ended)));
+    }
+
+    /// `list_team` as an agent asking this way gets it, and whether `name` has a row of its own in it.
+    async fn list_team(d: &Arc<Daemon>, filter: Option<&str>, all: bool) -> String {
+        let dir = d.who(None, filter.map(str::to_string), all).await.unwrap();
+        crate::render::directory_for_agent(&dir, crate::render::folds(filter, all))
+    }
+
+    fn has_row(text: &str, name: &str) -> bool {
+        text.lines().any(|l| l.starts_with(&format!("  {name} ")))
+    }
+
+    #[tokio::test]
+    async fn a_folded_session_is_messaged_by_the_name_in_its_line_and_has_its_row_again_at_its_next_turn() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        long_idle_chats(&d);
+        let folded = |text: &str| {
+            let line = text.lines().find(|l| l.contains("idle for over 2h")).unwrap_or_else(|| panic!("{text}"));
+            let (said, names) = line.split_once("): ").unwrap();
+            assert!(said.ends_with("(still reachable; all=true shows them"), "{line}");
+            names.split(", ").map(str::to_string).collect::<Vec<_>>()
+        };
+        let text = list_team(&d, None, false).await;
+        assert!(text.contains("  + 4 idle for over 2h "), "{text}");
+        let names = folded(&text);
+        assert_eq!(names, ["api-codex", "docs-codex", "site-codex", "web-codex"]);
+        assert!(names.iter().all(|n| !has_row(&text, n)), "{text}");
+
+        // Folded, each is as registered and as online as it was: a message to the name in the line is taken.
+        let sent = d.send("codex:api".into(), &names[1], "are you there?", None, true, false, None, Vec::new());
+        let sent = sent.await.unwrap();
+        assert_eq!(
+            (sent.recipients[0].address.clone(), sent.recipients[0].state.as_str()),
+            (d.addr("docs-codex"), "queued")
+        );
+        // With mail to read it has its row, which says so.
+        let text = list_team(&d, None, false).await;
+        assert_eq!(folded(&text), ["api-codex", "site-codex", "web-codex"]);
+        assert!(text.lines().any(|l| l.starts_with("  docs-codex ") && l.ends_with(" · 1 unread")), "{text}");
+
+        // Its next prompt starts a turn: it is busy, and has its row.
+        let prompt = crate::proto::HookCall {
+            through_reason: Some(false),
+            agent: "codex".into(),
+            event: "prompt".into(),
+            session_id: "site".into(),
+            cwd: Some("/work/site".into()),
+            pid: None,
+            mail: true,
+            transcript: None,
+            doing: None,
+            name: None,
+            dirs: Vec::new(),
+            keep: false,
+            codex_home: None,
+        };
+        assert_eq!(d.hook(prompt).await.unwrap().address, Some(d.addr("site-codex")));
+        let text = list_team(&d, None, false).await;
+        assert_eq!(folded(&text), ["api-codex", "web-codex"]);
+        assert!(text.lines().any(|l| l.starts_with("  site-codex ") && l.contains(" busy ")), "{text}");
+        // Nothing went offline or changed hands for being folded.
+        let g = d.inner.lock().unwrap();
+        let held: Vec<Option<u64>> = ["api", "docs", "site", "web"].map(|f| g.live[&format!("codex:{f}")].conn).into();
+        assert_eq!(held, [Some(1), Some(2), Some(3), Some(4)]);
+    }
+
+    #[tokio::test]
+    async fn a_filter_all_and_json_give_every_long_idle_session_its_row() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        long_idle_chats(&d);
+        let names = ["api-codex", "docs-codex", "site-codex", "web-codex"];
+        assert!(list_team(&d, None, false).await.contains("  + 4 idle for over 2h "));
+        for (filter, all) in [(Some("codex"), false), (None, true), (Some("codex"), true)] {
+            let text = list_team(&d, filter, all).await;
+            assert!(!text.contains("idle for over 2h"), "{text}");
+            assert!(names.iter().all(|n| has_row(&text, n)), "{filter:?} {all}: {text}");
+        }
+        // A filter that matches one of them shows that one.
+        let text = list_team(&d, Some("docs"), false).await;
+        assert!(has_row(&text, "docs-codex") && !text.contains("api-codex"), "{text}");
+        // `who` in a terminal, and `who --all`.
+        let dir = d.who(None, None, false).await.unwrap();
+        let person = crate::render::directory(&dir, false, true, crate::render::Paint::PLAIN);
+        assert!(person.contains("  + 4 idle for over 2h (still reachable; --all shows them): api-codex, "), "{person}");
+        let unfolded = crate::render::directory(&dir, false, false, crate::render::Paint::PLAIN);
+        assert!(names.iter().all(|n| unfolded.lines().any(|l| l.starts_with(&format!("  {n} ")))), "{unfolded}");
+        // `who --json` is the directory itself, which is as it was: every session, its status and since when.
+        let json: serde_json::Value = serde_json::to_value(&dir).unwrap();
+        let rows: Vec<(&str, &str)> = json["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["agent"] == "codex")
+            .map(|s| (s["name"].as_str().unwrap(), s["status"].as_str().unwrap()))
+            .collect();
+        assert_eq!(rows, names.map(|n| (n, "idle")));
+        assert!(json["sessions"].as_array().unwrap().iter().all(|s| s["since"].is_i64()), "{json}");
+    }
+
+    #[tokio::test]
+    async fn chats_that_came_back_after_a_restart_with_no_status_fold_a_day_later() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        long_idle_chats(&d);
+        // The daemon restarted and the Codex app's MCP server registered them again: no hook has said what they do.
+        let at = |ago_hours: i64| {
+            let since = util::now_ms() - ago_hours * 3_600_000;
+            d.inner.lock().unwrap().live.values_mut().for_each(|l| (l.status, l.since) = (None, since));
+        };
+        at(23);
+        let text = list_team(&d, None, false).await;
+        assert!(!text.contains("idle for over 2h") && has_row(&text, "api-codex"), "{text}");
+        assert!(text.lines().any(|l| l.starts_with("  api-codex ") && l.contains(" up 23h ")), "{text}");
+        at(25);
+        let text = list_team(&d, None, false).await;
+        assert!(
+            text.contains("  + 4 idle for over 2h (still reachable; all=true shows them): api-codex, docs-codex, "),
+            "{text}"
+        );
+    }
+
     #[tokio::test]
     async fn the_directory_never_carries_the_team_link() {
         let cfg = crate::config::Config { person: Some("alex".into()), ..Default::default() };
@@ -1021,8 +1196,8 @@ mod tests {
         let dir = d.who(None, None, false).await.unwrap();
         // `list_team`; `who --json` (an agent's shell, and the Reason CLI's relay for hosted assistants); `who`.
         let json = serde_json::to_string(&dir).unwrap();
-        let agent = crate::render::directory_for_agent(&dir);
-        let person = crate::render::directory(&dir, false, crate::render::Paint::PLAIN);
+        let agent = crate::render::directory_for_agent(&dir, true);
+        let person = crate::render::directory(&dir, false, true, crate::render::Paint::PLAIN);
         for out in [&json, &agent, &person] {
             assert!(!out.contains("rn1-") && !out.contains(&ticket) && !out.contains(&secret), "{out}");
         }
@@ -1040,7 +1215,7 @@ mod tests {
         let dir = d.who(None, None, false).await.unwrap();
         let shown = dir.team.clone().unwrap();
         assert!(shown.chars().count() == 60 && shown.starts_with("acme yyy") && shown.ends_with('…'), "{shown}");
-        let agent = crate::render::directory_for_agent(&dir);
+        let agent = crate::render::directory_for_agent(&dir, true);
         let t = d.team_info().unwrap();
         let person = crate::render::team(&t);
         for out in [&agent, &person] {
@@ -1122,6 +1297,386 @@ mod tests {
             "{e}"
         );
         assert_eq!(d.resolve(&g, &remotes, "alex/terminal@desk", None).unwrap().len(), 1);
+    }
+
+    /// A hook of the Codex thread `t`, naming its rollout as Codex's hooks do.
+    fn codex_hook(event: &str, rollout: Option<&std::path::Path>) -> HookCall {
+        HookCall {
+            through_reason: Some(false),
+            agent: "codex".into(),
+            event: event.into(),
+            session_id: "t".into(),
+            cwd: Some("/work/web".into()),
+            pid: None,
+            mail: false,
+            transcript: rollout.map(|p| p.to_string_lossy().into_owned()),
+            doing: None,
+            name: None,
+            dirs: Vec::new(),
+            keep: false,
+            codex_home: None,
+        }
+    }
+
+    /// Adds a turn event to a rollout, as Codex records it.
+    fn record(rollout: &std::path::Path, kind: &str) {
+        use std::io::Write;
+        let line =
+            serde_json::json!({"timestamp": "t", "type": "event_msg", "payload": {"type": kind, "turn_id": "1"}});
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(rollout).unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    fn rollout_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("reason-network-{name}-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The session here that the hooks made (Claude Code's own registry on this machine is listed too).
+    fn hooked(rows: Vec<SessionInfo>) -> SessionInfo {
+        rows.into_iter().find(|r| r.agent != agent::CLAUDE_CODE).unwrap()
+    }
+
+    /// What the directory, and the presence teammates' machines get, say that session is.
+    async fn shown(d: &Arc<Daemon>) -> (String, String) {
+        let here = hooked(d.local_rows(None, false).await.unwrap()).status;
+        (here, hooked(d.presence().await.sessions).status)
+    }
+
+    fn both(status: &str) -> (String, String) {
+        (status.into(), status.into())
+    }
+
+    // #274: Codex runs no Stop hook when a turn fails or is interrupted.
+    #[tokio::test]
+    async fn a_codex_turn_that_ends_without_a_stop_hook_is_idle_once_its_rollout_records_the_end() {
+        let dir = rollout_dir("codex-ended");
+        // A failed turn ends as a finished one does (`task_complete`); an interrupted one with `turn_aborted`.
+        for (hook, end) in [("prompt", "task_complete"), ("tool", "task_complete"), ("tool", "turn_aborted")] {
+            let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+            let rollout = dir.join(format!("{hook}-{end}.jsonl"));
+            record(&rollout, "task_started");
+            d.hook(codex_hook(hook, Some(&rollout))).await.unwrap();
+            assert_eq!(shown(&d).await, both("busy"), "{hook}: its turn runs");
+            let since = hooked(d.local_rows(None, false).await.unwrap()).since;
+            record(&rollout, end);
+            assert_eq!(shown(&d).await, both("idle"), "{hook}, then {end} and no Stop hook");
+            assert!(hooked(d.local_rows(None, false).await.unwrap()).since >= since, "idle since it was found so");
+            // Its next turn is busy again, and ends the same way.
+            record(&rollout, "task_started");
+            d.hook(codex_hook("prompt", Some(&rollout))).await.unwrap();
+            assert_eq!(shown(&d).await, both("busy"), "the next turn");
+            record(&rollout, end);
+            assert_eq!(shown(&d).await, both("idle"), "the next turn, ended by {end}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_codex_turn_that_still_runs_stays_busy_however_long_it_is_silent() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let dir = rollout_dir("codex-silent");
+        let rollout = dir.join("rollout.jsonl");
+        record(&rollout, "task_started");
+        d.hook(codex_hook("tool", Some(&rollout))).await.unwrap();
+        // Five hours without a hook: one long tool call.
+        let then = util::now_ms() - 5 * 3_600_000;
+        {
+            let mut g = d.inner.lock().unwrap();
+            let l = g.live.get_mut("codex:t").unwrap();
+            (l.status, l.last_hook) = (Some(("busy".into(), then)), Some(then));
+        }
+        assert_eq!(shown(&d).await, both("busy"));
+        // What a turn writes besides its start and end doesn't end it.
+        record(&rollout, "token_count");
+        record(&rollout, "agent_message");
+        assert_eq!(shown(&d).await, both("busy"));
+        assert_eq!(hooked(d.local_rows(None, false).await.unwrap()).since, Some(then), "busy since the hook said so");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_codex_session_stays_busy_between_its_prompt_hook_and_the_turns_start_in_its_rollout() {
+        let dir = rollout_dir("codex-starting");
+        // The turn before ended as usual: Stop, then its end in the rollout.
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let rollout = dir.join("known.jsonl");
+        record(&rollout, "task_started");
+        d.hook(codex_hook("prompt", Some(&rollout))).await.unwrap();
+        d.hook(codex_hook("stop", Some(&rollout))).await.unwrap();
+        record(&rollout, "task_complete");
+        assert_eq!(shown(&d).await, both("idle"));
+        // The next prompt's hook, before Codex has written that turn's start: the end is the turn before's.
+        d.hook(codex_hook("prompt", Some(&rollout))).await.unwrap();
+        assert_eq!(shown(&d).await, both("busy"), "the rollout's last turn is the one before");
+        assert_eq!(shown(&d).await, both("busy"), "…however often it is looked at");
+        record(&rollout, "task_started");
+        assert_eq!(shown(&d).await, both("busy"), "the turn's start is written");
+        record(&rollout, "turn_aborted");
+        assert_eq!(shown(&d).await, both("idle"), "this turn's end");
+
+        // The same with a rollout this daemon reads for the first time at that hook (it restarted), and a turn that
+        // fails at once: its start and its end are both written before anyone looks.
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let rollout = dir.join("new.jsonl");
+        record(&rollout, "task_started");
+        record(&rollout, "task_complete");
+        d.hook(codex_hook("prompt", Some(&rollout))).await.unwrap();
+        assert_eq!(shown(&d).await, both("busy"), "the rollout's last turn is the one before");
+        record(&rollout, "task_started");
+        record(&rollout, "task_complete");
+        assert_eq!(shown(&d).await, both("idle"), "this turn's end");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_codex_session_without_a_rollout_that_can_be_read_keeps_what_its_hooks_said() {
+        let dir = rollout_dir("codex-unreadable");
+        let busy_after = |rollout: Option<std::path::PathBuf>| async move {
+            let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+            d.hook(codex_hook("prompt", rollout.as_deref())).await.unwrap();
+            (shown(&d).await, d)
+        };
+        // Its hooks name no rollout (Codex has none for a remote thread store).
+        assert_eq!(busy_after(None).await.0, both("busy"), "no rollout");
+        // They name one that isn't there, or isn't a file.
+        let missing = dir.join("missing.jsonl");
+        let (said, d) = busy_after(Some(missing.clone())).await;
+        assert_eq!(said, both("busy"), "a rollout that isn't there");
+        // Written since, it still says nothing of where that hook was in it: the hook stands until the next one.
+        record(&missing, "task_complete");
+        assert_eq!(shown(&d).await, both("busy"), "a rollout that wasn't there at the hook");
+        d.hook(codex_hook("stop", Some(&missing))).await.unwrap();
+        assert_eq!(shown(&d).await, both("idle"), "its hooks still say when it is idle");
+        assert_eq!(busy_after(Some(dir.clone())).await.0, both("busy"), "a folder");
+        // One that could be read at the hook and can't be now.
+        #[cfg(unix)]
+        {
+            let locked = dir.join("locked.jsonl");
+            record(&locked, "task_started");
+            let (said, d) = busy_after(Some(locked.clone())).await;
+            assert_eq!(said, both("busy"));
+            record(&locked, "task_complete");
+            crate::util::chmod(&locked, 0o000).unwrap();
+            // Root reads it anyway.
+            if std::fs::File::open(&locked).is_err() {
+                assert_eq!(shown(&d).await, both("busy"), "a rollout that can't be read");
+            }
+            crate::util::chmod(&locked, 0o600).unwrap();
+            assert_eq!(shown(&d).await, both("idle"), "readable again, it records the end");
+        }
+        // Another agent's transcript is not a Codex rollout, whatever is in it.
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let other = dir.join("cursor.jsonl");
+        record(&other, "task_started");
+        d.hook(HookCall { agent: "cursor".into(), ..codex_hook("prompt", Some(&other)) }).await.unwrap();
+        record(&other, "task_complete");
+        assert_eq!(shown(&d).await, both("busy"), "another agent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A subagent's hooks run under its root thread's session id and name the subagent's own rollout.
+    #[tokio::test]
+    async fn a_codex_session_is_idle_once_every_rollout_its_hooks_named_records_its_turns_end() {
+        let dir = rollout_dir("codex-subagent");
+        let (own, sub) = (dir.join("own.jsonl"), dir.join("subagent.jsonl"));
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        record(&own, "task_started");
+        d.hook(codex_hook("prompt", Some(&own))).await.unwrap();
+        record(&sub, "task_started");
+        d.hook(codex_hook("tool", Some(&sub))).await.unwrap();
+        // The subagent is done, with no hook to say so; the turn that started it goes on.
+        record(&sub, "task_complete");
+        assert_eq!(shown(&d).await, both("busy"), "its own turn still runs");
+        record(&own, "turn_aborted");
+        assert_eq!(shown(&d).await, both("idle"), "both have ended");
+
+        // An internal subagent still at work after the session's own turn stopped: no Stop hook runs for it.
+        record(&own, "task_started");
+        d.hook(codex_hook("prompt", Some(&own))).await.unwrap();
+        d.hook(codex_hook("stop", Some(&own))).await.unwrap();
+        record(&own, "task_complete");
+        record(&sub, "task_started");
+        d.hook(codex_hook("tool", Some(&sub))).await.unwrap();
+        assert_eq!(shown(&d).await, both("busy"), "the subagent's turn runs");
+        record(&sub, "task_complete");
+        assert_eq!(shown(&d).await, both("idle"), "the subagent's turn has ended");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_codex_rollout_is_read_for_the_directory_only_while_the_daemons_lock_is_free() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let dir = rollout_dir("codex-lock");
+        // A large one, new to this daemon: over a megabyte of a turn's output.
+        let rollout = dir.join("large.jsonl");
+        record(&rollout, "task_started");
+        let output = serde_json::json!({"type": "response_item", "payload": {"output": "x".repeat(100_000)}});
+        std::fs::write(&rollout, std::fs::read_to_string(&rollout).unwrap() + &format!("{output}\n").repeat(12))
+            .unwrap();
+        // Whether the lock was free at each read of it.
+        let free = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let probe = {
+            let (d, free, rollout) = (d.clone(), free.clone(), rollout.clone());
+            move |path: &std::path::Path| {
+                if path == rollout {
+                    free.lock().unwrap().push(d.inner.try_lock().is_ok());
+                }
+            }
+        };
+        *crate::codex::BEFORE_READ.lock().unwrap() = Some(Box::new(probe));
+        d.hook(codex_hook("prompt", Some(&rollout))).await.unwrap();
+        assert_eq!(*free.lock().unwrap(), [true], "its hook reads it first, before taking the lock");
+        let busy = shown(&d).await;
+        record(&rollout, "task_complete");
+        let idle = shown(&d).await;
+        *crate::codex::BEFORE_READ.lock().unwrap() = None;
+        assert_eq!((busy, idle), (both("busy"), both("idle")));
+        let free = free.lock().unwrap();
+        assert!(free.len() > 2 && free.iter().all(|free| *free), "{free:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_session_is_in_no_directory_and_mail_to_its_name_still_reaches_it() {
+        let cfg = crate::config::Config { person: Some("alex".into()), ..Default::default() };
+        let d = Arc::new(super::super::test_daemon(cfg));
+        let reg = |key: &str, cwd: &str| SessionReg {
+            key: key.into(),
+            agent: "codex".into(),
+            cwd: cwd.into(),
+            agent_session_id: None,
+            pid: None,
+            tier: Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        // Connection 1 is a `mcp --no-register` server's; connection 2 an MCP server's like any other.
+        d.unlist(1, None).unwrap();
+        assert_eq!(
+            d.register(Some(1), reg("codex:task", "/work/nightly"), GitInfo::default()).unwrap().name,
+            "nightly-codex"
+        );
+        d.register(Some(2), reg("codex:api", "/work/api"), GitInfo::default()).unwrap();
+        let names = |rows: Vec<SessionInfo>| {
+            let mut names: Vec<String> = rows.into_iter().map(|r| r.name).collect();
+            names.sort();
+            names
+        };
+        // Not here, live or (once it has left) offline; and not among the sessions teammates' machines are told of,
+        // which hear its name as an offline session's, kept for it.
+        assert_eq!(names(d.who(Some("codex:task".into()), None, true).await.unwrap().sessions), ["api-codex"]);
+        let presence = d.presence().await;
+        assert_eq!(names(presence.sessions), ["api-codex"]);
+        assert_eq!(
+            (presence.known, presence.kept),
+            (vec!["nightly-codex".to_string()], vec!["nightly-codex".to_string()])
+        );
+        {
+            let g = d.inner.lock().unwrap();
+            let to = |spec: &str| {
+                let found = d.resolve(&g, &HashMap::new(), spec, None).map_err(|e| e.to_string())?;
+                Ok::<_, String>(found.iter().map(Target::address).collect::<Vec<_>>())
+            };
+            // In no group, and not offered as one of the person's sessions; by its name, it is found.
+            assert_eq!(to("*").unwrap(), ["alex/api-codex"]);
+            assert_eq!(to("alex/*").unwrap(), ["alex/api-codex"]);
+            assert!(to("alex").unwrap_err().ends_with("alex's are: alex/api-codex"));
+            assert_eq!(to("alex/nightly-codex").unwrap(), ["alex/nightly-codex"]);
+        }
+        // Everything else is as for any session: it sends as itself, and mail to its name is its own.
+        let sent =
+            d.send("codex:task".into(), "api-codex", "hello", None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!(sent.recipients[0].address, "alex/api-codex");
+        d.send("codex:api".into(), "nightly-codex", "the reply", None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!(d.unread("codex:task").unwrap().from, ["alex/api-codex"]);
+        // The mark is the session's: gone offline it is not listed, and its hooks bring it back unlisted. A server
+        // without the flag lists it.
+        d.drop_conn(1);
+        assert_eq!(names(d.who(None, None, true).await.unwrap().sessions), ["api-codex"]);
+        d.register(None, reg("codex:task", "/work/nightly"), GitInfo::default()).unwrap();
+        assert_eq!(names(d.presence().await.sessions), ["api-codex"]);
+        d.register(Some(2), reg("codex:task", "/work/nightly"), GitInfo::default()).unwrap();
+        assert_eq!(names(d.presence().await.sessions), ["api-codex", "nightly-codex"]);
+        // Sessions of the agent process such a server serves are unlisted however they become known: those its hooks
+        // made known before it said so, and after.
+        let hooked = |key: &str, pid: u32| SessionReg { pid: Some(pid), ..reg(key, "/work/web") };
+        d.register(None, hooked("codex:before", 7), GitInfo::default()).unwrap();
+        d.register(None, hooked("codex:other", 8), GitInfo::default()).unwrap();
+        d.unlist(3, Some(7)).unwrap();
+        d.register(None, hooked("codex:after", 7), GitInfo::default()).unwrap();
+        let g = d.inner.lock().unwrap();
+        let unlisted = |key: &str| g.live[key].unlisted;
+        assert_eq!((unlisted("codex:before"), unlisted("codex:after"), unlisted("codex:other")), (true, true, false));
+    }
+
+    /// A server whose client names no session takes its agent's only busy one, which may be another server's. One
+    /// without the flag that finds a session a connected `mcp --no-register` server holds must not list it.
+    #[tokio::test]
+    async fn a_server_without_the_flag_leaves_unlisted_what_a_connected_no_register_server_holds() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let reg = |key: &str, pid: Option<u32>| SessionReg {
+            key: key.into(),
+            agent: "codex".into(),
+            cwd: "/work/nightly".into(),
+            agent_session_id: None,
+            pid,
+            tier: Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        let unlisted = |key: &str| d.inner.lock().unwrap().live[key].unlisted;
+        // Connection 1 is a `mcp --no-register` server's, serving agent process 7, whose hooks made `task` known.
+        // Connection 2 is a `mcp --no-register` server's that registered `own` itself. Connection 3 has no flag.
+        d.unlist(1, Some(7)).unwrap();
+        d.register(None, reg("codex:task", Some(7)), GitInfo::default()).unwrap();
+        d.unlist(2, None).unwrap();
+        d.register(Some(2), reg("codex:own", None), GitInfo::default()).unwrap();
+        assert!(unlisted("codex:task") && unlisted("codex:own"));
+        d.mark_attached(3, Some("codex:task")).unwrap();
+        d.mark_attached(3, Some("codex:own")).unwrap();
+        assert_eq!((unlisted("codex:task"), unlisted("codex:own")), (true, true));
+        // Once that server has gone, one without the flag that finds the session lists it, as before.
+        d.drop_conn(1);
+        d.mark_attached(3, Some("codex:task")).unwrap();
+        assert!(!unlisted("codex:task"));
+        // The other way: a `mcp --no-register` server (connection 4, serving process 9) that finds another agent
+        // process's session leaves it listed. Its own process's, or one whose process isn't known, it unlists.
+        d.unlist(4, Some(9)).unwrap();
+        d.register(None, reg("codex:desk", Some(8)), GitInfo::default()).unwrap();
+        d.register(None, reg("codex:anon", None), GitInfo::default()).unwrap();
+        for key in ["codex:desk", "codex:task", "codex:anon"] {
+            d.mark_attached(4, Some(key)).unwrap();
+        }
+        assert_eq!((unlisted("codex:desk"), unlisted("codex:task"), unlisted("codex:anon")), (false, false, true));
+        // A session the client names is its own, whatever process its hooks ran from.
+        d.mark_found(4, Some("codex:task")).unwrap();
+        assert!(unlisted("codex:task"));
+        d.unlist(5, Some(8)).unwrap();
+        assert!(unlisted("codex:desk"));
+    }
+
+    /// A `mcp --no-register` server that has hung up before the daemon reads what it said.
+    #[test]
+    fn a_no_register_server_that_has_gone_leaves_nothing_behind() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        // Connection 1 was handed out and has hung up since.
+        d.inner.lock().unwrap().next_conn = 1;
+        d.unlist(1, Some(7)).unwrap();
+        assert!(d.inner.lock().unwrap().unlisted_conns.is_empty());
+        let hooked = SessionReg {
+            key: "codex:next".into(),
+            agent: "codex".into(),
+            cwd: "/work/web".into(),
+            agent_session_id: None,
+            pid: Some(7),
+            tier: Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        d.register(None, hooked, GitInfo::default()).unwrap();
+        assert!(!d.inner.lock().unwrap().live["codex:next"].unlisted);
     }
 
     #[test]

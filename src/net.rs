@@ -3,6 +3,7 @@
 //! of length-prefixed JSON frames carries team state, presence, messages and acks.
 
 use crate::{
+    config::RelayTls,
     daemon::Daemon,
     proto::{Message, SessionInfo, UdpPort},
     team::TeamState,
@@ -15,6 +16,7 @@ use iroh::{
     address_lookup::{self, AddressLookup, EndpointData, EndpointInfo, Item},
     endpoint::{Builder, ConnectError, ConnectWithOptsError, Connection, RecvStream, SendStream, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
+    unstable_net_report::{NetReport, Probe},
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -35,6 +37,9 @@ pub const JOIN_ALPN: &[u8] = b"tincan/join/1";
 const PROTO: u32 = 1;
 const MAX_FRAME: usize = 4 << 20;
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many frames of a kind wait to be written to one teammate's machine (see `Link`). One that reads what it is
+/// sent keeps them near none.
+const LINK_QUEUE: usize = 512;
 /// Two machines that dial each other at once open their connections within this long of each other.
 const DIALED_TOGETHER: Duration = Duration::from_secs(5);
 /// The relay of a team that doesn't run its own while this machine has no list of Reason's relays (see `relays`).
@@ -134,11 +139,83 @@ pub struct LinkInfo {
 #[derive(Clone)]
 struct Link {
     id: u64,
-    tx: mpsc::UnboundedSender<Wire>,
+    /// What this machine tells the other of itself: hello, team state, presence, and what came of a held message from
+    /// there (see `Daemon::answer_held`). Written first. Only this machine
+    /// adds to it (a presence when its sessions change, the team's state when that does), whatever the other sends:
+    /// full, the other has taken nothing for a long while, and the link is dropped. A new one starts with the team
+    /// state and presence of then. (Leaving one out for a full link would leave that machine with an old team: a
+    /// team state goes out when it changes, and not again.)
+    tx: mpsc::Sender<Wire>,
+    /// Messages for it (see `Mail`).
+    mail: Arc<Mail>,
     conn: Connection,
     dialer: EndpointId,
     since: Instant,
 }
+
+/// The messages on one link for the machine at its other end. At most half as many wait for that machine's answer as
+/// answers wait for it on its side (see `run_link`): answered one for one, they never fill that, so a machine with
+/// this limit is never made to wait for room there by another with it, and two never wait for each other. One that
+/// doesn't fit stays in the outbox for a later flush.
+struct Mail {
+    queue: mpsc::Sender<Wire>,
+    turns: Mutex<Turns>,
+}
+
+#[derive(Default)]
+struct Turns {
+    /// On the link, and not answered yet.
+    unanswered: HashSet<String>,
+    /// Answered "retry" (the other machine can't take it now): not sent again until every other message for that
+    /// machine has had its turn, so that mail behind many of these still goes.
+    put_off: HashSet<String>,
+}
+
+impl Mail {
+    /// Puts a message on the link, once: false if as many as may are there unanswered, and it is left for later.
+    fn send(&self, msg: Message) -> bool {
+        Self::put(&self.queue, &mut self.turns.lock().unwrap(), msg)
+    }
+
+    fn put(queue: &mpsc::Sender<Wire>, turns: &mut Turns, msg: Message) -> bool {
+        if turns.unanswered.contains(&msg.id) {
+            return true;
+        }
+        let id = msg.id.clone();
+        if turns.unanswered.len() >= LINK_QUEUE / 2 || queue.try_send(Wire::Msg { msg }).is_err() {
+            return false;
+        }
+        turns.put_off.remove(&id);
+        turns.unanswered.insert(id);
+        true
+    }
+
+    /// Puts on the link what of `outbox` (the messages that wait for its machine, oldest first) fits there and has
+    /// not had its turn: not one that is there unanswered, nor one put off while another has yet to go.
+    fn flush(&self, outbox: Vec<Message>) {
+        let mut turns = self.turns.lock().unwrap();
+        let had_turn = |turns: &Turns, m: &Message| turns.unanswered.contains(&m.id) || turns.put_off.contains(&m.id);
+        if outbox.iter().all(|m| had_turn(&turns, m)) {
+            turns.put_off.clear();
+        }
+        for msg in outbox {
+            if !had_turn(&turns, &msg) && !Self::put(&self.queue, &mut turns, msg) {
+                break;
+            }
+        }
+    }
+
+    /// The other machine answered message `id`.
+    fn answered(&self, id: &str, state: &str) {
+        let mut turns = self.turns.lock().unwrap();
+        if turns.unanswered.remove(id) && state == "retry" {
+            turns.put_off.insert(id.to_string());
+        }
+    }
+}
+
+/// Where `send_msg` waits for a machine's answer for a message: its state and note.
+type Waiter = oneshot::Sender<(String, String)>;
 
 pub struct Net {
     endpoint: Endpoint,
@@ -148,6 +225,7 @@ pub struct Net {
     proxy: Option<RelayUrl>,
     /// The proxy's address as looked up for the endpoint.
     at: Option<RelayUrl>,
+    relay_tls: RelayTls,
     udp: UdpPort,
     router: Mutex<Option<Router>>,
     /// Endpoints listening for joins on behalf of invite codes, by their (code-derived) id.
@@ -156,7 +234,9 @@ pub struct Net {
     daemon: Weak<Daemon>,
     links: Mutex<HashMap<EndpointId, Link>>,
     remote: Mutex<HashMap<EndpointId, Remote>>,
-    acks: Mutex<HashMap<String, oneshot::Sender<(String, String)>>>,
+    /// Senders waiting for a machine's answer for a message, by that machine and the message's id: only the machine it
+    /// went to answers for it.
+    acks: Mutex<HashMap<(EndpointId, String), Waiter>>,
     dialing: Mutex<HashSet<EndpointId>>,
     wake: Notify,
     /// A local session came or went: announce it now, not at the next tick.
@@ -167,14 +247,20 @@ pub struct Net {
 /// How long a relay gets to answer one way (directly, or through the proxy) when the other way is still worth trying.
 const FIRST_WAY: Duration = Duration::from_secs(5);
 const OTHER_WAY: Duration = Duration::from_secs(10);
+/// How long this machine keeps to its home relay before it measures the others again.
+const HOME_ALONE: Duration = Duration::from_secs(30 * 60);
+/// How long it keeps them all once the home relay stopped answering over UDP: short, as a machine that wakes up is
+/// often without UDP for a moment, and long enough that UDP which comes and goes doesn't fill the log.
+const NO_UDP_HOLD: Duration = Duration::from_secs(5 * 60);
+const NO_UDP: &str = "no answer from the relay over UDP";
 
 /// The relays an endpoint uses: the team's own (`relay`), or the default ones (fetching the list on a first start).
 pub async fn relays_for(relay: Option<&str>) -> Result<Vec<RelayUrl>> {
     Ok(match relay {
         None => crate::relays::current_or_fetch().await,
-        Some(url) => {
-            vec![url.parse().map_err(|_| anyhow!("not a relay url: {url} (expected e.g. https://relay.example.com)"))?]
-        }
+        Some(url) => vec![crate::team::relay_url(url).ok_or_else(|| {
+            anyhow!("not a relay url: {} (expected e.g. https://relay.example.com)", util::one_line(url, 200))
+        })?],
     })
 }
 
@@ -227,45 +313,57 @@ pub struct Bound {
     pub endpoint: Endpoint,
     proxy: Option<RelayUrl>,
     at: Option<RelayUrl>,
+    relay_tls: RelayTls,
     udp: UdpPort,
 }
 
 /// An endpoint on the team's own relay (`relay`) or the default ones, the way that last got through, at once. A
 /// running network that stays off its relays tries the other way itself (see `route_loop`). On UDP `port` if one is
 /// set and free (the network's own endpoint; anything else would take it from that one).
-pub async fn bind(key: SecretKey, relay: Option<&str>, lan: bool, port: Option<u16>) -> Result<Bound> {
+pub async fn bind(
+    key: SecretKey,
+    relay: Option<&str>,
+    lan: bool,
+    port: Option<u16>,
+    relay_tls: RelayTls,
+) -> Result<Bound> {
     let relays = relays_for(relay).await?;
-    endpoint(&key, &relays, relay.is_some(), lan, route(&relays), port).await
+    endpoint(&key, &relays, relay.is_some(), lan, route(&relays), port, relay_tls).await
 }
 
 /// The same, for something a person waits on anyway (a join, checking a relay): if no relay answers the usual way
 /// and a proxy is set, the other way is tried, and kept if it gets through. Also the relays, for what to say if not.
-pub async fn bind_settled(key: SecretKey, relay: Option<&str>, lan: bool) -> Result<(Endpoint, Vec<RelayUrl>)> {
+pub async fn bind_settled(
+    key: SecretKey,
+    relay: Option<&str>,
+    lan: bool,
+    relay_tls: RelayTls,
+) -> Result<(Endpoint, Vec<RelayUrl>)> {
     let relays = relays_for(relay).await?;
     let own = relay.is_some();
     let first = route(&relays);
-    let endpoint = self::endpoint(&key, &relays, own, lan, first.clone(), None).await?.endpoint;
+    let endpoint = self::endpoint(&key, &relays, own, lan, first.clone(), None, relay_tls).await?.endpoint;
     let Some(proxy) = proxy_for(&relays) else { return Ok((endpoint, relays)) };
     if tokio::time::timeout(FIRST_WAY, endpoint.online()).await.is_ok() {
         return Ok((endpoint, relays));
     }
     let other = if first.is_some() { None } else { Some(proxy) };
     log(&format!("no relay {} ({}): trying {}", way(&first), unreached(&endpoint), way(&other)));
-    if !reaches(&relays, &other).await {
+    if !reaches(&relays, &other, relay_tls).await {
         log(&format!("no relay {} either", way(&other)));
         return Ok((endpoint, relays));
     }
     endpoint.close().await;
     keep_route(&other, &relays);
     log(&format!("on a relay {}", way(&other)));
-    Ok((self::endpoint(&key, &relays, own, lan, other, None).await?.endpoint, relays))
+    Ok((self::endpoint(&key, &relays, own, lan, other, None, relay_tls).await?.endpoint, relays))
 }
 
 /// Whether a relay answers the `proxy` way, asked by a throwaway endpoint that publishes nothing (this machine's own
 /// stays as it is).
-async fn reaches(relays: &[RelayUrl], proxy: &Option<RelayUrl>) -> bool {
+async fn reaches(relays: &[RelayUrl], proxy: &Option<RelayUrl>, relay_tls: RelayTls) -> bool {
     let Ok(Bound { endpoint: probe, .. }) =
-        endpoint(&SecretKey::generate(), relays, true, false, proxy.clone(), None).await
+        endpoint(&SecretKey::generate(), relays, true, false, proxy.clone(), None, relay_tls).await
     else {
         return false;
     };
@@ -281,29 +379,13 @@ async fn endpoint(
     lan: bool,
     proxy: Option<RelayUrl>,
     port: Option<u16>,
+    relay_tls: RelayTls,
 ) -> Result<Bound> {
     let at = match &proxy {
         Some(p) => Some(looked_up(p.clone()).await),
         None => None,
     };
-    // The default relays, with n0's address lookup still: that is how a teammate on an older Reason Network (on n0's
-    // relays) and this machine find each other, and what four-word codes need. The team's own relay and nothing of
-    // n0's: none of its relays, no publishing or looking up addresses in its DNS; teammates are dialed through it.
-    let builder = || -> Result<Builder> {
-        let relay_mode = RelayMode::custom(relays.to_vec());
-        let mut b = if own { Endpoint::builder(presets::Minimal) } else { Endpoint::builder(presets::N0) }
-            .secret_key(key.clone())
-            .relay_mode(relay_mode);
-        if let Some(at) = &at {
-            b = b.proxy_url(at.clone().into());
-        }
-        if lan && own {
-            b = b.address_lookup(NoRelays(MdnsAddressLookup::builder().build(key.public())?));
-        } else if lan {
-            b = b.address_lookup(MdnsAddressLookup::builder());
-        }
-        Ok(b)
-    };
+    let builder = || endpoint_builder(key, relays, own, lan, at.as_ref(), relay_tls);
     let fixed = match port {
         Some(p) => {
             // IPv6 that works here at all gets the port too, else (taken, refused) a random port on both, as without
@@ -327,7 +409,36 @@ async fn endpoint(
         Some(e) => e,
         None => builder()?.bind().await?,
     };
-    Ok(Bound { udp: UdpPort { port: udp_port(&endpoint), fixed: port, fell_back }, endpoint, proxy, at })
+    Ok(Bound { udp: UdpPort { port: udp_port(&endpoint), fixed: port, fell_back }, endpoint, proxy, at, relay_tls })
+}
+
+fn endpoint_builder(
+    key: &SecretKey,
+    relays: &[RelayUrl],
+    own: bool,
+    lan: bool,
+    at: Option<&RelayUrl>,
+    relay_tls: RelayTls,
+) -> Result<Builder> {
+    // The default relays, with n0's address lookup still: that is how a teammate on an older Reason Network (on n0's
+    // relays) and this machine find each other, and what four-word codes need. The team's own relay and nothing of
+    // n0's: none of its relays, no publishing or looking up addresses in its DNS; teammates are dialed through it.
+    let relay_mode = RelayMode::custom(relays.to_vec());
+    let mut b = if own { Endpoint::builder(presets::Minimal) } else { Endpoint::builder(presets::N0) }
+        .secret_key(key.clone())
+        .relay_mode(relay_mode);
+    if relay_tls == RelayTls::System {
+        b = b.ca_tls_config(iroh::tls::CaTlsConfig::system());
+    }
+    if let Some(at) = at {
+        b = b.proxy_url(at.clone().into());
+    }
+    if lan && own {
+        b = b.address_lookup(NoRelays(MdnsAddressLookup::builder().build(key.public())?));
+    } else if lan {
+        b = b.address_lookup(MdnsAddressLookup::builder());
+    }
+    Ok(b)
 }
 
 /// `b`, on UDP `port` on IPv4, and IPv6 if `v6`, in place of a random port.
@@ -380,8 +491,8 @@ fn way(proxy: &Option<RelayUrl>) -> String {
 
 /// Makes sure this machine reaches `url` as a relay. Nothing falls back to n0's, so a mistyped or unreachable relay
 /// would cut the team off.
-pub async fn check_relay(key: SecretKey, url: &str) -> Result<()> {
-    let (endpoint, relays) = bind_settled(key, Some(url), false).await?;
+pub async fn check_relay(key: SecretKey, url: &str, relay_tls: RelayTls) -> Result<()> {
+    let (endpoint, relays) = bind_settled(key, Some(url), false, relay_tls).await?;
     let reached = tokio::time::timeout(Duration::from_secs(10), endpoint.online()).await.is_ok();
     let why = off_relay(&endpoint, &relays);
     endpoint.close().await;
@@ -479,13 +590,13 @@ async fn route_loop(net: Weak<Net>) {
             None => None,
         };
         let (other, note) = match fresh {
-            Some(at) if reaches(&this.relays, &Some(at.clone())).await => {
+            Some(at) if reaches(&this.relays, &Some(at.clone()), this.relay_tls).await => {
                 (this.proxy.clone(), format!("{}, looked up again", way(&Some(at))))
             }
             _ => {
                 let other = if this.proxy.is_some() { None } else { Some(proxy) };
                 let note = way(&other);
-                if !reaches(&this.relays, &other).await {
+                if !reaches(&this.relays, &other, this.relay_tls).await {
                     wait = (wait * 2).min(Duration::from_secs(60));
                     continue;
                 }
@@ -500,6 +611,95 @@ async fn route_loop(net: Weak<Net>) {
         let Some(daemon) = this.daemon.upgrade() else { return };
         daemon.restart_net(&this).await;
         return;
+    }
+}
+
+/// The home relay, if `report` says the others can leave the endpoint's list: this machine is on the relay the report
+/// prefers, the report measured another relay too, and where UDP gets out at all the home relay answered over it (it
+/// is then the only one telling this machine its public address).
+fn home_alone(report: &NetReport, on: Option<&RelayUrl>) -> Option<RelayUrl> {
+    let home = on.filter(|url| report.preferred_relay.as_ref() == Some(url))?;
+    let (mut compared, mut over_udp) = (false, false);
+    for (probe, url, _) in report.relay_latency.iter() {
+        compared |= url != home;
+        over_udp |= url == home && probe != Probe::Https;
+    }
+    (compared && (over_udp || !report.has_udp())).then(|| home.clone())
+}
+
+/// Keeps only the home relay in the endpoint's list once a report allows it (see `home_alone`), and puts the rest back
+/// when the home relay's connection changes, when it stops answering over UDP, or after `HOME_ALONE`. iroh dials every
+/// listed relay anew for each net report (about every 25 s, n0-computer/iroh#4715), which is most of what an idle
+/// machine sends. Reports measure the listed relays and pick a home from them, and a teammate on a relay off the list
+/// is still dialed there. What one relay can't tell is whether the router gives each destination another port, which
+/// only matters on a fixed UDP port (see `Net::start`). `whose` starts the log lines of an endpoint that isn't the
+/// machine's own.
+async fn home_loop(endpoint: Endpoint, relays: Vec<RelayUrl>, whose: &'static str) {
+    if relays.len() < 2 {
+        return;
+    }
+    let mut status = endpoint.home_relay_status();
+    let mut reports = endpoint.net_report();
+    let mut kept = None;
+    loop {
+        let (home, udp) = loop {
+            let on = status.get().into_iter().find(|s| s.is_connected()).map(|s| s.url().clone());
+            let report = reports.get();
+            if let Some(report) = &report
+                && let Some(home) = home_alone(report, on.as_ref())
+            {
+                break (home, report.has_udp());
+            }
+            tokio::select! {
+                r = status.updated() => if r.is_err() { return },
+                r = reports.updated() => if r.is_err() { return },
+                _ = endpoint.closed() => return,
+            }
+        };
+        let mut others = Vec::new();
+        for url in relays.iter().filter(|url| **url != home) {
+            if let Some(config) = endpoint.remove_relay(url).await {
+                others.push((url.clone(), config));
+            }
+        }
+        if kept.as_ref() != Some(&home) {
+            log(&format!("{whose}measuring relay {home} only"));
+            kept = Some(home);
+        }
+        let again = tokio::time::sleep(HOME_ALONE);
+        tokio::pin!(again);
+        let why = loop {
+            tokio::select! {
+                _ = &mut again => break None,
+                r = status.updated() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    break Some("relay connection changed");
+                }
+                r = reports.updated() => match r {
+                    Err(_) => return,
+                    Ok(report) => if udp && !report.is_some_and(|r| r.has_udp()) {
+                        break Some(NO_UDP);
+                    }
+                },
+                _ = endpoint.closed() => return,
+            }
+        };
+        if let Some(why) = why {
+            log(&format!("{whose}{why}: measuring every relay again"));
+            kept = None;
+        }
+        for (url, config) in others {
+            endpoint.insert_relay(url, config).await;
+        }
+        // UDP that comes and goes would have the others dropped and put back at every report: they stay a while.
+        if why == Some(NO_UDP) {
+            tokio::select! {
+                _ = tokio::time::sleep(NO_UDP_HOLD) => {}
+                _ = endpoint.closed() => return,
+            }
+        }
     }
 }
 
@@ -581,10 +781,14 @@ async fn write_frame<T: Serialize>(send: &mut SendStream, v: &T) -> Result<()> {
 }
 
 async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
+    read_frame_within(recv, MAX_FRAME).await
+}
+
+async fn read_frame_within<T: DeserializeOwned>(recv: &mut RecvStream, max: usize) -> Result<T> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;
     let n = u32::from_be_bytes(len) as usize;
-    if n > MAX_FRAME {
+    if n > max {
         bail!("frame of {n} bytes is too large");
     }
     let mut buf = vec![0; n];
@@ -594,6 +798,10 @@ async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
 
 /// How long a join waits on each machine on the link.
 const JOIN_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 25 });
+/// How long a machine waits for a joiner's request, and the most it reads of one: nothing is known of who sends it
+/// until it is read. A request is a few hundred bytes and its sign-in proof, which is most of it.
+const JOIN_READ: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+const MAX_JOIN_FRAME: usize = 4 * crate::proof::MAX_LEN;
 
 /// How a join went: the team and the machine that let this one in, or why not; and whether a machine on the link
 /// couldn't be reached (it may yet be, shortly).
@@ -755,8 +963,12 @@ impl ProtocolHandler for JoinProto {
         let Some(net) = self.0.upgrade() else { return Ok(()) };
         let joiner = conn.remote_id();
         let res: Result<()> = async {
-            let (mut send, mut recv) = conn.accept_bi().await?;
-            let req: JoinRequest = read_frame(&mut recv).await?;
+            let asked = async {
+                let (send, mut recv) = conn.accept_bi().await?;
+                anyhow::Ok((send, read_frame_within::<JoinRequest>(&mut recv, MAX_JOIN_FRAME).await?))
+            };
+            let (mut send, req) =
+                tokio::time::timeout(JOIN_READ, asked).await.map_err(|_| anyhow!("no request in time"))??;
             let daemon = net.daemon.upgrade().ok_or_else(|| anyhow!("shutting down"))?;
             let (reply, joined) = match daemon.redeem(joiner, &req) {
                 Ok(state) => {
@@ -789,7 +1001,7 @@ impl Net {
         remote: HashMap<EndpointId, Remote>,
     ) -> Arc<Net> {
         let relays: Vec<RelayUrl> = relay.map_or_else(crate::relays::current, |u| u.parse().into_iter().collect());
-        let Bound { endpoint, proxy, at, udp } = bound;
+        let Bound { endpoint, proxy, at, relay_tls, udp } = bound;
         let net = Arc::new_cyclic(|weak: &Weak<Net>| Net {
             me: endpoint.id(),
             router: Mutex::new(Some(
@@ -803,6 +1015,7 @@ impl Net {
             relays,
             proxy,
             at,
+            relay_tls,
             udp,
             daemon: Arc::downgrade(daemon),
             links: Default::default(),
@@ -818,6 +1031,11 @@ impl Net {
         });
         tokio::spawn(log_relay(net.endpoint.clone()));
         tokio::spawn(route_loop(Arc::downgrade(&net)));
+        // A machine on a fixed UDP port keeps every relay: iroh needs two to see that the router gives each destination
+        // another port, and only then offers the public address with the fixed port, which is the forwarded one.
+        if net.udp.fixed.is_none() || net.udp.fell_back {
+            tokio::spawn(home_loop(net.endpoint.clone(), net.relays.clone(), ""));
+        }
         tokio::spawn(net.clone().dial_loop());
         tokio::spawn(net.clone().presence_loop());
         net
@@ -864,7 +1082,8 @@ impl Net {
         relay: Option<&str>,
         lan: bool,
     ) -> Result<()> {
-        let endpoint = bind(key, relay, lan, None).await?.endpoint;
+        let endpoint = bind(key, relay, lan, None, self.relay_tls).await?.endpoint;
+        tokio::spawn(home_loop(endpoint.clone(), self.relays.clone(), "one-time code: "));
         let id = endpoint.id();
         let router = Router::builder(endpoint).accept(JOIN_ALPN, JoinProto(Arc::downgrade(self), Some(id))).spawn();
         self.invites.lock().unwrap().insert(id, router);
@@ -891,9 +1110,18 @@ impl Net {
         self.wake.notify_one();
     }
 
+    /// Tells one machine something, if it is connected; nothing says whether it arrived.
+    pub fn tell(&self, peer: &EndpointId, w: &Wire) {
+        if let Some(l) = self.links.lock().unwrap().get(peer) {
+            let _ = l.tx.try_send(for_peer(w, peer));
+        }
+    }
+
     pub fn broadcast(&self, w: &Wire) {
         for (peer, l) in self.links.lock().unwrap().iter() {
-            let _ = l.tx.send(for_peer(w, peer));
+            if let Err(mpsc::error::TrySendError::Full(_)) = l.tx.try_send(for_peer(w, peer)) {
+                l.conn.close(0u32.into(), b"not reading");
+            }
         }
     }
 
@@ -931,17 +1159,18 @@ impl Net {
     /// Sends a message and waits briefly for the receiving machine's verdict. `None`: not connected or no
     /// answer in time; the caller keeps it in the outbox.
     pub async fn send_msg(&self, target: &EndpointId, msg: &Message) -> Option<(String, String)> {
-        let tx = self.links.lock().unwrap().get(target).map(|l| l.tx.clone())?;
+        let mail = self.links.lock().unwrap().get(target).map(|l| l.mail.clone())?;
         let (otx, orx) = oneshot::channel();
-        self.acks.lock().unwrap().insert(msg.id.clone(), otx);
-        if tx.send(Wire::Msg { msg: msg.clone() }).is_err() {
-            self.acks.lock().unwrap().remove(&msg.id);
+        let waiting = (*target, msg.id.clone());
+        self.acks.lock().unwrap().insert(waiting.clone(), otx);
+        if !mail.send(msg.clone()) {
+            self.acks.lock().unwrap().remove(&waiting);
             return None;
         }
         match tokio::time::timeout(ACK_TIMEOUT, orx).await {
             Ok(Ok(verdict)) => Some(verdict),
             _ => {
-                self.acks.lock().unwrap().remove(&msg.id);
+                self.acks.lock().unwrap().remove(&waiting);
                 None
             }
         }
@@ -998,8 +1227,6 @@ impl Net {
         }
     }
 
-    /// Every 2s: tell teammates if anything here changed (and at least every minute). Every 30s: resend what
-    /// the outbox still holds for connected machines (lost in a reconnect, or deferred by a busy receiver).
     /// A local session came or went: teammates hear about it right away.
     pub fn presence_changed(&self) {
         self.changed.notify_one();
@@ -1019,6 +1246,8 @@ impl Net {
         }
     }
 
+    /// Every 2s: tell teammates if anything here changed (and at least every minute). Every 30s: send what the
+    /// outbox still holds for connected machines (put off by a busy receiver, or more than fit on the link before).
     async fn presence_loop(self: Arc<Self>) {
         let mut last: Option<Presence> = None;
         let mut sent = Instant::now();
@@ -1037,15 +1266,18 @@ impl Net {
             }
             if flushed.elapsed() > Duration::from_secs(30) {
                 flushed = Instant::now();
-                let stale = util::now_ms() - 20_000;
-                let links: Vec<(EndpointId, mpsc::UnboundedSender<Wire>)> =
-                    self.links.lock().unwrap().iter().map(|(id, l)| (*id, l.tx.clone())).collect();
-                for (id, tx) in links {
-                    for msg in daemon.outbox_for(&id).into_iter().filter(|m| m.sent_at < stale) {
-                        let _ = tx.send(Wire::Msg { msg });
-                    }
-                }
+                self.flush(&daemon);
             }
+        }
+    }
+
+    /// Sends what the outbox holds for each connected machine, but for what was sent only just now.
+    fn flush(&self, daemon: &Daemon) {
+        let stale = util::now_ms() - 20_000;
+        let links: Vec<(EndpointId, Arc<Mail>)> =
+            self.links.lock().unwrap().iter().map(|(id, l)| (*id, l.mail.clone())).collect();
+        for (id, mail) in links {
+            mail.flush(daemon.outbox_for(&id).into_iter().filter(|m| m.sent_at < stale).collect());
         }
     }
 
@@ -1058,7 +1290,12 @@ impl Net {
 
         // Both sides may dial at once. Both keep the connection dialed by the smaller id.
         let dialer = if outgoing { self.me } else { peer };
-        let (tx, mut rx) = mpsc::unbounded_channel::<Wire>();
+        let (tx, mut rx) = mpsc::channel::<Wire>(LINK_QUEUE);
+        // Answers for its messages, written before messages for it. Only the loop below adds to them, and waits for
+        // room (see `on_wire`).
+        let (answers, mut answers_rx) = mpsc::channel::<Wire>(LINK_QUEUE);
+        let (queue, mut mail_rx) = mpsc::channel::<Wire>(LINK_QUEUE / 2);
+        let mail = Arc::new(Mail { queue, turns: Default::default() });
         let id = self.next_link.fetch_add(1, Ordering::Relaxed);
         {
             let mut links = self.links.lock().unwrap();
@@ -1070,34 +1307,43 @@ impl Net {
                 }
                 old.conn.close(0u32.into(), b"replaced");
             }
-            links.insert(peer, Link { id, tx: tx.clone(), conn: conn.clone(), dialer, since: Instant::now() });
+            let (tx, since) = (tx.clone(), Instant::now());
+            links.insert(peer, Link { id, tx, mail: mail.clone(), conn: conn.clone(), dialer, since });
         }
         log(&format!("connected to {} ({})", peer.fmt_short(), if outgoing { "out" } else { "in" }));
         daemon.usage_transport("reconnected", false, 0);
         let paths = tokio::spawn(log_paths(conn.clone(), self.daemon.clone()));
 
         let writer = tokio::spawn(async move {
-            while let Some(w) = rx.recv().await {
+            loop {
+                let w = tokio::select! {
+                    biased;
+                    Some(w) = rx.recv() => w,
+                    Some(w) = answers_rx.recv() => w,
+                    Some(w) = mail_rx.recv() => w,
+                    else => break,
+                };
                 if write_frame(&mut send, &w).await.is_err() {
                     break;
                 }
             }
             let _ = send.finish();
         });
-        let _ = tx.send(Wire::Hello { team, proto: PROTO });
+        let _ = tx.try_send(Wire::Hello { team, proto: PROTO });
         if let Some(state) = daemon.team_state() {
-            let _ = tx.send(for_peer(&Wire::State { state: Box::new(state) }, &peer));
+            let _ = tx.try_send(for_peer(&Wire::State { state: Box::new(state) }, &peer));
         }
-        let _ = tx.send(Wire::Presence { presence: daemon.presence().await });
-        for msg in daemon.outbox_for(&peer) {
-            let _ = tx.send(Wire::Msg { msg });
+        let _ = tx.try_send(Wire::Presence { presence: daemon.presence().await });
+        mail.flush(daemon.outbox_for(&peer));
+        for ack in daemon.answers_for(&peer) {
+            let _ = tx.try_send(ack);
         }
         drop(daemon);
 
         let res = loop {
             match read_frame::<Wire>(&mut recv).await {
                 Ok(w) => {
-                    if let Err(e) = self.on_wire(peer, &tx, w).await {
+                    if let Err(e) = self.on_wire(peer, &answers, &mail, w).await {
                         break Err(e);
                     }
                 }
@@ -1122,7 +1368,7 @@ impl Net {
         res
     }
 
-    async fn on_wire(&self, peer: EndpointId, tx: &mpsc::UnboundedSender<Wire>, w: Wire) -> Result<()> {
+    async fn on_wire(&self, peer: EndpointId, answers: &mpsc::Sender<Wire>, mail: &Mail, w: Wire) -> Result<()> {
         let daemon = self.daemon.upgrade().ok_or_else(|| anyhow!("shutting down"))?;
         if !daemon.is_member(&peer) {
             bail!("{} is no longer a member", peer.fmt_short());
@@ -1142,22 +1388,52 @@ impl Net {
                 daemon.save_presence(&peer, &rem);
                 self.remote.lock().unwrap().insert(peer, rem);
             }
+            // An id no engine makes names no message its sender waits on, and may be as long as a frame: not answered.
+            // (Every release, from v0.10.0 on, names a message with a ULID as it is written, and from v0.11.0 on
+            // refuses one named otherwise.)
+            Wire::Msg { msg } if !msg.has_id() => {}
             Wire::Msg { msg } => {
                 let id = msg.id.clone();
                 let (state, note, to) = match daemon.receive_readdressed(peer, msg) {
                     Ok(v) => v,
                     Err(e) => ("refused".into(), format!("{e:#}"), None),
                 };
-                let _ = tx.send(Wire::Ack { id, state, note, to });
+                // A refusal may quote the message (a file's name, as long as its sender likes): an answer stays short.
+                let note = note.chars().take(1000).collect();
+                // The wait below can be long: nothing of the daemon is held through it.
+                drop(daemon);
+                // A machine is read only as fast as its answers go out to it. However much it sends at once (an
+                // outbox that filled while this machine was away, which builds up to v0.12.17 send whole), each
+                // message is answered, and what waits here stays within the queue. Nothing waits for this loop in
+                // turn: the writer takes from the queues on its own, and what this machine sends of its own
+                // (`broadcast`, `send_msg`, the flush) never waits for room.
+                //
+                // The wait has no time limit: on a slow link a large message being written holds up the answers
+                // behind it for as long as it takes, and a machine that reads all it is sent is not to lose its link
+                // to a timer. One that reads nothing is read no further, and that is all it gets: this link's queues
+                // and this loop, until its connection ends (gone, QUIC ends it within 30 seconds; it hangs up; the
+                // network here stops; `broadcast` finds it not reading). The writer ends with the connection, and
+                // this wait with the writer.
+                if answers.send(Wire::Ack { id, state, note, to }).await.is_err() {
+                    bail!("the link closed");
+                }
             }
             Wire::Ack { id, state, note, to } => {
-                daemon.acked(&peer, &id, &state, to);
-                if let Some(waiter) = self.acks.lock().unwrap().remove(&id) {
-                    let _ = waiter.send((state, note));
-                }
+                mail.answered(&id, &state);
+                self.acked(&daemon, &peer, id, state, note, to)
             }
         }
         Ok(())
+    }
+
+    /// The receiving machine's answer for a message. The sender saw it if it reached `send_msg` still waiting for it
+    /// (see `Daemon::outbox_done`).
+    fn acked(&self, daemon: &Daemon, peer: &EndpointId, id: String, state: String, note: String, to: Option<String>) {
+        let waiter = self.acks.lock().unwrap().remove(&(*peer, id.clone()));
+        // Handed over before anything waits on the daemon: `send_msg` may give up in the meantime, and then didn't see
+        // it, waiter or not.
+        let seen = waiter.is_some_and(|w| w.send((state.clone(), note.clone())).is_ok());
+        daemon.acked(peer, &id, &state, &note, to, seen);
     }
 }
 
@@ -1209,6 +1485,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_default_endpoint_builder_is_unchanged() {
+        let cfg: crate::config::Config = toml::from_str("").unwrap();
+        let key = SecretKey::generate();
+        let relays = default_relays();
+        let proxy = "http://proxy.example.com:8080".parse::<RelayUrl>().unwrap();
+        for own in [false, true] {
+            let lan = !own && cfg.lan;
+            for at in [None, Some(&proxy)] {
+                let mut before = if own { Endpoint::builder(presets::Minimal) } else { Endpoint::builder(presets::N0) }
+                    .secret_key(key.clone())
+                    .relay_mode(RelayMode::custom(relays.clone()));
+                if let Some(at) = at {
+                    before = before.proxy_url(at.clone().into());
+                }
+                if lan {
+                    before = before.address_lookup(MdnsAddressLookup::builder());
+                }
+                // The builder's Debug output shows whether its CA config was overridden, without binding sockets.
+                let default = endpoint_builder(&key, &relays, own, lan, at, cfg.relay_tls).unwrap();
+                assert_eq!(format!("{default:?}"), format!("{before:?}"));
+
+                let system = endpoint_builder(&key, &relays, own, lan, at, RelayTls::System).unwrap();
+                let expected = before.ca_tls_config(iroh::tls::CaTlsConfig::system());
+                assert_eq!(format!("{system:?}"), format!("{expected:?}"));
+                assert_ne!(format!("{default:?}"), format!("{system:?}"));
+            }
+        }
+    }
+
+    #[test]
     fn an_ack_says_where_the_message_went_only_when_it_went_elsewhere_and_old_engines_understand_it() {
         let old = r#"{"t":"ack","id":"m1","state":"queued","note":"ok"}"#;
         let ack: Wire = serde_json::from_str(old).unwrap();
@@ -1219,6 +1525,34 @@ mod tests {
             Wire::Ack { id: "m1".into(), state: "queued".into(), note: "ok".into(), to: Some("bob/web-fix".into()) };
         let json = serde_json::to_string(&moved).unwrap();
         assert!(matches!(serde_json::from_str(&json).unwrap(), Wire::Ack { to: Some(t), .. } if t == "bob/web-fix"));
+    }
+
+    #[test]
+    fn the_other_relays_leave_the_list_only_once_a_report_chose_the_home_relay_over_one_of_them() {
+        let (sfo, fra) = ("https://relay-sfo1.example.com/", "https://relay-fra1.example.com/");
+        let url = |u: &str| -> RelayUrl { u.parse().unwrap() };
+        let ms = |n: u32| serde_json::json!({ "secs": 0, "nanos": n * 1_000_000 });
+        let report = |preferred: &str, udp: &[&str], https: &[&str]| -> NetReport {
+            let map = |urls: &[&str]| urls.iter().map(|u| (u.to_string(), ms(20))).collect::<serde_json::Map<_, _>>();
+            serde_json::from_value(serde_json::json!({
+                "udp_v4": !udp.is_empty(), "udp_v6": false,
+                "mapping_varies_by_dest_ipv4": null, "mapping_varies_by_dest_ipv6": null,
+                "preferred_relay": preferred,
+                "relay_latency": { "ipv4": map(udp), "ipv6": {}, "https": map(https) },
+                "global_v4": null, "global_v6": null, "captive_portal": null,
+            }))
+            .unwrap()
+        };
+        let on = url(sfo);
+        assert_eq!(home_alone(&report(sfo, &[sfo, fra], &[]), Some(&on)), Some(url(sfo)));
+        // Where no UDP gets out, HTTPS latencies are all there is to go by.
+        assert_eq!(home_alone(&report(sfo, &[], &[sfo, fra]), Some(&on)), Some(url(sfo)));
+        // Not until another relay was measured, this machine is on the relay the report prefers, and that relay is
+        // one that answers over UDP where others do.
+        assert_eq!(home_alone(&report(sfo, &[sfo], &[]), Some(&on)), None);
+        assert_eq!(home_alone(&report(fra, &[sfo, fra], &[]), Some(&on)), None);
+        assert_eq!(home_alone(&report(sfo, &[sfo, fra], &[]), None), None);
+        assert_eq!(home_alone(&report(sfo, &[fra], &[sfo]), Some(&on)), None);
     }
 
     #[test]
@@ -1322,9 +1656,9 @@ mod tests {
             sessions: p.sessions,
         };
         // list_team's text opens no frame; a person at a terminal sees it as written.
-        let agent = crate::render::directory_for_agent(&d);
+        let agent = crate::render::directory_for_agent(&d, true);
         assert!(!agent.to_lowercase().contains("<reason") && agent.contains("(if a < b)"), "{agent}");
-        let person = crate::render::directory(&d, false, crate::render::Paint::PLAIN);
+        let person = crate::render::directory(&d, false, true, crate::render::Paint::PLAIN);
         assert!(person.contains(&format!("{forged} (if a < b)")), "{person}");
     }
 
@@ -1403,7 +1737,10 @@ mod tests {
     #[tokio::test]
     async fn a_link_naming_only_this_machine_says_so() {
         let key = SecretKey::generate();
-        let endpoint = bind(key.clone(), Some("https://relay.example.com"), false, None).await.unwrap().endpoint;
+        let endpoint = bind(key.clone(), Some("https://relay.example.com"), false, None, RelayTls::Embedded)
+            .await
+            .unwrap()
+            .endpoint;
         let req = JoinRequest {
             team: String::new(),
             secret: String::new(),
@@ -1422,7 +1759,10 @@ mod tests {
     #[tokio::test]
     async fn a_link_naming_this_machine_and_offline_ones_says_to_ask_an_online_teammate() {
         let key = SecretKey::generate();
-        let endpoint = bind(key.clone(), Some("https://relay.example.com"), false, None).await.unwrap().endpoint;
+        let endpoint = bind(key.clone(), Some("https://relay.example.com"), false, None, RelayTls::Embedded)
+            .await
+            .unwrap()
+            .endpoint;
         let req = JoinRequest {
             team: String::new(),
             secret: String::new(),
@@ -1440,11 +1780,140 @@ mod tests {
         assert!(joined.unreachable);
     }
 
+    /// iroh's presets offer the hybrid post-quantum group X25519MLKEM768 first, with plain X25519 in the same hello, so
+    /// two builds agree on the hybrid group and an earlier build, whose ring provider has no ML-KEM, gets X25519.
+    #[tokio::test]
+    async fn connections_are_post_quantum_and_an_earlier_build_still_connects() {
+        use iroh::endpoint::presets;
+        use noq::rustls::{NamedGroup, crypto::ring};
+        const TEST_ALPN: &[u8] = b"test/key-exchange";
+        let relay = Some("https://relay.example.com");
+        let ours = || async {
+            let e = bind(SecretKey::generate(), relay, false, None, RelayTls::Embedded).await.unwrap().endpoint;
+            e.set_alpns(vec![TEST_ALPN.to_vec()]);
+            e
+        };
+        // What an earlier build binds: iroh before 1.7, whose preset picks ring's provider as it is.
+        let earlier = || async {
+            Endpoint::builder(presets::Minimal)
+                .crypto_provider(Arc::new(ring::default_provider()))
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap()
+        };
+        let group = |dialer: Endpoint, listener: Endpoint| async move {
+            let port = listener.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+            let addr = EndpointAddr::new(listener.id()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
+            let accepted = tokio::spawn(async move {
+                let conn = listener.accept().await.unwrap().await.unwrap();
+                let group = conn.handshake_data().unwrap().downcast::<noq::crypto::rustls::HandshakeData>().unwrap();
+                listener.close().await;
+                group.negotiated_key_exchange_group
+            });
+            let conn = dialer.connect(addr, TEST_ALPN).await.unwrap();
+            let dialed = conn.handshake_data().unwrap().downcast::<noq::crypto::rustls::HandshakeData>().unwrap();
+            conn.close(0u32.into(), b"");
+            dialer.close().await;
+            let accepted = accepted.await.unwrap();
+            assert_eq!(dialed.negotiated_key_exchange_group, accepted);
+            accepted.unwrap()
+        };
+        assert_eq!(group(ours().await, ours().await).await, NamedGroup::X25519MLKEM768);
+        assert_eq!(group(ours().await, earlier().await).await, NamedGroup::X25519);
+        assert_eq!(group(earlier().await, ours().await).await, NamedGroup::X25519);
+    }
+
+    #[tokio::test]
+    async fn trusting_the_system_store_binds_and_still_reaches_a_teammate() {
+        // Binding builds the operating system's verifier, as the daemon does with `relay_tls = "system"`.
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let (net, addr) = on_loopback(&daemon).await;
+        let bound = bind(SecretKey::generate(), Some("https://relay.example.com"), false, None, RelayTls::System)
+            .await
+            .unwrap();
+        assert_eq!(bound.relay_tls, RelayTls::System);
+        // Teammates are authenticated by their keys, not by those roots: a teammate on the compiled-in ones answers.
+        let req = JoinRequest {
+            team: "0".repeat(32),
+            secret: "0".repeat(32),
+            person: "alex".into(),
+            machine: "mini".into(),
+            proof: None,
+            owner_only: false,
+        };
+        let joined =
+            tokio::time::timeout(JOIN_WAIT * 2, join(&bound.endpoint, &[], &[addr], &req)).await.expect("answered");
+        assert!(!joined.unreachable, "{:?}", joined.result.err());
+        bound.endpoint.close().await;
+        net.shutdown().await;
+    }
+
+    /// A network for `daemon`, and where to dial it on this machine.
+    async fn on_loopback(daemon: &Arc<Daemon>) -> (Arc<Net>, EndpointAddr) {
+        let relay = "https://relay.example.com";
+        let bound = bind(SecretKey::generate(), Some(relay), false, None, RelayTls::Embedded).await.unwrap();
+        let net = Net::start(daemon, bound, Some(relay), HashMap::new());
+        let addr = EndpointAddr::new(net.id()).with_ip_addr((Ipv4Addr::LOCALHOST, net.udp().port).into());
+        (net, addr)
+    }
+
+    #[tokio::test]
+    async fn a_join_that_says_nothing_or_too_much_is_hung_up_on_and_the_longest_real_one_is_answered() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let (net, addr) = on_loopback(&daemon).await;
+        let joiner = bind(SecretKey::generate(), Some("https://relay.example.com"), false, None, RelayTls::Embedded)
+            .await
+            .unwrap()
+            .endpoint;
+        // Connected and silent, or stopped partway through a request: waited for only so long.
+        let silent = joiner.connect(addr.clone(), JOIN_ALPN).await.unwrap();
+        let partway = joiner.connect(addr.clone(), JOIN_ALPN).await.unwrap();
+        let (mut half, _recv) = partway.open_bi().await.unwrap();
+        half.write_all(&(MAX_JOIN_FRAME as u32).to_be_bytes()).await.unwrap();
+        half.write_all(b"{").await.unwrap();
+        // A frame said to be longer than any request: hung up on at once, before those, with none of it read or made
+        // room for.
+        let long = joiner.connect(addr.clone(), JOIN_ALPN).await.unwrap();
+        let (mut send, _recv) = long.open_bi().await.unwrap();
+        send.write_all(&(MAX_JOIN_FRAME as u32 + 1).to_be_bytes()).await.unwrap();
+        let hung_up = async {
+            let long_first = tokio::select! {
+                biased;
+                _ = silent.closed() => false,
+                _ = long.closed() => true,
+            };
+            tokio::join!(silent.closed(), partway.closed());
+            long_first
+        };
+        let long_first = tokio::time::timeout(JOIN_READ + Duration::from_secs(10), hung_up).await;
+        assert_eq!(long_first, Ok(true), "a joiner that sent no request, or one over the limit, was waited for");
+        // The longest request a joiner makes (names, ids and a sign-in proof at their limits) is read and answered:
+        // here with a refusal, as the proof is no proof.
+        let req = JoinRequest {
+            team: "0".repeat(32),
+            secret: "0".repeat(32),
+            person: "a".repeat(40),
+            machine: "m".repeat(40),
+            proof: Some("p".repeat(crate::proof::MAX_LEN)),
+            owner_only: true,
+        };
+        let size = serde_json::to_vec(&req).unwrap().len();
+        assert!(size * 2 < MAX_JOIN_FRAME, "the longest join request is {size} bytes");
+        let joined = tokio::time::timeout(JOIN_WAIT * 2, join(&joiner, &[], &[addr], &req)).await.expect("answered");
+        assert!(!joined.unreachable, "{:?}", joined.result.err());
+        let e = joined.result.err().unwrap().to_string();
+        assert!(e.contains("sign-in proof"), "{e}");
+        joiner.close().await;
+        net.shutdown().await;
+    }
+
     #[tokio::test]
     async fn a_fixed_port_is_used_and_a_taken_one_falls_back_to_a_random_one() {
         let relay = Some("https://relay.example.com");
         let free = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap().local_addr().unwrap().port();
-        let b = bind(SecretKey::generate(), relay, false, Some(free)).await.unwrap();
+        let b = bind(SecretKey::generate(), relay, false, Some(free), RelayTls::Embedded).await.unwrap();
         assert_eq!(b.udp, UdpPort { port: free, fixed: Some(free), fell_back: false });
         assert!(b.endpoint.bound_sockets().iter().all(|a| a.port() == free), "{:?}", b.endpoint.bound_sockets());
         assert_eq!(b.endpoint.bound_sockets().iter().any(|a| a.is_ipv6()), ipv6_works());
@@ -1452,11 +1921,11 @@ mod tests {
         // Something else holds it: the network still starts, on a random port, and says what it wanted.
         let taken = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
         let port = taken.local_addr().unwrap().port();
-        let b = bind(SecretKey::generate(), relay, false, Some(port)).await.unwrap();
+        let b = bind(SecretKey::generate(), relay, false, Some(port), RelayTls::Embedded).await.unwrap();
         assert!(b.udp.port != port && b.udp.port != 0 && b.udp.fixed == Some(port) && b.udp.fell_back, "{:?}", b.udp);
         b.endpoint.close().await;
         // None set: random, as before.
-        let b = bind(SecretKey::generate(), relay, false, None).await.unwrap();
+        let b = bind(SecretKey::generate(), relay, false, None, RelayTls::Embedded).await.unwrap();
         assert!(b.udp.port != 0 && b.udp.fixed.is_none() && !b.udp.fell_back);
         b.endpoint.close().await;
     }
@@ -1471,7 +1940,9 @@ mod tests {
         let port = taken.local_addr().unwrap().port();
         // IPv4 has it free (else the case isn't the one under test).
         drop(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).expect("IPv4 side free"));
-        let b = bind(SecretKey::generate(), Some("https://relay.example.com"), false, Some(port)).await.unwrap();
+        let b = bind(SecretKey::generate(), Some("https://relay.example.com"), false, Some(port), RelayTls::Embedded)
+            .await
+            .unwrap();
         let socks = b.endpoint.bound_sockets();
         assert!(b.udp.fell_back && b.udp.port != port && b.udp.fixed == Some(port), "{:?}", b.udp);
         assert!(socks.iter().any(|a| a.is_ipv6()) && socks.iter().all(|a| a.port() != port), "{socks:?}");
@@ -1503,6 +1974,492 @@ mod tests {
             }
             Some(sock)
         }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_its_sender_waited_for_makes_no_notice_but_one_after_it_gave_up_does() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let relay = "https://relay.example.com";
+        let net = Net::start(
+            &daemon,
+            bind(SecretKey::generate(), Some(relay), false, None, RelayTls::Embedded).await.unwrap(),
+            Some(relay),
+            HashMap::new(),
+        );
+        let peer = SecretKey::generate().public();
+        daemon.with_store(|store, person| {
+            let api = crate::store::Remembered {
+                name: "api".into(),
+                key: "codex:api".into(),
+                agent: "codex".into(),
+                cwd: "~".into(),
+                repo: None,
+                branch: None,
+                doing: None,
+                tier: crate::proto::Tier::Pull,
+                last_seen: 0,
+                attached: true,
+                mailbox: false,
+            };
+            store.upsert_session(&api, person).unwrap();
+            for id in ["01SEEN", "01LATE", "01GAVEUP"] {
+                let m = Message {
+                    id: id.into(),
+                    from: format!("{person}/api"),
+                    from_agent: None,
+                    from_repo: None,
+                    to: "sven/web".into(),
+                    via: None,
+                    reply_to: None,
+                    body: "hi".into(),
+                    wake: true,
+                    notify: false,
+                    sent_at: 0,
+                    approval: None,
+                    files: Vec::new(),
+                };
+                store.outbox_add(&peer.to_string(), &m, Some("codex:api")).unwrap();
+            }
+        });
+        let refused = |id: &str| {
+            net.acked(&daemon, &peer, id.into(), "refused".into(), "no session called sven/web".into(), None)
+        };
+        // Answered within ACK_TIMEOUT: `send_msg` still waits for it (its waiter is in `acks`), and passes the refusal
+        // on to the sender, which so knows.
+        let (waiter, verdict) = oneshot::channel();
+        net.acks.lock().unwrap().insert((peer, "01SEEN".into()), waiter);
+        refused("01SEEN");
+        assert_eq!(verdict.await.unwrap().0, "refused");
+        // Answered after it: `send_msg` has given up and taken its waiter out, so nobody told the sender.
+        refused("01LATE");
+        // Answered as it gave up: its waiter was still in `acks`, but nothing was left to hand the refusal to.
+        let (waiter, gave_up) = oneshot::channel();
+        net.acks.lock().unwrap().insert((peer, "01GAVEUP".into()), waiter);
+        drop(gave_up);
+        refused("01GAVEUP");
+        let told = daemon.with_store(|store, _| {
+            assert!(store.outbox_for(&peer.to_string(), 0).unwrap().0.is_empty());
+            store.take_notices().into_iter().map(|m| (m.reply_to, m.body)).collect::<Vec<_>>()
+        });
+        assert_eq!(told.iter().map(|(id, _)| id.as_deref()).collect::<Vec<_>>(), [Some("01LATE"), Some("01GAVEUP")]);
+        // Each with what the other machine said.
+        assert!(told.iter().all(|(_, body)| {
+            body.ends_with(". The machine it was for refused it, saying: \"no session called sven/web\"")
+        }));
+        net.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn only_the_machine_a_message_went_to_answers_for_it() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let (net, _) = on_loopback(&daemon).await;
+        let (bob, mallory) = (SecretKey::generate().public(), SecretKey::generate().public());
+        let id = ulid::Ulid::generate().to_string();
+        let m = Message {
+            id: id.clone(),
+            from: "alex/api".into(),
+            from_agent: None,
+            from_repo: None,
+            to: "bob/web".into(),
+            via: None,
+            reply_to: None,
+            body: "hi".into(),
+            wake: true,
+            notify: false,
+            sent_at: util::now_ms(),
+            approval: None,
+            files: Vec::new(),
+        };
+        daemon.with_store(|store, _| store.outbox_add(&bob.to_string(), &m, None).unwrap());
+        let (waiter, mut verdict) = oneshot::channel();
+        net.acks.lock().unwrap().insert((bob, id.clone()), waiter);
+        // Another teammate's machine, which learned the id, answers for bob's: the sender hears nothing of it, and
+        // the message stays to be sent, neither delivered nor dropped.
+        for state in ["refused", "queued"] {
+            net.acked(&daemon, &mallory, id.clone(), state.into(), "never mind".into(), None);
+            assert!(verdict.try_recv().is_err(), "{state}");
+            assert_eq!(daemon.outbox_for(&bob).len(), 1, "{state}");
+        }
+        net.acked(&daemon, &bob, id, "queued".into(), "ok".into(), None);
+        assert_eq!(verdict.await.unwrap(), ("queued".into(), "ok".into()));
+        assert!(daemon.outbox_for(&bob).is_empty());
+        net.shutdown().await;
+    }
+
+    /// A test on a real connection ends, whatever becomes of the connection.
+    async fn in_time(test: impl Future<Output = ()>) {
+        tokio::time::timeout(Duration::from_secs(120), test).await.expect("the test ended in time");
+    }
+
+    #[tokio::test]
+    async fn a_teammate_that_sends_and_never_reads_is_read_no_further_and_its_mail_goes_out_on_the_next_link() {
+        in_time(never_reads()).await;
+    }
+
+    /// Sends `frame` again and again on a link whose other end is read by nobody here, until no more of it is taken:
+    /// the machine at the other end has stopped reading. The link is still there then.
+    async fn send_until_unread(send: &mut SendStream, frame: &[u8]) {
+        while let Ok(sent) = tokio::time::timeout(Duration::from_secs(1), send.write_all(frame)).await {
+            sent.expect("the link is kept");
+        }
+    }
+
+    async fn never_reads() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let key = SecretKey::generate();
+        let bob = key.public();
+        daemon.team_up(bob);
+        let (net, addr) = on_loopback(&daemon).await;
+        let msg = |id: &str, from: &str| Message {
+            id: id.into(),
+            from: from.into(),
+            from_agent: None,
+            from_repo: None,
+            to: "bob/web".into(),
+            via: None,
+            reply_to: None,
+            body: "hi".into(),
+            wake: true,
+            notify: false,
+            sent_at: util::now_ms(),
+            approval: None,
+            files: Vec::new(),
+        };
+        let (ours, theirs) = (ulid::Ulid::generate().to_string(), ulid::Ulid::generate().to_string());
+        daemon.with_store(|store, _| store.outbox_add(&bob.to_string(), &msg(&ours, "alex/api"), None).unwrap());
+        // Bob's machine, which takes little that it hasn't read, so that what it leaves unread backs up here soon.
+        let unread = iroh::endpoint::QuicTransportConfig::builder().stream_receive_window(4096u32.into()).build();
+        let endpoint = Endpoint::builder(presets::Minimal).secret_key(key).transport_config(unread);
+        let endpoint = endpoint.bind().await.unwrap();
+
+        // Each message is answered (these, from nobody, with a refusal), and bob's machine reads none of the answers.
+        // Once as many wait for it as may, nothing more is read from it: it gets to send only so much, and what is
+        // kept for it here has an end. It is not dropped for that (a machine that only reads slowly isn't either),
+        // and the mail that waits for it stays in the outbox.
+        let conn = endpoint.connect(addr.clone(), ALPN).await.unwrap();
+        let (mut send, _unread) = conn.open_bi().await.unwrap();
+        let frame = serde_json::to_vec(&Wire::Msg { msg: msg(&theirs, "") }).unwrap();
+        let frame = [&(frame.len() as u32).to_be_bytes()[..], &frame].concat();
+        send_until_unread(&mut send, &frame).await;
+        assert!(conn.close_reason().is_none() && net.is_online(&bob), "a link that isn't read is kept");
+        assert_eq!(daemon.outbox_for(&bob).len(), 1, "the mail for it waits");
+        // Its connection ends (here it hangs up; gone without a word, QUIC ends it within 30 seconds): so does the
+        // wait for it, at once.
+        conn.close(0u32.into(), b"gone");
+        let ended = async {
+            while net.is_online(&bob) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), ended).await.expect("the link ends with its connection");
+
+        // It connects again and reads: the mail that waited for it here comes again, and an id no engine makes (as
+        // long as its sender likes) is not answered, where the messages after it are.
+        let conn = endpoint.connect(addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let named = ulid::Ulid::generate().to_string();
+        let file =
+            crate::proto::Attachment { name: "n".repeat(100_000), content: "\u{1}".into(), image: false, path: None };
+        for m in [
+            msg(&"0".repeat(100_000), ""),
+            msg(&theirs, ""),
+            Message { to: "alex/api".into(), files: vec![file], ..msg(&named, "bob/web") },
+        ] {
+            write_frame(&mut send, &Wire::Msg { msg: m }).await.unwrap();
+        }
+        let (mut resent, mut answers) = (false, Vec::new());
+        let read = async {
+            while !resent || answers.len() < 2 {
+                match read_frame::<Wire>(&mut recv).await.unwrap() {
+                    Wire::Msg { msg } => resent |= msg.id == ours,
+                    Wire::Ack { id, note, .. } => answers.push((id, note.chars().count())),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), read).await.expect("its mail and two answers");
+        // And an answer that quotes a file's name quotes no more than a line or two of it.
+        assert_eq!(answers, [(theirs, "malformed message".len()), (named, 1000)]);
+        // It stops reading again. Stopping the network doesn't wait for it.
+        send_until_unread(&mut send, &frame).await;
+        tokio::time::timeout(Duration::from_secs(10), net.shutdown()).await.expect("the network stops");
+        tokio::time::timeout(Duration::from_secs(10), conn.closed()).await.expect("its connection is closed");
+        endpoint.close().await;
+    }
+
+    /// A machine on a slow link that reads all it is sent: a large message on its way to it holds up the answers to
+    /// what it sends meanwhile, for as long as that takes.
+    #[tokio::test]
+    async fn a_teammate_that_reads_slowly_gets_every_answer_and_keeps_its_link() {
+        in_time(reads_slowly()).await;
+    }
+
+    async fn reads_slowly() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let key = SecretKey::generate();
+        let bob = key.public();
+        daemon.team_up(bob);
+        let (net, addr) = on_loopback(&daemon).await;
+        let to = daemon.with_store(|_, person| format!("{person}/api"));
+        // A large message waits for bob's machine, which takes little that it hasn't read: the message leaves here
+        // as fast as bob's machine reads it.
+        let large =
+            Message { body: "x".repeat(2 << 20), ..mail(&ulid::Ulid::generate().to_string(), "alex/api", "bob/web") };
+        daemon.with_store(|store, _| store.outbox_add(&bob.to_string(), &large, None).unwrap());
+        let part = 64 << 10;
+        let slow = iroh::endpoint::QuicTransportConfig::builder().stream_receive_window((part as u32).into()).build();
+        let endpoint = Endpoint::builder(presets::Minimal).secret_key(key).transport_config(slow).bind().await.unwrap();
+        let conn = endpoint.connect(addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &Wire::Hello { team: daemon.team_id().unwrap(), proto: PROTO }).await.unwrap();
+        let ids: Vec<String> = (0..600).map(|_| ulid::Ulid::generate().to_string()).collect();
+        let mut frames = Vec::new();
+        for id in &ids {
+            let frame = serde_json::to_vec(&Wire::Msg { msg: mail(id, "bob/web", &to) }).unwrap();
+            frames.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            frames.extend_from_slice(&frame);
+        }
+        let (mut sending, mut sent, mut answered, mut arrived) = (Some((send, frames)), None, HashSet::new(), false);
+        while answered.len() < ids.len() || !arrived {
+            let mut len = [0u8; 4];
+            recv.read_exact(&mut len).await.expect("the link is kept");
+            let mut frame = vec![0; u32::from_be_bytes(len) as usize];
+            let is_large = frame.len() > part;
+            // The large message is on its way: bob's machine sends more than the answers that may wait for it, all
+            // at once, and takes seconds to read the message, a part at a time.
+            if is_large && let Some((mut send, frames)) = sending.take() {
+                sent = Some(tokio::spawn(async move { send.write_all(&frames).await.map(|()| send) }));
+            }
+            for part in frame.chunks_mut(part) {
+                recv.read_exact(part).await.expect("the link is kept");
+                if is_large {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            match serde_json::from_slice(&frame).unwrap() {
+                Wire::Ack { id, .. } => answered.extend([id]),
+                Wire::Msg { msg } => arrived |= msg.body.len() == large.body.len(),
+                _ => {}
+            }
+        }
+        // (The stream is kept: dropped, it would end the link.)
+        let _send = sent.expect("the large message came").await.unwrap().expect("every message was sent");
+        assert!(ids.iter().all(|id| answered.contains(id)), "each message has its answer");
+        assert!(conn.close_reason().is_none() && net.is_online(&bob), "the link is still up");
+        endpoint.close().await;
+        net.shutdown().await;
+    }
+
+    fn mail(id: &str, from: &str, to: &str) -> Message {
+        Message {
+            id: id.into(),
+            from: from.into(),
+            from_agent: None,
+            from_repo: None,
+            to: to.into(),
+            via: None,
+            reply_to: None,
+            body: "hi".into(),
+            wake: true,
+            notify: false,
+            sent_at: util::now_ms() - 60_000,
+            approval: None,
+            files: Vec::new(),
+        }
+    }
+
+    /// The ids of the next `n` messages a machine is sent.
+    async fn next_mail(recv: &mut RecvStream, n: usize) -> Vec<String> {
+        let mut ids = Vec::new();
+        while ids.len() < n {
+            if let Wire::Msg { msg } = read_frame::<Wire>(recv).await.unwrap() {
+                ids.push(msg.id);
+            }
+        }
+        ids
+    }
+
+    /// Answers each of `ids` with `state`, and waits until the other machine has read that: it reads in order, and
+    /// has by then answered a message sent after them. Returns the ids of the messages it sent meanwhile.
+    async fn answer(send: &mut SendStream, recv: &mut RecvStream, ids: &[String], state: &str) -> Vec<String> {
+        for id in ids {
+            let ack = Wire::Ack { id: id.clone(), state: state.into(), note: String::new(), to: None };
+            write_frame(send, &ack).await.unwrap();
+        }
+        let after = ulid::Ulid::generate().to_string();
+        write_frame(send, &Wire::Msg { msg: mail(&after, "", "alex/api") }).await.unwrap();
+        let mut sent = Vec::new();
+        loop {
+            match read_frame::<Wire>(recv).await.unwrap() {
+                Wire::Ack { id, .. } if id == after => return sent,
+                Wire::Msg { msg } => sent.push(msg.id),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mail_behind_what_a_machine_puts_off_gets_its_turn_and_only_so_much_waits_for_answers() {
+        in_time(takes_turns()).await;
+    }
+
+    async fn takes_turns() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let key = SecretKey::generate();
+        let bob = key.public();
+        daemon.team_up(bob);
+        let (net, addr) = on_loopback(&daemon).await;
+        // More waits for bob's machine than a link takes at once.
+        let ids: Vec<String> = (0..300).map(|_| ulid::Ulid::generate().to_string()).collect();
+        let add = |id: &str| {
+            daemon.with_store(|store, _| store.outbox_add(&bob.to_string(), &mail(id, "alex/api", "bob/web"), None))
+        };
+        ids.iter().for_each(|id| add(id).unwrap());
+        let (fits, behind) = ids.split_at(LINK_QUEUE / 2);
+        let endpoint = Endpoint::builder(presets::Minimal).secret_key(key).bind().await.unwrap();
+        let conn = endpoint.connect(addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &Wire::Hello { team: daemon.team_id().unwrap(), proto: PROTO }).await.unwrap();
+        assert_eq!(next_mail(&mut recv, fits.len()).await, fits);
+        let unanswered = || {
+            let mail = net.links.lock().unwrap()[&bob].mail.clone();
+            let turns = mail.turns.lock().unwrap();
+            turns.unanswered.len()
+        };
+        // None is answered yet: a flush puts no more on the link, however fast the link took those.
+        net.flush(&daemon);
+        assert!(answer(&mut send, &mut recv, &[], "").await.is_empty());
+        assert_eq!(unanswered(), fits.len());
+        // Bob's machine can take none of them now. The next flush is for the mail behind them, which it takes.
+        assert!(answer(&mut send, &mut recv, fits, "retry").await.is_empty());
+        net.flush(&daemon);
+        assert_eq!(next_mail(&mut recv, behind.len()).await, behind);
+        assert!(answer(&mut send, &mut recv, behind, "queued").await.is_empty());
+        assert_eq!(daemon.outbox_for(&bob).len(), fits.len());
+        // Every message has had its turn: the ones put off get theirs again.
+        net.flush(&daemon);
+        assert_eq!(next_mail(&mut recv, fits.len()).await, fits);
+        // While those wait for an answer, a new one stays in the outbox; once they are answered, it goes.
+        let late = ulid::Ulid::generate().to_string();
+        add(&late).unwrap();
+        net.flush(&daemon);
+        assert!(answer(&mut send, &mut recv, &[], "").await.is_empty());
+        assert_eq!(unanswered(), fits.len());
+        assert!(answer(&mut send, &mut recv, fits, "queued").await.is_empty());
+        net.flush(&daemon);
+        assert_eq!(next_mail(&mut recv, 1).await, [late]);
+        endpoint.close().await;
+        net.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn all_that_waits_for_a_machine_that_takes_only_so_much_a_minute_arrives_and_none_of_it_twice() {
+        in_time(arrives_once()).await;
+    }
+
+    async fn arrives_once() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let key = SecretKey::generate();
+        let bob = key.public();
+        daemon.team_up(bob);
+        let (net, addr) = on_loopback(&daemon).await;
+        // More waits for bob's machine than two links take at once. It takes 60 from a machine in a minute (the
+        // daemon's `RATE_LIMIT`) and answers "retry" to the rest; the test is that machine, and says when a minute
+        // has passed.
+        let a_minute = 60;
+        let ids: Vec<String> = (0..600).map(|_| ulid::Ulid::generate().to_string()).collect();
+        for id in &ids {
+            let msg = mail(id, "alex/api", "bob/web");
+            daemon.with_store(|store, _| store.outbox_add(&bob.to_string(), &msg, None)).unwrap();
+        }
+        let endpoint = Endpoint::builder(presets::Minimal).secret_key(key).bind().await.unwrap();
+        let conn = endpoint.connect(addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &Wire::Hello { team: daemon.team_id().unwrap(), proto: PROTO }).await.unwrap();
+        let unanswered = || {
+            let mail = net.links.lock().unwrap()[&bob].mail.clone();
+            let turns = mail.turns.lock().unwrap();
+            turns.unanswered.len()
+        };
+        // The link coming up sends as many as it takes; after that a flush does, twice a minute.
+        let (mut sent, mut taken) = (LINK_QUEUE / 2, HashSet::new());
+        while taken.len() < ids.len() {
+            let mut room = a_minute;
+            for _ in 0..2 {
+                let came = next_mail(&mut recv, sent).await;
+                let (fit, over) = came.split_at(room.min(came.len()));
+                room -= fit.len();
+                assert!(over.iter().all(|id| !taken.contains(id)), "one it had taken was sent again");
+                assert!(fit.iter().all(|id| taken.insert(id.clone())), "one it had taken was sent again");
+                assert_eq!(came.iter().collect::<HashSet<_>>().len(), came.len(), "one was sent twice at once");
+                assert!(answer(&mut send, &mut recv, fit, "queued").await.is_empty());
+                assert!(answer(&mut send, &mut recv, over, "retry").await.is_empty());
+                net.flush(&daemon);
+                sent = unanswered();
+            }
+            assert!(room < a_minute, "mail waits, and in a minute bob's machine was sent none it could take");
+        }
+        // Each arrived, once, and nothing is left to send.
+        assert!(ids.iter().all(|id| taken.contains(id)) && taken.len() == ids.len());
+        assert_eq!((sent, daemon.outbox_for(&bob).len()), (0, 0));
+        endpoint.close().await;
+        net.shutdown().await;
+    }
+
+    /// What builds up to v0.12.17 do with an outbox that filled while a machine was away: all of it goes out the
+    /// moment the link is up, and again every 30 seconds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_teammate_that_sends_thousands_at_once_and_reads_the_answers_keeps_its_link() {
+        in_time(sends_thousands()).await;
+    }
+
+    async fn sends_thousands() {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let key = SecretKey::generate();
+        let bob = key.public();
+        daemon.team_up(bob);
+        let (net, addr) = on_loopback(&daemon).await;
+        let to = daemon.with_store(|_, person| format!("{person}/api"));
+        let msg = |id: &str| Message {
+            id: id.into(),
+            from: "bob/web".into(),
+            from_agent: None,
+            from_repo: None,
+            to: to.clone(),
+            via: None,
+            reply_to: None,
+            body: "hi".into(),
+            wake: true,
+            notify: false,
+            sent_at: util::now_ms(),
+            approval: None,
+            files: Vec::new(),
+        };
+        let endpoint = Endpoint::builder(presets::Minimal).secret_key(key).bind().await.unwrap();
+        let conn = endpoint.connect(addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ids: Vec<String> = (0..5000).map(|_| ulid::Ulid::generate().to_string()).collect();
+        let mut frames = Vec::new();
+        for id in &ids {
+            let frame = serde_json::to_vec(&Wire::Msg { msg: msg(id) }).unwrap();
+            frames.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            frames.extend_from_slice(&frame);
+        }
+        // Sent as fast as they go, while the answers are read. (The stream is kept: dropped, it would end the link.)
+        let sent = tokio::spawn(async move { send.write_all(&frames).await.map(|()| send) });
+        let mut answered = HashSet::new();
+        while answered.len() < ids.len() {
+            match read_frame::<Wire>(&mut recv).await {
+                Ok(Wire::Ack { id, .. }) => answered.extend([id]),
+                Ok(_) => {}
+                Err(e) => panic!("the link was lost after {} of {} answers: {e:#}", answered.len(), ids.len()),
+            }
+        }
+        let _send = sent.await.unwrap().expect("every message was sent");
+        assert!(ids.iter().all(|id| answered.contains(id)), "each message has its answer");
+        assert!(conn.close_reason().is_none() && net.is_online(&bob), "the link is still up");
+        endpoint.close().await;
+        net.shutdown().await;
     }
 
     #[test]

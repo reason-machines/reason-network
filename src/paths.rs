@@ -1,5 +1,8 @@
 //! Where Reason Network keeps its state: `~/.reason/network`, or `REASON_NETWORK_HOME` (handy for running two
-//! "machines" side by side). On Windows, `~` is the profile folder.
+//! "machines" side by side). `REASON_NETWORK_HOME` names that state folder itself, not your home folder: a client run
+//! with it starts a daemon that keeps its key, database, socket and log right in it. A folder set by
+//! `REASON_NETWORK_HOME` (or `TINCAN_HOME`) needs a `config.toml` or team membership to allow auto-updates.
+//! On Windows, `~` is the profile folder.
 //!
 //! Builds before 0.10.1 kept it in `~/.<LEGACY_NAME>` (or `TINCAN_HOME`) as `<LEGACY_NAME>.db` and `.sock`. [`migrate`]
 //! moves it here once, with the daemon that holds it stopped. Until that has happened, every path below still names
@@ -109,9 +112,9 @@ fn short_dir(stem: &str) -> PathBuf {
     PathBuf::from(format!("/tmp/{name}-{}", unsafe { libc::getuid() }))
 }
 
-/// Moves state an earlier build left under the old names (see the module docs), once. Every command runs it first;
-/// it costs a stat or two when there is nothing to move. One process moves while the others wait for it, and anything
-/// that goes wrong leaves the old state in place, where [`home`] keeps finding it, to be moved next time.
+/// Moves state an earlier build left under the old names (see the module docs), once. Most commands run it first;
+/// it costs a stat or two when there is nothing to move. One process moves while the others wait for it,
+/// and anything that goes wrong leaves the old state in place, where [`home`] keeps finding it.
 pub fn migrate() {
     #[cfg(unix)]
     let _ = migrate_unix();
@@ -243,16 +246,43 @@ pub fn claude_sessions() -> PathBuf {
     claude_dir().join("sessions")
 }
 
-/// Only for you: mode 0700 (on Windows, the profile folder already is).
+/// Only for you: mode 0700, also when it was already there with more (on Windows, the profile folder already is).
 pub fn ensure_home() -> std::io::Result<()> {
+    private_dir(&home())
+}
+
+fn private_dir(path: &Path) -> std::io::Result<()> {
     let mut dir = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
-    dir.recursive(true).create(home())
+    dir.recursive(true).create(path)?;
+    // One that was already there may let others in. (A folder `REASON_NETWORK_HOME` names may be someone else's to
+    // change: then it is used as it is, as before.)
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(path)?) & 0o077 != 0 {
+        let _ = crate::util::chmod(path, 0o700);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(unix)]
+    fn the_state_folder_is_only_its_owners_new_or_from_before() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("reason-network-home-{}", ulid::Ulid::generate()));
+        let home = dir.join("network");
+        let mode = || std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        super::private_dir(&home).unwrap();
+        assert_eq!(mode(), 0o700);
+        // One that was already there (made by hand, or by something else) with more: the same.
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::private_dir(&home).unwrap();
+        assert_eq!(mode(), 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[cfg(windows)]
     fn every_spelling_of_the_home_names_one_pipe() {

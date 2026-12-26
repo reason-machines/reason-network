@@ -5,6 +5,7 @@ const MANIFEST: &str = include_str!("../../integrations/hermes/plugin.yaml");
 const PLUGIN: &str = include_str!("../../integrations/hermes/__init__.py");
 const README: &str = include_str!("../../integrations/hermes/README.md");
 const MARKER: &str = ".reason-setup.json";
+const FILES: [(&str, &str); 3] = [("plugin.yaml", MANIFEST), ("__init__.py", PLUGIN), ("README.md", README)];
 
 #[cfg(test)]
 thread_local! {
@@ -135,6 +136,22 @@ pub(super) fn wired(_: &Path) -> bool {
         && std::fs::read_to_string(dir.join("plugin.yaml")).is_ok_and(|s| s == MANIFEST)
 }
 
+pub(super) fn owns_plugin() -> bool {
+    owned(&root().join("plugins/reason-network"))
+}
+
+fn owned(dir: &Path) -> bool {
+    let saved = std::fs::read_to_string(dir.join(MARKER))
+        .ok()
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok());
+    saved.as_ref().is_some_and(|saved| {
+        FILES.iter().all(|(file, _)| {
+            std::fs::read(dir.join(file))
+                .is_ok_and(|bytes| saved.get(*file) == Some(&blake3::hash(&bytes).to_hex().to_string()))
+        })
+    })
+}
+
 pub(super) fn apply(_: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     if !remove && !supported() {
         return Err(anyhow!(
@@ -148,19 +165,12 @@ pub(super) fn apply(_: &Path, remove: bool, dry: bool) -> Result<Option<Report>>
 /// Takes `remove, dry` in the order setup passes them to every agent: a dry run swapped for a removal deletes.
 fn apply_in(root: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     let dir = root.join("plugins/reason-network");
-    let files = [("plugin.yaml", MANIFEST), ("__init__.py", PLUGIN), ("README.md", README)];
     let mut lines = Vec::new();
+    let mut writes = Vec::new();
     let marker = dir.join(MARKER);
-    let saved =
-        std::fs::read_to_string(&marker).ok().and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok());
-    let owned = saved.as_ref().is_some_and(|saved| {
-        files.iter().all(|(file, _)| {
-            std::fs::read(dir.join(file))
-                .is_ok_and(|bytes| saved.get(*file) == Some(&blake3::hash(&bytes).to_hex().to_string()))
-        })
-    });
+    let owned = owned(&dir);
     let populated =
-        files.iter().any(|(file, _)| dir.join(file).exists()) || marker.exists() || dir.join(".git").exists();
+        FILES.iter().any(|(file, _)| dir.join(file).exists()) || marker.exists() || dir.join(".git").exists();
     let shown = crate::util::tilde(&dir.display().to_string());
     if populated && !owned {
         lines.push(format!("kept the existing plugin at {shown} (customized or managed by Hermes)"));
@@ -168,7 +178,7 @@ fn apply_in(root: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     }
     if remove {
         if owned {
-            for (file, _) in files {
+            for (file, _) in FILES {
                 if !dry {
                     std::fs::remove_file(dir.join(file))?;
                 }
@@ -180,13 +190,18 @@ fn apply_in(root: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         }
     } else {
         let mut wrote = false;
-        for (file, content) in files {
-            wrote |= write_file(&dir.join(file), content, dry)?;
+        for (file, content) in FILES {
+            let path = dir.join(file);
+            let did = write_file(&path, content, dry)?;
+            if did && dry {
+                writes.push((path, content.to_string()));
+            }
+            wrote |= did;
         }
         if wrote {
             lines.push(format!("installed the plugin at {shown}"));
         }
-        let hashes: BTreeMap<&str, String> = files
+        let hashes: BTreeMap<&str, String> = FILES
             .iter()
             .map(|(file, content)| (*file, blake3::hash(content.as_bytes()).to_hex().to_string()))
             .collect();
@@ -208,7 +223,7 @@ fn apply_in(root: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
             "wake is off until configured; use the native plugin instead of a duplicate MCP entry".into(),
         ]
     };
-    Ok(Some(Report { agent: "Hermes", lines, notes, ..Default::default() }))
+    Ok(Some(Report { agent: "Hermes", lines, notes, writes, ..Default::default() }))
 }
 
 use std::collections::BTreeMap;

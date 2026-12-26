@@ -36,6 +36,10 @@ proj = os.path.join(D, "proj")
 os.makedirs(proj)
 run("init", "hooks", "--as", "alex", "--no-setup")
 
+# The address the group-send error suggests works in a terminal that has sent nothing yet.
+out = run("send", "*", "hi", "--from", "alex/terminal")
+check("--from <you>/terminal works before the terminal has sent anything", "isn't registered" not in out and "not registered" not in out, out)
+
 cmd_home = os.path.join(D, "cmd-home")
 cmd_bin = os.path.join(D, "cmd-bin")
 os.makedirs(cmd_bin)
@@ -338,6 +342,10 @@ link = run("link")
 ticket = re.search(r"#(rn1-[A-Za-z0-9_-]+)", link).group(1)
 secret = base64.urlsafe_b64decode(ticket[4:] + "=" * (-len(ticket[4:]) % 4))[16:32].hex()
 check("link still prints the invite line", "Join the Reason Network: https://reasonmachines.com/network/join/#rn1-" in link, link)
+r = subprocess.run([BIN, "invite", "--hours", "2"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+check("invite --hours alone is refused, with no link", r.returncode != 0 and "--hours" in r.stderr and "rn1-" not in r.stdout + r.stderr, r.stdout + r.stderr)
+r = subprocess.run([BIN, "invite"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+check("…and invite without it still prints the link", r.returncode == 0 and "#rn1-" in r.stdout, r.stdout + r.stderr)
 invite = re.search(r"Join the Reason Network: \S+", link).group(0)
 # A first prompt that is the pasted invite line: the session's title, or its task, is made from it.
 pasted = os.path.join(D, "pasted-transcript.jsonl")
@@ -521,8 +529,106 @@ def push_case(name, when):
     p.kill()
     proc.kill()
 
+# A write into the inbox is not the delivery where Claude Code writes down what it takes from it (a `queue-operation`
+# entry in the conversation's transcript): the server confirms a push once the transcript shows its id. One the inbox
+# takes and Claude Code never writes down stays unread, and its receipt never says it was handed to the agent. So too for
+# the daemon's own post, into a session that has no server (yet): the first moments of one that is resumed.
+def recorded_case(sid, server):
+    proj = os.path.join(D, sid)
+    os.makedirs(proj)
+    sock = os.path.join(D, f"{sid[-3:]}.sock")
+    os.makedirs(os.path.join(CLAUDE, "projects", "p"), exist_ok=True)
+    transcript = os.path.join(CLAUDE, "projects", "p", f"{sid}.jsonl")
+    def record(text):
+        with open(transcript, "a") as f:
+            f.write(json.dumps({"type": "queue-operation", "operation": "enqueue", "sessionId": sid, "content": text}) + "\n")
+    # What its user typed in a turn: this Claude Code writes such entries.
+    record("earlier, typed by its user")
+    frames, records = [], [True]
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(sock)
+    srv.listen(8)
+    def serve_inbox():
+        while True:
+            c, _ = srv.accept()
+            data = c.makefile().read()
+            frames.append(data)
+            for line in data.splitlines():
+                if records[0] and json.loads(line).get("type") == "user":
+                    record(json.loads(line)["message"]["content"])
+    threading.Thread(target=serve_inbox, daemon=True).start()
+    proc = subprocess.Popen(["sleep", "300"])
+    with open(os.path.join(CLAUDE, "sessions", f"{proc.pid}.json"), "w") as f:
+        json.dump({"pid": proc.pid, "sessionId": sid, "cwd": proj, "kind": "interactive", "messagingSocketPath": sock}, f)
+    def start_server():
+        p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env=dict(env, CLAUDE_PID=str(proc.pid), CLAUDE_CODE_SESSION_ID=sid), cwd=proj, text=True)
+        rpc(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}}})
+        reply(p, 1)
+        rpc(p, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        rpc(p, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}}})
+        reply(p, 2)
+        return p
+    if server:
+        p = start_server()
+    else:
+        # The daemon finds it in the registry.
+        end = time.time() + 15
+        while f"{sid}-claude" not in run("who") and time.time() < end:
+            time.sleep(0.3)
+    def read(out):
+        db = sqlite3.connect(f"file:{os.path.join(env['REASON_NETWORK_HOME'], 'network.db')}?mode=ro", uri=True, timeout=10)
+        row = db.execute("SELECT read_at FROM messages WHERE id = ?", (re.search(r"message id (\S+)", out).group(1),)).fetchone()
+        db.close()
+        return bool(row and row[0])
+    out = run("send", f"{sid}-claude", "push the transcript shows")
+    how = "push" if server else "direct"
+    check(f"{how}: one Claude Code's transcript shows is read and handed to the agent",
+          (PENDING in out or not server) and handed_off(out, 8) and read(out) and "the transcript shows" in "".join(frames), out)
+    records[0] = False
+    out = run("send", f"{sid}-claude", "push written and never taken")
+    time.sleep(6)
+    check(f"{how}: one written into the inbox that Claude Code's transcript never shows is not read, nor called handed over",
+          (PENDING in out or not server) and "never taken" in "".join(frames) and not read(out) and not handed_off(out), out)
+    if server:
+        p.kill()
+        proc.kill()
+        return
+    # Its server comes up while the lost one is still looked for, and pushes it once that is given up (90 s).
+    records[0] = True
+    p = start_server()
+    sent = time.time()
+    def later():
+        while not read(out) and time.time() < sent + 110:
+            time.sleep(0.5)
+        check("direct: one that was lost is pushed by the server the session has by then, and read",
+              read(out) and "".join(frames).count("never taken") == 2, "".join(frames))
+        p.kill()
+        proc.kill()
+    return later
+
+lost_then_pushed = recorded_case("push-dir", False)
 for name, when in [("b", "before"), ("c", "after-call"), ("n", "after-list-now"), ("l", "after-list-later")]:
     push_case(name, when)
+recorded_case("push-rec", True)
+lost_then_pushed()
+
+# An uninstall stops the daemon also where no service runs it (a container, WSL): no service manager is on this PATH.
+# Only these variables, and no `claude` (setup looks for one in /opt/homebrew/bin and the like too), so nothing of
+# whoever runs the test is used.
+lone_home = os.path.join(D, "lone-home")
+os.makedirs(lone_home)
+lone_env = dict(HOME=lone_home, USERPROFILE=lone_home, PATH=os.path.join(D, "no-commands"), REASON_NETWORK_HOME=os.path.join(D, "lone"),
+                REASON_NETWORK_MACHINE="lone", REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+def lone(*args):
+    return subprocess.run([BIN, *args], env=lone_env, capture_output=True, text=True, timeout=30)
+def lone_up():
+    with socket.socket(socket.AF_UNIX) as s:
+        return s.connect_ex(os.path.join(D, "lone", "network.sock")) == 0
+lone("init", "lone", "--as", "lee", "--no-setup")
+was_up = lone_up()
+r = lone("setup", "--remove")
+check("setup --remove stops a daemon that no service runs", was_up and r.returncode == 0 and not lone_up(), f"up before: {was_up} {r.stdout}{r.stderr}")
 
 # An agent's MCP server outlives daemon restarts without collecting zombies or storming restarts.
 mcp = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
@@ -537,6 +643,17 @@ check("an MCP server collects no zombies across daemon restarts", not mine, f"{l
 starts = open(os.path.join(env["REASON_NETWORK_HOME"], "daemon.log")).read().count("already running")
 check("…and doesn't race to start daemons", starts <= 3, f"{starts} duplicate starts")
 mcp.kill()
+
+# Removing what was never set up makes no files. Only these variables: setup writes to every agent it finds, and some
+# name their own home (GROK_HOME, …), so nothing of whoever runs the test may reach it.
+bare = os.path.join(D, "bare-home")
+for agent_dir in (".codex", ".grok", ".cursor"):
+    os.makedirs(os.path.join(bare, agent_dir))
+bare_env = dict(HOME=bare, USERPROFILE=bare, PATH="/usr/bin:/bin", REASON_NETWORK_HOME=os.path.join(D, "bare-network"),
+                REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+r = subprocess.run([BIN, "setup", "--remove", "--no-service"], env=bare_env, capture_output=True, text=True, timeout=30)
+made = [os.path.join(d, f) for a in (".codex", ".grok", ".cursor") for d, _, fs in os.walk(os.path.join(bare, a)) for f in fs]
+check("setup --remove makes no config for agents that were never wired", r.returncode == 0 and not made, f"{made} {r.stdout}{r.stderr}")
 
 # The daemon being down never breaks the agent.
 run("stop")
