@@ -2,7 +2,7 @@
 //! own and re-register their sessions, so a daemon restart is invisible to the agent.
 
 use crate::{ipc, paths, proto::*};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
@@ -37,6 +37,24 @@ impl std::fmt::Display for DiagnosticsUnsupported {
 }
 
 impl std::error::Error for DiagnosticsUnsupported {}
+
+/// The daemon went away (it restarts at each update) or didn't come back in time: a later call may reach it again.
+#[derive(Debug)]
+pub enum Away {
+    Closed,
+    NotStarted,
+}
+
+impl std::fmt::Display for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Away::Closed => f.write_str(CLOSED),
+            Away::NotStarted => write!(f, "could not start the network daemon; see {}", paths::log().display()),
+        }
+    }
+}
+
+impl std::error::Error for Away {}
 
 fn rejects_diagnostics(reply: &Reply) -> bool {
     !reply.ok && reply.error.as_deref().is_some_and(|e| e.starts_with("bad request: unknown variant `diagnostics`"))
@@ -79,26 +97,74 @@ pub struct Link {
     next_id: AtomicU64,
     /// Start the daemon when it isn't running.
     start: bool,
+    /// `mcp --no-register`: says so to each daemon it connects to, before it registers anything, with the agent
+    /// process it serves once that is known (see [`Request::Unlisted`]). `None` for every other client.
+    unlisted: Option<Mutex<Option<u32>>>,
+    /// The last call made with [`Link::keep`]: made again first on each new connection, so a restarted daemon knows
+    /// whoever this client speaks for before anything else is asked.
+    kept: Mutex<Option<Request>>,
 }
 
 impl Link {
     pub fn new(events: Option<mpsc::UnboundedSender<Event>>) -> Arc<Self> {
-        Self::with(events, true)
+        Self::with(events, true, false)
     }
 
     /// A one-shot client that never starts the daemon: it fails while none is running.
     pub fn existing() -> Arc<Self> {
-        Self::with(None, false)
+        Self::with(None, false, false)
     }
 
-    fn with(events: Option<mpsc::UnboundedSender<Event>>, start: bool) -> Arc<Self> {
-        Arc::new(Link { conn: Default::default(), regs: Default::default(), events, next_id: AtomicU64::new(1), start })
+    /// For `mcp --no-register`: the sessions it registers are unlisted (see [`Request::Unlisted`]).
+    pub fn unlisted(events: mpsc::UnboundedSender<Event>) -> Arc<Self> {
+        Self::with(Some(events), true, true)
+    }
+
+    fn with(events: Option<mpsc::UnboundedSender<Event>>, start: bool, unlisted: bool) -> Arc<Self> {
+        let (conn, regs, kept) = (Default::default(), Default::default(), Default::default());
+        let next_id = AtomicU64::new(1);
+        Arc::new(Link { conn, regs, events, next_id, start, unlisted: unlisted.then(Default::default), kept })
+    }
+
+    /// Whether this is `mcp --no-register`'s link.
+    pub fn unlists(&self) -> bool {
+        self.unlisted.is_some()
+    }
+
+    /// `mcp --no-register`: the agent process it serves, said to the daemon now and to each one it reconnects to.
+    pub async fn unlist_process(self: &Arc<Self>, pid: u32) {
+        let Some(served) = &self.unlisted else { return };
+        if served.lock().unwrap().replace(pid) != Some(pid) {
+            let _ = self.call::<Value>(Request::Unlisted { pid: Some(pid) }).await;
+        }
+    }
+
+    /// A link whose daemon is the test: the lines sent to it, and a way to answer them.
+    #[cfg(test)]
+    pub(crate) async fn fake() -> (Arc<Self>, mpsc::UnboundedReceiver<String>, impl Fn(&str)) {
+        let link = Self::existing();
+        let (tx, sent) = mpsc::unbounded_channel();
+        let conn = Conn {
+            tx,
+            pending: Pending::default(),
+            alive: Arc::new(AtomicBool::new(true)),
+            unmatched: Default::default(),
+        };
+        *link.conn.lock().await = Some(conn.clone());
+        (link, sent, move |line: &str| conn.dispatch(line, None))
     }
 
     pub async fn call<T: DeserializeOwned>(self: &Arc<Self>, req: Request) -> Result<T> {
         let conn = self.connect().await?;
         let v = self.raw(&conn, &req).await?;
         Ok(serde_json::from_value(v)?)
+    }
+
+    /// A call that is made again on every new connection (the latest one kept), before any other call there.
+    pub async fn keep<T: DeserializeOwned>(self: &Arc<Self>, req: Request) -> Result<T> {
+        let r = self.call(req.clone()).await?;
+        *self.kept.lock().unwrap() = Some(req);
+        Ok(r)
     }
 
     pub async fn register(self: &Arc<Self>, reg: SessionReg) -> Result<Registered> {
@@ -124,16 +190,16 @@ impl Link {
         {
             let mut pending = conn.pending.lock().unwrap();
             if !conn.alive.load(Ordering::Relaxed) {
-                bail!("network daemon connection closed");
+                return Err(Away::Closed.into());
             }
             pending.insert(id, PendingCall { tx, diagnostics });
         }
         if conn.tx.send(line).is_err() {
             conn.pending.lock().unwrap().remove(&id);
-            bail!("network daemon connection closed");
+            return Err(Away::Closed.into());
         }
         let reply = match tokio::time::timeout(patience, rx).await {
-            Ok(reply) => reply.map_err(|_| anyhow!("network daemon connection closed"))?,
+            Ok(reply) => reply.map_err(|_| Away::Closed)?,
             Err(_) => {
                 conn.pending.lock().unwrap().remove(&id);
                 let said =
@@ -157,7 +223,7 @@ impl Link {
         {
             return Ok(c.clone());
         }
-        let c = self.spawn_io(connect_or_start(self.start).await?);
+        let c = self.open(connect_or_start(self.start).await?).await?;
         let regs: Vec<SessionReg> = self.regs.lock().unwrap().values().cloned().collect();
         for reg in regs {
             if let Err(e) = self.raw(&c, &Request::Register { session: reg.clone() }).await {
@@ -168,11 +234,34 @@ impl Link {
                 self.regs.lock().unwrap().remove(&reg.key);
             }
         }
+        let kept = self.kept.lock().unwrap().clone();
+        if let Some(req) = kept {
+            self.raw(&c, &req).await?;
+        }
         *slot = Some(c.clone());
         Ok(c)
     }
 
-    fn spawn_io(self: &Arc<Self>, stream: ipc::Stream) -> Conn {
+    /// A connection over `stream`. With `mcp --no-register`, one that has said so first, so nothing is registered with
+    /// a daemon that would list it: one from before the flag refuses this, and the connection is closed again (each
+    /// later call tries anew, and must not leave one more open).
+    async fn open(self: &Arc<Self>, stream: ipc::Stream) -> Result<Conn> {
+        let (c, reader) = self.spawn_io(stream);
+        let unlisted = self.unlisted.as_ref().map(|served| *served.lock().unwrap());
+        if let Some(pid) = unlisted
+            && let Err(e) = self.raw(&c, &Request::Unlisted { pid }).await
+        {
+            reader.abort();
+            if e.to_string().starts_with("bad request") {
+                bail!("the network daemon running is older than `mcp --no-register`: update it and start this again");
+            }
+            return Err(e);
+        }
+        Ok(c)
+    }
+
+    /// The connection, and the task that reads it: aborted, it hangs up.
+    fn spawn_io(self: &Arc<Self>, stream: ipc::Stream) -> (Conn, tokio::task::AbortHandle) {
         let (rd, mut wr) = tokio::io::split(stream);
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let conn = Conn {
@@ -192,7 +281,7 @@ impl Link {
         let (reader, alive, events, link) =
             (conn.clone(), conn.alive.clone(), self.events.clone(), Arc::downgrade(self));
         let pending = conn.pending.clone();
-        tokio::spawn(async move {
+        let reading = tokio::spawn(async move {
             let mut lines = BufReader::new(rd).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 reader.dispatch(&line, events.as_ref());
@@ -203,7 +292,7 @@ impl Link {
                 tokio::spawn(reconnect(link));
             }
         });
-        conn
+        (conn, reading.abort_handle())
     }
 }
 
@@ -264,6 +353,14 @@ fn holder(path: &std::path::Path) -> Option<u32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// A call's connection to the daemon went away (it restarted, as it does after each update); the next call reconnects.
+pub const CLOSED: &str = "network daemon connection closed";
+
+/// The daemon is away for now (see [`Away`]), or none is listening yet: worth asking again shortly.
+pub fn daemon_away(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Away>().is_some() || daemon_not_running(e)
+}
+
 /// No daemon is listening on the local socket (or named pipe), rather than replying with an error.
 pub fn daemon_not_running(e: &anyhow::Error) -> bool {
     e.downcast_ref::<io::Error>()
@@ -287,7 +384,7 @@ async fn connect_or_start(start: bool) -> Result<ipc::Stream> {
             child = Some(start_daemon(false)?);
         }
     }
-    let failed = || anyhow!("could not start the network daemon; see {}", paths::log().display());
+    let failed = || anyhow::Error::from(Away::NotStarted);
     let mut connected = None;
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -392,6 +489,29 @@ mod tests {
         let id = serde_json::from_str::<Value>(&line).unwrap()["id"].as_u64().unwrap();
         conn.dispatch(&serde_json::to_string(&Reply::ok(id, serde_json::json!(7))).unwrap(), None);
         assert_eq!(call.await.unwrap().unwrap(), serde_json::json!(7));
+    }
+
+    /// What 0.12.18 does with `mcp --no-register`: it can't read `Unlisted`. Each call of the server then connects
+    /// again, so the connection it was refused on must not stay open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connection_an_older_daemon_refuses_no_register_on_is_closed() {
+        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        let daemon = tokio::spawn(async move {
+            let (rd, mut wr) = tokio::io::split(theirs);
+            let mut lines = BufReader::new(rd).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let id = serde_json::from_str::<Value>(&line).unwrap()["id"].as_u64().unwrap();
+            let no = format!("{{\"id\":{id},\"ok\":false,\"error\":\"bad request: unknown variant `unlisted`\"}}\n");
+            wr.write_all(no.as_bytes()).await.unwrap();
+            // The client's end hanging up.
+            lines.next_line().await
+        });
+        let (events, _pushed) = mpsc::unbounded_channel();
+        let Err(e) = Link::unlisted(events).open(ours).await else { panic!("an older daemon took it") };
+        assert!(e.to_string().contains("older than `mcp --no-register`"), "{e}");
+        let closed = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+        assert!(matches!(closed, Ok(Ok(Ok(None)))), "left open: {closed:?}");
     }
 
     #[test]

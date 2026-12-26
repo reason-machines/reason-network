@@ -143,7 +143,7 @@ pub enum Request {
         /// Also pop it up on the person's screen. With it, `to` may be your own user.
         #[serde(default)]
         notify: bool,
-        /// Small text files carried in the message (the client reads them from the sender's paths).
+        /// Small text files and images carried in the message (the client reads them from the sender's paths).
         #[serde(default)]
         files: Vec<Attachment>,
     },
@@ -167,6 +167,9 @@ pub enum Request {
         /// A teammate's message the question is about: shown with it, and sent the answer, signed.
         #[serde(default)]
         about: Option<String>,
+        /// An open question, answered in a reply box: never an approval. Clients from before it ask for a yes or no.
+        #[serde(default)]
+        reply: bool,
     },
     /// The client gave up on this session's `Inbox` or `Ask` wait (the agent cancelled it): end it, and push what it
     /// was waiting for the usual way.
@@ -191,6 +194,19 @@ pub enum Request {
     Attach {
         agent: String,
         cwd: String,
+    },
+    /// `mcp --no-register`, said on its connection before anything else: every session this connection registers, or
+    /// finds through `Attach` or `AntigravitySession`, is unlisted. So is every session of the agent process `pid` it
+    /// serves, once it says which, that the agent's hooks or Claude Code's registry make known while the connection
+    /// lasts: a server several sessions share never registers one that calls no tool. An unlisted session is one like
+    /// any other, with its own name and mailbox, but is in no directory: not in `Who` here, not in a group (`*`,
+    /// `repo:`), and not among the sessions teammates' machines hear of, which get its name only (as an offline
+    /// session's), so a reply still finds it. The mark is the session's: kept for as long as the session is
+    /// remembered, and gone once a server without the flag registers or finds it. An older daemon refuses the request,
+    /// and then the server registers nothing.
+    Unlisted {
+        #[serde(default)]
+        pid: Option<u32>,
     },
     /// For agents that give their MCP servers no session id, only their hooks (Gemini): the session id the hooks of
     /// agent process `pid` registered, if any.
@@ -370,6 +386,19 @@ pub struct Approval {
     pub request: String,
     pub note: String,
     pub at: i64,
+    /// The request's images, when it had any. Left out otherwise: an engine from before images checks the signature over
+    /// the fields it knows, and never sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<SeenImages>,
+}
+
+/// Which of a request's images the pop-up showed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeenImages {
+    /// How many came with the request.
+    pub sent: usize,
+    /// The BLAKE3 hash (hex) of each image file it showed.
+    pub shown: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,13 +435,16 @@ impl Message {
     }
 }
 
-/// A small text file carried in a message.
+/// A small text file or image carried in a message.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
     pub name: String,
     /// The text: on the wire, in the outbox and while held. Empty once it is saved in the recipient's inbox folder.
     #[serde(default)]
     pub content: String,
+    /// A PNG or JPEG image, its `content` in base64. Only for engines that say they take images (`files::IMAGES`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image: bool,
     /// Where it is saved on this computer: only in what the daemon tells its own clients, never taken from a peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -600,6 +632,13 @@ mod tests {
         // Without one, nothing new goes to an older daemon.
         let v = serde_json::to_value(Request::Hook(HookCall { codex_home: None, ..h })).unwrap();
         assert!(v.get("codex_home").is_none());
+    }
+
+    #[test]
+    fn a_no_register_server_says_so_in_a_request_older_clients_never_send() {
+        let said = serde_json::to_value(Request::Unlisted { pid: Some(7) }).unwrap();
+        assert_eq!(said, serde_json::json!({"op": "unlisted", "pid": 7}));
+        assert!(matches!(serde_json::from_str(r#"{"op":"unlisted"}"#).unwrap(), Request::Unlisted { pid: None }));
     }
 
     #[test]

@@ -106,6 +106,11 @@ def unacked(who, rows):
         con.executemany("INSERT OR REPLACE INTO outbox (id, target, msg, created_at) VALUES (?1, ?2, ?3, ?4)", rows)
 
 
+def unread_for(who, name):
+    with db(who) as con:
+        return con.execute("SELECT count(*) FROM messages WHERE recipient LIKE ? AND read_at IS NULL", (f"%/{name}",)).fetchone()[0]
+
+
 def times(out, msg_id):
     """How often message `msg_id` was shown in `out` (a hook's JSON escapes the quotes)."""
     return len(re.findall(rf'\bid=\\?"{msg_id}', out))
@@ -271,6 +276,37 @@ try:
     check("the resent reply isn't shown again", out.startswith("No messages"), out)
     out = hook("alex", "claude-code", "stop", "alex-conv", HOOKED)
     check("…nor the resent message to the hooked session", back["alex/hooked-claude"] not in out, out)
+
+    # --- `listen --exec` waits out a daemon restart (as at each update), and a command that doesn't read its
+    # message (larger than a pipe holds) doesn't end it: its exit status decides ---
+    RUNS = os.path.join(D, "exec-runs.log")
+    execer = subprocess.Popen([BIN, "listen", "--as", "runner", "--wait", "5", "--exec", f"cat >/dev/null; echo run >> {RUNS}"],
+                              env=env("alice"), cwd=D, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    out = until(lambda: cli("alex", "who"), lambda o: "runner" in o)
+    check("listen --exec is listed", "runner" in out, out)
+    cli("alice", "stop")
+    time.sleep(3)
+    check("listen --exec is still up after its daemon stopped", execer.poll() is None, execer.poll())
+    cli("alice", "team")
+    linked("alex", "alice")
+    out = until(lambda: cli("alex", "send", "alice/runner", "after a restart (e2e test, ignore)"),
+                lambda o: "not connected" not in o and "no answer" not in o and "isn't" not in o)
+    runs = until(lambda: open(RUNS).read() if os.path.exists(RUNS) else "", lambda o: o.count("run") >= 1, secs=30)
+    check("…and runs the command for a message sent after the restart", runs.count("run") == 1, (out, runs))
+    execer.terminate()
+    execer.wait(10)
+    big = subprocess.Popen([BIN, "listen", "--as", "bigrunner", "--wait", "5", "--exec", "true"],
+                           env=env("alice"), cwd=D, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    until(lambda: cli("alex", "who"), lambda o: "bigrunner" in o)
+    # The largest body there is: framed, it is more than a Linux pipe holds, so the write outlives `true`.
+    out = cli("alex", "send", "alice/bigrunner", "x" * (64 * 1024))
+    time.sleep(1)
+    unread = until(lambda: unread_for("alice", "bigrunner"), lambda n: n == 0, secs=30)
+    alive = big.poll()
+    check("a command that reads none of a large message counts by its exit status: listen stays up, message read",
+          alive is None and unread == 0, (out[:200], alive, unread, big.stderr.read() if alive is not None else ""))
+    big.terminate()
+    big.wait(10)
 finally:
     if pull:
         pull.close()

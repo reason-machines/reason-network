@@ -3,6 +3,7 @@
 //! of length-prefixed JSON frames carries team state, presence, messages and acks.
 
 use crate::{
+    config::RelayTls,
     daemon::Daemon,
     proto::{Message, SessionInfo, UdpPort},
     team::TeamState,
@@ -138,7 +139,8 @@ pub struct LinkInfo {
 #[derive(Clone)]
 struct Link {
     id: u64,
-    /// What this machine tells the other of itself: hello, team state, presence. Written first. Only this machine
+    /// What this machine tells the other of itself: hello, team state, presence, and what came of a held message from
+    /// there (see `Daemon::answer_held`). Written first. Only this machine
     /// adds to it (a presence when its sessions change, the team's state when that does), whatever the other sends:
     /// full, the other has taken nothing for a long while, and the link is dropped. A new one starts with the team
     /// state and presence of then. (Leaving one out for a full link would leave that machine with an old team: a
@@ -223,6 +225,7 @@ pub struct Net {
     proxy: Option<RelayUrl>,
     /// The proxy's address as looked up for the endpoint.
     at: Option<RelayUrl>,
+    relay_tls: RelayTls,
     udp: UdpPort,
     router: Mutex<Option<Router>>,
     /// Endpoints listening for joins on behalf of invite codes, by their (code-derived) id.
@@ -310,45 +313,57 @@ pub struct Bound {
     pub endpoint: Endpoint,
     proxy: Option<RelayUrl>,
     at: Option<RelayUrl>,
+    relay_tls: RelayTls,
     udp: UdpPort,
 }
 
 /// An endpoint on the team's own relay (`relay`) or the default ones, the way that last got through, at once. A
 /// running network that stays off its relays tries the other way itself (see `route_loop`). On UDP `port` if one is
 /// set and free (the network's own endpoint; anything else would take it from that one).
-pub async fn bind(key: SecretKey, relay: Option<&str>, lan: bool, port: Option<u16>) -> Result<Bound> {
+pub async fn bind(
+    key: SecretKey,
+    relay: Option<&str>,
+    lan: bool,
+    port: Option<u16>,
+    relay_tls: RelayTls,
+) -> Result<Bound> {
     let relays = relays_for(relay).await?;
-    endpoint(&key, &relays, relay.is_some(), lan, route(&relays), port).await
+    endpoint(&key, &relays, relay.is_some(), lan, route(&relays), port, relay_tls).await
 }
 
 /// The same, for something a person waits on anyway (a join, checking a relay): if no relay answers the usual way
 /// and a proxy is set, the other way is tried, and kept if it gets through. Also the relays, for what to say if not.
-pub async fn bind_settled(key: SecretKey, relay: Option<&str>, lan: bool) -> Result<(Endpoint, Vec<RelayUrl>)> {
+pub async fn bind_settled(
+    key: SecretKey,
+    relay: Option<&str>,
+    lan: bool,
+    relay_tls: RelayTls,
+) -> Result<(Endpoint, Vec<RelayUrl>)> {
     let relays = relays_for(relay).await?;
     let own = relay.is_some();
     let first = route(&relays);
-    let endpoint = self::endpoint(&key, &relays, own, lan, first.clone(), None).await?.endpoint;
+    let endpoint = self::endpoint(&key, &relays, own, lan, first.clone(), None, relay_tls).await?.endpoint;
     let Some(proxy) = proxy_for(&relays) else { return Ok((endpoint, relays)) };
     if tokio::time::timeout(FIRST_WAY, endpoint.online()).await.is_ok() {
         return Ok((endpoint, relays));
     }
     let other = if first.is_some() { None } else { Some(proxy) };
     log(&format!("no relay {} ({}): trying {}", way(&first), unreached(&endpoint), way(&other)));
-    if !reaches(&relays, &other).await {
+    if !reaches(&relays, &other, relay_tls).await {
         log(&format!("no relay {} either", way(&other)));
         return Ok((endpoint, relays));
     }
     endpoint.close().await;
     keep_route(&other, &relays);
     log(&format!("on a relay {}", way(&other)));
-    Ok((self::endpoint(&key, &relays, own, lan, other, None).await?.endpoint, relays))
+    Ok((self::endpoint(&key, &relays, own, lan, other, None, relay_tls).await?.endpoint, relays))
 }
 
 /// Whether a relay answers the `proxy` way, asked by a throwaway endpoint that publishes nothing (this machine's own
 /// stays as it is).
-async fn reaches(relays: &[RelayUrl], proxy: &Option<RelayUrl>) -> bool {
+async fn reaches(relays: &[RelayUrl], proxy: &Option<RelayUrl>, relay_tls: RelayTls) -> bool {
     let Ok(Bound { endpoint: probe, .. }) =
-        endpoint(&SecretKey::generate(), relays, true, false, proxy.clone(), None).await
+        endpoint(&SecretKey::generate(), relays, true, false, proxy.clone(), None, relay_tls).await
     else {
         return false;
     };
@@ -364,29 +379,13 @@ async fn endpoint(
     lan: bool,
     proxy: Option<RelayUrl>,
     port: Option<u16>,
+    relay_tls: RelayTls,
 ) -> Result<Bound> {
     let at = match &proxy {
         Some(p) => Some(looked_up(p.clone()).await),
         None => None,
     };
-    // The default relays, with n0's address lookup still: that is how a teammate on an older Reason Network (on n0's
-    // relays) and this machine find each other, and what four-word codes need. The team's own relay and nothing of
-    // n0's: none of its relays, no publishing or looking up addresses in its DNS; teammates are dialed through it.
-    let builder = || -> Result<Builder> {
-        let relay_mode = RelayMode::custom(relays.to_vec());
-        let mut b = if own { Endpoint::builder(presets::Minimal) } else { Endpoint::builder(presets::N0) }
-            .secret_key(key.clone())
-            .relay_mode(relay_mode);
-        if let Some(at) = &at {
-            b = b.proxy_url(at.clone().into());
-        }
-        if lan && own {
-            b = b.address_lookup(NoRelays(MdnsAddressLookup::builder().build(key.public())?));
-        } else if lan {
-            b = b.address_lookup(MdnsAddressLookup::builder());
-        }
-        Ok(b)
-    };
+    let builder = || endpoint_builder(key, relays, own, lan, at.as_ref(), relay_tls);
     let fixed = match port {
         Some(p) => {
             // IPv6 that works here at all gets the port too, else (taken, refused) a random port on both, as without
@@ -410,7 +409,36 @@ async fn endpoint(
         Some(e) => e,
         None => builder()?.bind().await?,
     };
-    Ok(Bound { udp: UdpPort { port: udp_port(&endpoint), fixed: port, fell_back }, endpoint, proxy, at })
+    Ok(Bound { udp: UdpPort { port: udp_port(&endpoint), fixed: port, fell_back }, endpoint, proxy, at, relay_tls })
+}
+
+fn endpoint_builder(
+    key: &SecretKey,
+    relays: &[RelayUrl],
+    own: bool,
+    lan: bool,
+    at: Option<&RelayUrl>,
+    relay_tls: RelayTls,
+) -> Result<Builder> {
+    // The default relays, with n0's address lookup still: that is how a teammate on an older Reason Network (on n0's
+    // relays) and this machine find each other, and what four-word codes need. The team's own relay and nothing of
+    // n0's: none of its relays, no publishing or looking up addresses in its DNS; teammates are dialed through it.
+    let relay_mode = RelayMode::custom(relays.to_vec());
+    let mut b = if own { Endpoint::builder(presets::Minimal) } else { Endpoint::builder(presets::N0) }
+        .secret_key(key.clone())
+        .relay_mode(relay_mode);
+    if relay_tls == RelayTls::System {
+        b = b.ca_tls_config(iroh::tls::CaTlsConfig::system());
+    }
+    if let Some(at) = at {
+        b = b.proxy_url(at.clone().into());
+    }
+    if lan && own {
+        b = b.address_lookup(NoRelays(MdnsAddressLookup::builder().build(key.public())?));
+    } else if lan {
+        b = b.address_lookup(MdnsAddressLookup::builder());
+    }
+    Ok(b)
 }
 
 /// `b`, on UDP `port` on IPv4, and IPv6 if `v6`, in place of a random port.
@@ -463,8 +491,8 @@ fn way(proxy: &Option<RelayUrl>) -> String {
 
 /// Makes sure this machine reaches `url` as a relay. Nothing falls back to n0's, so a mistyped or unreachable relay
 /// would cut the team off.
-pub async fn check_relay(key: SecretKey, url: &str) -> Result<()> {
-    let (endpoint, relays) = bind_settled(key, Some(url), false).await?;
+pub async fn check_relay(key: SecretKey, url: &str, relay_tls: RelayTls) -> Result<()> {
+    let (endpoint, relays) = bind_settled(key, Some(url), false, relay_tls).await?;
     let reached = tokio::time::timeout(Duration::from_secs(10), endpoint.online()).await.is_ok();
     let why = off_relay(&endpoint, &relays);
     endpoint.close().await;
@@ -562,13 +590,13 @@ async fn route_loop(net: Weak<Net>) {
             None => None,
         };
         let (other, note) = match fresh {
-            Some(at) if reaches(&this.relays, &Some(at.clone())).await => {
+            Some(at) if reaches(&this.relays, &Some(at.clone()), this.relay_tls).await => {
                 (this.proxy.clone(), format!("{}, looked up again", way(&Some(at))))
             }
             _ => {
                 let other = if this.proxy.is_some() { None } else { Some(proxy) };
                 let note = way(&other);
-                if !reaches(&this.relays, &other).await {
+                if !reaches(&this.relays, &other, this.relay_tls).await {
                     wait = (wait * 2).min(Duration::from_secs(60));
                     continue;
                 }
@@ -973,7 +1001,7 @@ impl Net {
         remote: HashMap<EndpointId, Remote>,
     ) -> Arc<Net> {
         let relays: Vec<RelayUrl> = relay.map_or_else(crate::relays::current, |u| u.parse().into_iter().collect());
-        let Bound { endpoint, proxy, at, udp } = bound;
+        let Bound { endpoint, proxy, at, relay_tls, udp } = bound;
         let net = Arc::new_cyclic(|weak: &Weak<Net>| Net {
             me: endpoint.id(),
             router: Mutex::new(Some(
@@ -987,6 +1015,7 @@ impl Net {
             relays,
             proxy,
             at,
+            relay_tls,
             udp,
             daemon: Arc::downgrade(daemon),
             links: Default::default(),
@@ -1053,7 +1082,7 @@ impl Net {
         relay: Option<&str>,
         lan: bool,
     ) -> Result<()> {
-        let endpoint = bind(key, relay, lan, None).await?.endpoint;
+        let endpoint = bind(key, relay, lan, None, self.relay_tls).await?.endpoint;
         tokio::spawn(home_loop(endpoint.clone(), self.relays.clone(), "one-time code: "));
         let id = endpoint.id();
         let router = Router::builder(endpoint).accept(JOIN_ALPN, JoinProto(Arc::downgrade(self), Some(id))).spawn();
@@ -1079,6 +1108,13 @@ impl Net {
     /// Dial anyone we're not connected to now, instead of at the next tick.
     pub fn dial_now(&self) {
         self.wake.notify_one();
+    }
+
+    /// Tells one machine something, if it is connected; nothing says whether it arrived.
+    pub fn tell(&self, peer: &EndpointId, w: &Wire) {
+        if let Some(l) = self.links.lock().unwrap().get(peer) {
+            let _ = l.tx.try_send(for_peer(w, peer));
+        }
     }
 
     pub fn broadcast(&self, w: &Wire) {
@@ -1299,6 +1335,9 @@ impl Net {
         }
         let _ = tx.try_send(Wire::Presence { presence: daemon.presence().await });
         mail.flush(daemon.outbox_for(&peer));
+        for ack in daemon.answers_for(&peer) {
+            let _ = tx.try_send(ack);
+        }
         drop(daemon);
 
         let res = loop {
@@ -1446,6 +1485,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_default_endpoint_builder_is_unchanged() {
+        let cfg: crate::config::Config = toml::from_str("").unwrap();
+        let key = SecretKey::generate();
+        let relays = default_relays();
+        let proxy = "http://proxy.example.com:8080".parse::<RelayUrl>().unwrap();
+        for own in [false, true] {
+            let lan = !own && cfg.lan;
+            for at in [None, Some(&proxy)] {
+                let mut before = if own { Endpoint::builder(presets::Minimal) } else { Endpoint::builder(presets::N0) }
+                    .secret_key(key.clone())
+                    .relay_mode(RelayMode::custom(relays.clone()));
+                if let Some(at) = at {
+                    before = before.proxy_url(at.clone().into());
+                }
+                if lan {
+                    before = before.address_lookup(MdnsAddressLookup::builder());
+                }
+                // The builder's Debug output shows whether its CA config was overridden, without binding sockets.
+                let default = endpoint_builder(&key, &relays, own, lan, at, cfg.relay_tls).unwrap();
+                assert_eq!(format!("{default:?}"), format!("{before:?}"));
+
+                let system = endpoint_builder(&key, &relays, own, lan, at, RelayTls::System).unwrap();
+                let expected = before.ca_tls_config(iroh::tls::CaTlsConfig::system());
+                assert_eq!(format!("{system:?}"), format!("{expected:?}"));
+                assert_ne!(format!("{default:?}"), format!("{system:?}"));
+            }
+        }
+    }
+
+    #[test]
     fn an_ack_says_where_the_message_went_only_when_it_went_elsewhere_and_old_engines_understand_it() {
         let old = r#"{"t":"ack","id":"m1","state":"queued","note":"ok"}"#;
         let ack: Wire = serde_json::from_str(old).unwrap();
@@ -1587,9 +1656,9 @@ mod tests {
             sessions: p.sessions,
         };
         // list_team's text opens no frame; a person at a terminal sees it as written.
-        let agent = crate::render::directory_for_agent(&d);
+        let agent = crate::render::directory_for_agent(&d, true);
         assert!(!agent.to_lowercase().contains("<reason") && agent.contains("(if a < b)"), "{agent}");
-        let person = crate::render::directory(&d, false, crate::render::Paint::PLAIN);
+        let person = crate::render::directory(&d, false, true, crate::render::Paint::PLAIN);
         assert!(person.contains(&format!("{forged} (if a < b)")), "{person}");
     }
 
@@ -1668,7 +1737,10 @@ mod tests {
     #[tokio::test]
     async fn a_link_naming_only_this_machine_says_so() {
         let key = SecretKey::generate();
-        let endpoint = bind(key.clone(), Some("https://relay.example.com"), false, None).await.unwrap().endpoint;
+        let endpoint = bind(key.clone(), Some("https://relay.example.com"), false, None, RelayTls::Embedded)
+            .await
+            .unwrap()
+            .endpoint;
         let req = JoinRequest {
             team: String::new(),
             secret: String::new(),
@@ -1687,7 +1759,10 @@ mod tests {
     #[tokio::test]
     async fn a_link_naming_this_machine_and_offline_ones_says_to_ask_an_online_teammate() {
         let key = SecretKey::generate();
-        let endpoint = bind(key.clone(), Some("https://relay.example.com"), false, None).await.unwrap().endpoint;
+        let endpoint = bind(key.clone(), Some("https://relay.example.com"), false, None, RelayTls::Embedded)
+            .await
+            .unwrap()
+            .endpoint;
         let req = JoinRequest {
             team: String::new(),
             secret: String::new(),
@@ -1705,10 +1780,80 @@ mod tests {
         assert!(joined.unreachable);
     }
 
+    /// iroh's presets offer the hybrid post-quantum group X25519MLKEM768 first, with plain X25519 in the same hello, so
+    /// two builds agree on the hybrid group and an earlier build, whose ring provider has no ML-KEM, gets X25519.
+    #[tokio::test]
+    async fn connections_are_post_quantum_and_an_earlier_build_still_connects() {
+        use iroh::endpoint::presets;
+        use noq::rustls::{NamedGroup, crypto::ring};
+        const TEST_ALPN: &[u8] = b"test/key-exchange";
+        let relay = Some("https://relay.example.com");
+        let ours = || async {
+            let e = bind(SecretKey::generate(), relay, false, None, RelayTls::Embedded).await.unwrap().endpoint;
+            e.set_alpns(vec![TEST_ALPN.to_vec()]);
+            e
+        };
+        // What an earlier build binds: iroh before 1.7, whose preset picks ring's provider as it is.
+        let earlier = || async {
+            Endpoint::builder(presets::Minimal)
+                .crypto_provider(Arc::new(ring::default_provider()))
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap()
+        };
+        let group = |dialer: Endpoint, listener: Endpoint| async move {
+            let port = listener.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+            let addr = EndpointAddr::new(listener.id()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
+            let accepted = tokio::spawn(async move {
+                let conn = listener.accept().await.unwrap().await.unwrap();
+                let group = conn.handshake_data().unwrap().downcast::<noq::crypto::rustls::HandshakeData>().unwrap();
+                listener.close().await;
+                group.negotiated_key_exchange_group
+            });
+            let conn = dialer.connect(addr, TEST_ALPN).await.unwrap();
+            let dialed = conn.handshake_data().unwrap().downcast::<noq::crypto::rustls::HandshakeData>().unwrap();
+            conn.close(0u32.into(), b"");
+            dialer.close().await;
+            let accepted = accepted.await.unwrap();
+            assert_eq!(dialed.negotiated_key_exchange_group, accepted);
+            accepted.unwrap()
+        };
+        assert_eq!(group(ours().await, ours().await).await, NamedGroup::X25519MLKEM768);
+        assert_eq!(group(ours().await, earlier().await).await, NamedGroup::X25519);
+        assert_eq!(group(earlier().await, ours().await).await, NamedGroup::X25519);
+    }
+
+    #[tokio::test]
+    async fn trusting_the_system_store_binds_and_still_reaches_a_teammate() {
+        // Binding builds the operating system's verifier, as the daemon does with `relay_tls = "system"`.
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let (net, addr) = on_loopback(&daemon).await;
+        let bound = bind(SecretKey::generate(), Some("https://relay.example.com"), false, None, RelayTls::System)
+            .await
+            .unwrap();
+        assert_eq!(bound.relay_tls, RelayTls::System);
+        // Teammates are authenticated by their keys, not by those roots: a teammate on the compiled-in ones answers.
+        let req = JoinRequest {
+            team: "0".repeat(32),
+            secret: "0".repeat(32),
+            person: "alex".into(),
+            machine: "mini".into(),
+            proof: None,
+            owner_only: false,
+        };
+        let joined =
+            tokio::time::timeout(JOIN_WAIT * 2, join(&bound.endpoint, &[], &[addr], &req)).await.expect("answered");
+        assert!(!joined.unreachable, "{:?}", joined.result.err());
+        bound.endpoint.close().await;
+        net.shutdown().await;
+    }
+
     /// A network for `daemon`, and where to dial it on this machine.
     async fn on_loopback(daemon: &Arc<Daemon>) -> (Arc<Net>, EndpointAddr) {
         let relay = "https://relay.example.com";
-        let bound = bind(SecretKey::generate(), Some(relay), false, None).await.unwrap();
+        let bound = bind(SecretKey::generate(), Some(relay), false, None, RelayTls::Embedded).await.unwrap();
         let net = Net::start(daemon, bound, Some(relay), HashMap::new());
         let addr = EndpointAddr::new(net.id()).with_ip_addr((Ipv4Addr::LOCALHOST, net.udp().port).into());
         (net, addr)
@@ -1718,8 +1863,10 @@ mod tests {
     async fn a_join_that_says_nothing_or_too_much_is_hung_up_on_and_the_longest_real_one_is_answered() {
         let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
         let (net, addr) = on_loopback(&daemon).await;
-        let joiner =
-            bind(SecretKey::generate(), Some("https://relay.example.com"), false, None).await.unwrap().endpoint;
+        let joiner = bind(SecretKey::generate(), Some("https://relay.example.com"), false, None, RelayTls::Embedded)
+            .await
+            .unwrap()
+            .endpoint;
         // Connected and silent, or stopped partway through a request: waited for only so long.
         let silent = joiner.connect(addr.clone(), JOIN_ALPN).await.unwrap();
         let partway = joiner.connect(addr.clone(), JOIN_ALPN).await.unwrap();
@@ -1766,7 +1913,7 @@ mod tests {
     async fn a_fixed_port_is_used_and_a_taken_one_falls_back_to_a_random_one() {
         let relay = Some("https://relay.example.com");
         let free = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap().local_addr().unwrap().port();
-        let b = bind(SecretKey::generate(), relay, false, Some(free)).await.unwrap();
+        let b = bind(SecretKey::generate(), relay, false, Some(free), RelayTls::Embedded).await.unwrap();
         assert_eq!(b.udp, UdpPort { port: free, fixed: Some(free), fell_back: false });
         assert!(b.endpoint.bound_sockets().iter().all(|a| a.port() == free), "{:?}", b.endpoint.bound_sockets());
         assert_eq!(b.endpoint.bound_sockets().iter().any(|a| a.is_ipv6()), ipv6_works());
@@ -1774,11 +1921,11 @@ mod tests {
         // Something else holds it: the network still starts, on a random port, and says what it wanted.
         let taken = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
         let port = taken.local_addr().unwrap().port();
-        let b = bind(SecretKey::generate(), relay, false, Some(port)).await.unwrap();
+        let b = bind(SecretKey::generate(), relay, false, Some(port), RelayTls::Embedded).await.unwrap();
         assert!(b.udp.port != port && b.udp.port != 0 && b.udp.fixed == Some(port) && b.udp.fell_back, "{:?}", b.udp);
         b.endpoint.close().await;
         // None set: random, as before.
-        let b = bind(SecretKey::generate(), relay, false, None).await.unwrap();
+        let b = bind(SecretKey::generate(), relay, false, None, RelayTls::Embedded).await.unwrap();
         assert!(b.udp.port != 0 && b.udp.fixed.is_none() && !b.udp.fell_back);
         b.endpoint.close().await;
     }
@@ -1793,7 +1940,9 @@ mod tests {
         let port = taken.local_addr().unwrap().port();
         // IPv4 has it free (else the case isn't the one under test).
         drop(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).expect("IPv4 side free"));
-        let b = bind(SecretKey::generate(), Some("https://relay.example.com"), false, Some(port)).await.unwrap();
+        let b = bind(SecretKey::generate(), Some("https://relay.example.com"), false, Some(port), RelayTls::Embedded)
+            .await
+            .unwrap();
         let socks = b.endpoint.bound_sockets();
         assert!(b.udp.fell_back && b.udp.port != port && b.udp.fixed == Some(port), "{:?}", b.udp);
         assert!(socks.iter().any(|a| a.is_ipv6()) && socks.iter().all(|a| a.port() != port), "{socks:?}");
@@ -1833,7 +1982,7 @@ mod tests {
         let relay = "https://relay.example.com";
         let net = Net::start(
             &daemon,
-            bind(SecretKey::generate(), Some(relay), false, None).await.unwrap(),
+            bind(SecretKey::generate(), Some(relay), false, None, RelayTls::Embedded).await.unwrap(),
             Some(relay),
             HashMap::new(),
         );
@@ -2009,7 +2158,8 @@ mod tests {
         let conn = endpoint.connect(addr, ALPN).await.unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let named = ulid::Ulid::generate().to_string();
-        let file = crate::proto::Attachment { name: "n".repeat(100_000), content: "\u{1}".into(), path: None };
+        let file =
+            crate::proto::Attachment { name: "n".repeat(100_000), content: "\u{1}".into(), image: false, path: None };
         for m in [
             msg(&"0".repeat(100_000), ""),
             msg(&theirs, ""),
