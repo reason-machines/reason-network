@@ -1797,6 +1797,37 @@ mod tests {
         assert!(!g.live.contains_key("claude-code:a"), "its process is gone, but the session stays live");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_waits_until_the_replies_under_way_are_written() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(d.clone().serve(server));
+        let (rd, mut wr) = client.into_split();
+        // A request that can't be answered yet: an invite waits for the network's lock.
+        let busy = d.net_lock.lock().await;
+        let line = serde_json::to_string(&Frame { id: 1, body: Request::Invite { me: false, hours: 1 } }).unwrap();
+        wr.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        while Arc::strong_count(&d.replies) == 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let out = tokio::spawn({
+            let d = d.clone();
+            async move { d.replies_out(Duration::from_secs(30)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!out.is_finished(), "a restart now would cut the reply off");
+        drop(busy);
+        let reply = BufReader::new(rd).lines().next_line().await.unwrap().unwrap();
+        assert!(reply.contains("\"id\":1"), "{reply}");
+        out.await.unwrap();
+
+        // A reply that never comes doesn't hold a restart up for good.
+        let _stuck = d.replies.clone();
+        d.replies_out(Duration::from_millis(50)).await;
+    }
+
     #[tokio::test]
     async fn geminis_mcp_server_goes_by_the_session_its_hooks_registered() {
         // Gemini gives its MCP servers no session id, only its hooks: its MCP server asks for the session the hooks of
