@@ -274,16 +274,22 @@ pub fn chmod(path: &Path, mode: u32) -> std::io::Result<()> {
 /// it was and no temporary file behind. The file beside it is new and has those permissions from the moment it is
 /// made: what is written may hold tokens, and a file anyone can open for an instant can be read from then on.
 pub fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    use std::io::Write;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let linked = path.symlink_metadata().is_ok_and(|m| m.is_symlink());
-    let target =
-        if linked { std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()) } else { path.to_path_buf() };
+    let target = if linked { link_target(path) } else { path.to_path_buf() };
+    // A name of its own, so that two writers at once don't take over or delete each other's file.
     let mut name = target.clone().into_os_string();
-    name.push(".tmp-reason");
-    let tmp = std::path::PathBuf::from(name);
-    let kept = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    name.push(format!(".tmp-reason-{}-{n}", std::process::id()));
+    replace_through(&std::path::PathBuf::from(name), &target, content)
+}
+
+/// Writes `content` to `tmp`, beside `target`, and renames it over `target` (see [`write_atomic`]).
+fn replace_through(tmp: &Path, target: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    let kept = std::fs::metadata(target).ok().map(|m| m.permissions());
     // One left by a write that was cut short may be open to others, or held open by them: it is never written into.
-    std::fs::remove_file(&tmp).ok();
+    std::fs::remove_file(tmp).ok();
     let written = (|| {
         let mut new = File::options();
         new.write(true).create_new(true);
@@ -292,20 +298,37 @@ pub fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<(
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             new.mode(kept.mode() & 0o777);
         }
-        let mut file = new.open(&tmp)?;
+        let mut file = new.open(tmp)?;
         file.write_all(content.as_ref())?;
         file.sync_all()?;
         drop(file);
         // The umask may have taken some of them away.
         if let Some(kept) = kept {
-            std::fs::set_permissions(&tmp, kept)?;
+            std::fs::set_permissions(tmp, kept)?;
         }
-        std::fs::rename(&tmp, &target)
+        std::fs::rename(tmp, target)
     })();
     if written.is_err() {
-        std::fs::remove_file(&tmp).ok();
+        std::fs::remove_file(tmp).ok();
     }
     written
+}
+
+/// The file a symlink points to, also when that file doesn't exist yet (`canonicalize` fails then).
+fn link_target(link: &Path) -> std::path::PathBuf {
+    if let Ok(real) = std::fs::canonicalize(link) {
+        return real;
+    }
+    let mut target = link.to_path_buf();
+    // A link to a link: follow them all, but not round a loop.
+    for _ in 0..40 {
+        let Ok(to) = std::fs::read_link(&target) else { break };
+        target = match target.parent() {
+            Some(dir) => dir.join(to),
+            None => to,
+        };
+    }
+    target
 }
 
 /// Whether `c` shows as nothing and could make what a person sees differ from what is there, and from what an agent
@@ -413,12 +436,17 @@ mod tests {
         assert!(write_atomic(&path, "text").is_err());
         assert!(path.is_dir());
         assert_eq!(names(&dir), ["config.toml"]);
-        // A file in the way of the temporary one: nothing is written, and the old file is as it was.
         std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path, "old\n").unwrap();
-        std::fs::create_dir(dir.join("config.toml.tmp-reason")).unwrap();
-        assert!(write_atomic(&path, "new\n").is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+        // A temporary file that can't be made (its name, longer than the file's, is more than a file system takes):
+        // nothing is written, and the old file is as it was. (Windows also limits the whole path, so not there.)
+        #[cfg(unix)]
+        {
+            let long = dir.join(format!("{}.toml", "c".repeat(240)));
+            std::fs::write(&long, "old\n").unwrap();
+            assert!(write_atomic(&long, "new\n").is_err());
+            assert_eq!(std::fs::read_to_string(&long).unwrap(), "old\n");
+            assert_eq!(names(&dir).len(), 1);
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -444,7 +472,8 @@ mod tests {
     impl AsRef<[u8]> for Peek {
         fn as_ref(&self) -> &[u8] {
             use std::os::unix::fs::PermissionsExt;
-            self.1.set(std::fs::metadata(&self.0).unwrap().permissions().mode() & 0o777);
+            let tmp = names(&self.0).into_iter().find(|n| n.starts_with("config.toml.tmp-reason-")).unwrap();
+            self.1.set(std::fs::metadata(self.0.join(tmp)).unwrap().permissions().mode() & 0o777);
             b"token\n"
         }
     }
@@ -456,7 +485,7 @@ mod tests {
         let path = dir.join("config.toml");
         std::fs::write(&path, "old\n").unwrap();
         chmod(&path, 0o600).unwrap();
-        let text = Peek(dir.join("config.toml.tmp-reason"), Default::default());
+        let text = Peek(dir.clone(), Default::default());
         write_atomic(&path, &text).unwrap();
         assert_eq!(text.1.get(), 0o600, "only its owner could read it from the moment it was made");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "token\n");
@@ -483,6 +512,78 @@ mod tests {
             assert_eq!(names(&kept), ["config.toml"]);
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_file_left_behind_is_replaced_not_written_into() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder();
+        let (path, left) = (dir.join("mcp.json"), dir.join("mcp.json.tmp-reason-1-0"));
+        std::fs::write(&path, "{}\n").unwrap();
+        chmod(&path, 0o600).unwrap();
+        // Left by a write that was cut short, readable by anyone, and held open by someone else since.
+        std::fs::write(&left, "").unwrap();
+        chmod(&left, 0o644).unwrap();
+        let mut held = File::open(&left).unwrap();
+        replace_through(&left, &path, "{\"token\": \"secret\"}\n").unwrap();
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "", "the file they hold is not the one the config was written to");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"token\": \"secret\"}\n");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A link that leads nowhere it could be written is left as it is, and the write says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_into_a_folder_that_is_not_there_fails_and_stays_one() {
+        let dir = folder();
+        let link = dir.join("config.toml");
+        std::os::unix::fs::symlink("gone/config.toml", &link).unwrap();
+        assert!(write_atomic(&link, "new\n").is_err());
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(names(&dir), ["config.toml"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_file_not_made_yet_is_written_through_and_stays_one() {
+        let dir = folder();
+        let (kept, home) = (dir.join("dotfiles"), dir.join("home"));
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let link = home.join("config.toml");
+        // A relative link, as `ln -s ../dotfiles/config.toml` makes, to a file that isn't there yet.
+        std::os::unix::fs::symlink("../dotfiles/config.toml", &link).unwrap();
+        write_atomic(&link, "new\n").unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink(), "the link was replaced by a file");
+        assert_eq!(std::fs::read_to_string(kept.join("config.toml")).unwrap(), "new\n");
+        assert_eq!(names(&kept), ["config.toml"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn two_writers_at_once_both_succeed() {
+        let dir = folder();
+        let path = dir.join("config.toml");
+        let writers: Vec<_> = ["a", "b", "a", "b"]
+            .into_iter()
+            .map(|c| {
+                let (path, text) = (path.clone(), c.repeat(1 << 18));
+                std::thread::spawn(move || (0..100).filter(|_| write_atomic(&path, &text).is_err()).count())
+            })
+            .collect();
+        let failed: usize = writers.into_iter().map(|w| w.join().unwrap()).sum();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let left = names(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(failed, 0, "writes failed");
+        assert!(text.len() == 1 << 18 && (text.bytes().all(|c| c == b'a') || text.bytes().all(|c| c == b'b')));
+        assert_eq!(left, ["config.toml"], "a temporary file was left behind");
     }
 
     /// The files with code the daemon runs, and the setup functions it calls. Tests (a trailing `mod tests`) aside.
