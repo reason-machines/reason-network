@@ -548,7 +548,8 @@ not approve. Nothing changes how an agent works when it isn't messaging.
   another, each send's note says how many there were and asks for several points in one message; they are all delivered,
   as some work needs that many. The 101st is refused by the sender's own machine, with a note that says to stop if it is
   a loop and to wait a few minutes if not. Each direction has its own count, and a person's terminal
-  (`<person>/terminal`) isn't counted. An engine up to 0.12.18 still refuses the 13th message to its sessions.
+  (`<person>/terminal`) and a person's signed answer in a pop-up, sent from the session that was asked, aren't counted.
+  An engine up to 0.12.18 still refuses the 13th message to its sessions.
 - Rate limit: a machine takes 60 messages a minute from one teammate's machine; more are deferred, not dropped.
 - Group guard: an agent's `*`, `person/*` or `repo:` message is refused before it goes anywhere, so it picks one
   session. Only a sender that is `<person>/terminal` may use them: the CLI without `--from` when someone sits at the

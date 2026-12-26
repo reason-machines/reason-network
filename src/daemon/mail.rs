@@ -34,7 +34,7 @@ const RATE_LIMIT: usize = 60;
 /// out all the same: work can need that many.
 const BURST_NOTICE: usize = 12;
 /// More than this in `LOOP_WINDOW` is no work any more but a loop, and refused.
-const LOOP_LIMIT: usize = 100;
+pub(super) const LOOP_LIMIT: usize = 100;
 const LOOP_WINDOW: Duration = Duration::from_secs(600);
 /// What a machine answers, a second time, for a held message once its person settles it (see `Daemon::answer_held`).
 pub(crate) const RELEASED: &str = "released";
@@ -209,9 +209,9 @@ const UPGRADE: &str =
 const THROUGH_REASON: &str = "queued: this agent is connected through Reason and only sees it the next time it calls \
                               check_inbox (or its wake webhook starts it); it hasn't read it yet";
 
-const LOOP_NOTE: &str = "refused: you've sent that session 100 messages in the last 10 minutes, which looks like a \
-                         loop. If it is one, stop. If not, wait a few minutes and put the rest in one message; no need \
-                         to ask your user.";
+pub(super) const LOOP_NOTE: &str = "refused: you've sent that session 100 messages in the last 10 minutes, which \
+                                    looks like a loop. If it is one, stop. If not, wait a few minutes and put the rest \
+                                    in one message; no need to ask your user.";
 
 /// What a failure of this machine's own store or disk is marked with while it takes a teammate's message: not the
 /// message's fault, so the sender is asked to try again (see [`Daemon::receive_readdressed`]), not told it was refused.
@@ -524,7 +524,10 @@ impl Daemon {
                 // Set before the first durable write: any later failure must not authorize a reroute.
                 *may_have_dispatched = true;
                 g.store.record_sent(&exclude, &msg, &shown, "queued")?;
-                let count = g.count_pair(&msg.from, &msg.to, Instant::now());
+                // A person's signed answer in a pop-up (only `ask` makes one) isn't an agent loop either, though it
+                // goes from the session that was asked.
+                let count =
+                    if msg.approval.is_some() { Some(0) } else { g.count_pair(&msg.from, &msg.to, Instant::now()) };
                 counts.push((res.recipients.len(), count.unwrap_or(0)));
                 let (state, mut note): (String, String) = match t {
                     _ if count.is_none() => ("refused".into(), LOOP_NOTE.into()),

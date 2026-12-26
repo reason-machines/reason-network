@@ -5,7 +5,7 @@
 use super::{Daemon, MAX_WAIT, log, mail::unregistered};
 use crate::{
     files,
-    proto::{Approval, Attachment, HookCall, Message, SeenImages},
+    proto::{Approval, Attachment, HookCall, Message, SeenImages, SendResult},
     render,
     team::Signed,
     util,
@@ -57,6 +57,16 @@ struct Asked {
     question: String,
     about: Option<String>,
     reply: bool,
+}
+
+/// Whether an answer sent to the one session that asked went: a send that comes back can still be refused, here (a
+/// reply past the loop limit, or an image the asker's engine can't take) or by the asker's machine (that session is
+/// gone, or its person takes nothing from this one), with a note that says why.
+fn went(sent: SendResult) -> Result<()> {
+    match sent.recipients.into_iter().find(|r| r.state == "refused") {
+        Some(r) => Err(anyhow!("{}", r.note.trim_end_matches('.'))),
+        None => Ok(()),
+    }
 }
 
 /// A teammate's request, as the pop-up shows it.
@@ -283,11 +293,10 @@ impl Daemon {
         let signed = Box::new(Signed::new(approval, &self.key, team.name(), "approval"));
         let live = self.inner.lock().unwrap().live.contains_key(key);
         let from = if live { key.to_string() } else { self.terminal().await };
-        match self
-            .send(from, &request.from, &said, Some(request.id.clone()), true, false, Some(signed), Vec::new())
-            .await
-        {
-            Ok(_) => format!(" (Sent to {}, signed.)", request.from),
+        let sent =
+            self.send(from, &request.from, &said, Some(request.id.clone()), true, false, Some(signed), Vec::new());
+        match sent.await.and_then(went) {
+            Ok(()) => format!(" (Sent to {}, signed.)", request.from),
             Err(e) => {
                 log(&format!("couldn't send {}'s answer to {}: {e:#}", self.person, request.from));
                 format!(" (Couldn't send it to {}: {e:#}.)", request.from)
@@ -327,12 +336,7 @@ impl Daemon {
             let from = from.clone();
             async move {
                 let sent = self.send(from, &request.from, &body, Some(request.id.clone()), true, false, None, files);
-                let sent = sent.await?;
-                // It went to one session.
-                match sent.recipients.into_iter().find(|r| r.state == "refused") {
-                    Some(r) => Err(anyhow!("{}", r.note)),
-                    None => Ok(()),
-                }
+                sent.await.and_then(went)
             }
         };
         let mut sent = send(body, files.clone()).await;
@@ -949,6 +953,40 @@ mod tests {
         let g = d.inner.lock().unwrap();
         assert!(g.store.unread(&address).unwrap()[0].body.contains("ship it?"));
         assert_eq!(g.store.counts(util::now_ms()).unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn a_persons_answer_isnt_counted_as_the_agents_and_a_refused_one_says_so() {
+        let cfg = crate::config::Config { person: Some("alex".into()), ..Default::default() };
+        let d = Arc::new(super::super::test_daemon(cfg));
+        let team = crate::team::TeamState::found("acme", &d.person, &d.machine, &d.key);
+        d.inner.lock().unwrap().team = Some(team);
+        let reg = |key: &str, cwd: &str| crate::proto::SessionReg {
+            key: key.into(),
+            agent: "codex".into(),
+            cwd: cwd.into(),
+            agent_session_id: None,
+            pid: None,
+            tier: crate::proto::Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        let git = crate::git::GitInfo::default;
+        let worker = d.register(Some(1), reg("codex:1", "/work/api"), git()).unwrap().address;
+        let asker = d.register(Some(2), reg("codex:2", "/work/web"), git()).unwrap().address;
+        // The answer goes from the session that was asked, which has sent the asker as many as it may in ten minutes.
+        for n in 0..super::super::mail::LOOP_LIMIT {
+            d.send("codex:1".into(), &asker, &format!("{n}"), None, true, false, None, Vec::new()).await.unwrap();
+        }
+        let asked = Shown::of(Message { from: asker.clone(), to: worker, ..request() });
+        let said = d.send_approval("codex:1", &asked, None, "deploy?", &Answer::Approved(String::new())).await;
+        assert_eq!(said, format!(" (Sent to {asker}, signed.)"));
+        let unread = d.inner.lock().unwrap().store.unread(&asker).unwrap();
+        assert!(unread.last().is_some_and(|m| m.approval.is_some() && m.body.starts_with("alex approved.")));
+        // A reply typed in the pop-up is counted (it is signed as no approval): refused, and says so in one sentence.
+        let said = d.send_reply("codex:1", &asked.message, "not yet", None).await;
+        let loop_note = super::super::mail::LOOP_NOTE.trim_end_matches('.');
+        assert_eq!(said, format!(" (Couldn't send it to {asker}: {loop_note}.)"));
     }
 
     #[test]
