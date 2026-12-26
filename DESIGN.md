@@ -451,7 +451,13 @@ Gotcha: Cursor, Copilot CLI and Devin load **Claude Code's** hooks from `~/.clau
 Four tools, none of which an agent has to call unless it wants to message someone:
 
 - `list_team(filter?, all?)`: the directory, grouped by person then machine. One line per session: name,
-  agent, status and for how long, repo@branch, `doing`, tier. Marks `← you`.
+  agent, status and for how long, repo@branch, `doing`, tier. Marks `← you`. A computer's sessions that have been idle
+  for over 2 hours, or up for over a day without saying whether they are busy (a chat that finished before the daemon
+  last restarted), share one line that names them when there is more than one:
+  `+ 3 idle for over 2h (still reachable; all=true shows them): api-codex, docs-codex, site-codex`. They are
+  registered and messaged as before; only the list is shorter. Never folded: a busy or offline session, the caller's
+  own, one with unread mail. A `filter` or `all` gives every session its row, as `who <filter>` and `who --all` do;
+  `who --json` is unchanged. The fold is in what is shown (`render::directory`), not in the daemon or what peers send.
 - `send_message(to, message, reply_to?, notify?, files?)`: `files` are paths of small text files in the session's own
   folder to carry (see Files above). Returns per-recipient state (`delivered` / `queued` /
   `held`) and tier, e.g. "queued: alice/web-cursor is idle and turn-only, it sees this when alice next

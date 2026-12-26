@@ -194,9 +194,10 @@ async fn dispatch(link: &Arc<Link>, sessions: &Sessions, call: Call) -> Result<V
         bail!("paths are only accepted when sending a message");
     }
     match request {
-        Request::Who { .. } => {
+        Request::Who { ref filter, all, .. } => {
+            let fold = render::folds(filter.as_deref(), all);
             let directory: Directory = link.call(request).await?;
-            Ok(Value::String(render::directory_for_agent(&directory)))
+            Ok(Value::String(render::directory_for_agent(&directory, fold)))
         }
         Request::Send { .. } => {
             let sent: SendResult = link.call(request).await?;
