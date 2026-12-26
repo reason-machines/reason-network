@@ -141,8 +141,9 @@ mod tests {
             let (mut client, server) = UnixStream::pair().unwrap();
             server.set_nonblocking(true).unwrap();
             tokio::spawn(d.clone().serve(tokio::net::UnixStream::from_std(server).unwrap()));
-            // Read by a process that outlives this one, which exits as soon as the reply is written.
-            Command::new("cat").stdin(OwnedFd::from(client.try_clone().unwrap())).spawn().unwrap();
+            // Read by a process that outlives this one, which exits as soon as the reply is written: nobody waits for it.
+            #[allow(clippy::zombie_processes)]
+            let _reader = Command::new("cat").stdin(OwnedFd::from(client.try_clone().unwrap())).spawn().unwrap();
             // An invite waits for the network's lock, so its reply is still owed when the restart is asked for.
             let busy = d.net_lock.lock().await;
             client.write_all(b"{\"id\":1,\"op\":\"invite\"}\n").unwrap();
