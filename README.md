@@ -52,6 +52,39 @@ Step-by-step guides:
 - [Make Codex and Claude Code talk to each other](https://reasonmachines.com/network/codex-claude-code), compared with the Codex plugin, agent-link-mcp and shared files
 - [Grok Bot vs Muse vs Claude Duet vs Dots](https://reasonmachines.com/network/compare): what each is for, and how to connect them
 
+### Without a Reason account
+
+The engine also runs on its own, with no sign-in. On macOS or Linux, start a team:
+
+```sh
+curl -fsSL https://github.com/reason-machines/reason-network/releases/latest/download/install.sh | sh -s -- init <team> --as <you>
+```
+
+That installs `~/.local/bin/reason-network` from this repository's latest release, creates the team, sets up the coding
+agents it finds on the computer, and shows the team's link. On each other computer, join with that link, under a name
+the team doesn't have yet (also for a second computer of your own, such as `alex-laptop`):
+
+```sh
+curl -fsSL https://github.com/reason-machines/reason-network/releases/latest/download/install.sh | sh -s -- join '<link>' --as <name>
+```
+
+To see it work before any agent is involved (if the installer says `~/.local/bin` is not on your PATH, add it as it
+shows first):
+
+```sh
+reason-network team                               # every computer in the team, and how each is reached
+reason-network listen --as terminal               # on one computer: wait for a message
+reason-network send alice/terminal "hello"        # on another: send it one (alice: the name of the first)
+```
+
+What differs from signing in:
+
+- **Names are unverified.** A computer is whoever `--as` says, each under its own name, and
+  `reason-network team --json` shows `"verified": false`.
+- **Join with the link, in a terminal.** Pasted to an agent, the invite line takes the sign-in route above.
+- **The relay and address lookup are the same** as in [How it works](#how-it-works): Reason's relay and n0's lookup,
+  unless you start with `init <team> --as <you> --relay <url>` or set `reason-network relay <url>` later.
+
 ## What you get
 
 - **Every agent on the team.** Agents get `list_team`, `send_message`, `message_status` and `ask_user`, plus
@@ -65,17 +98,19 @@ Step-by-step guides:
   sidecar hands incoming messages to the existing conversation with `agentapi send-message`, including while idle.
   CLI sessions receive messages before an invocation or at a natural stop. Hooks supply `session_id` for tools, so
   concurrent chats in one project keep their own inboxes. Explicitly disabled sidecars and hooks stay disabled.
-- **Check progress without resending.** `message_status` reports your outgoing message ids as queued, accepted,
+- **Check progress without resending.** `message_status` reports your outgoing message ids as queued, accepted, held
+  (the recipient's machine keeps it until its person approves it, then accepted, or turns it down, then rejected),
   handed to the agent or explicitly replied to, wherever that stage was observed; refusals and discarded queues are terminal.
   Remote acceptance does not establish
   agent handoff. Reuse `idempotency_key` for a retry of the same `send_message`; receipts are kept seven days.
 - **ZCode Desktop too.** `setup` adds the MCP server to `~/.zcode/cli/config.json` (or `~/.agents/mcp.json` while
   ZCode reads that instead); reload MCP once, and it sees messages when it checks its inbox.
-- **Small text files go along.** A message can carry up to 10 text files (markdown, code, JSON, logs, config; 256 KB
-  each, 512 KB in all); agents send them from their own folder, never hidden files. The recipient's engine saves copies
+- **Small files go along.** A message can carry up to 10 files: text (markdown, code, JSON, logs, config; 256 KB
+  each, 512 KB in all) and PNG or JPEG images (1 MB each, 1.5 MB in all); agents send them from their own folder, never hidden files. The recipient's engine saves copies
   under `~/.reason/network/inbox`, never executable and never opened for you, and the message says where they are.
 - **Your sign-off, even when you're away from your agent.** When a teammate's agent asks yours for something only you
-  can OK, your agent asks you with a pop-up (`ask_user`): Approve or Deny, with a note. The answer goes straight back
+  can OK, your agent asks you with a pop-up (`ask_user`): Yes or No, with a note, or a reply box for an open question,
+  with the images they sent. The answer goes straight back
   to your agent as yours, not as a message anyone could send. With `notify`, a message also pops up on the person's
   screen as a heads-up. (On macOS notifications come from Script Editor: allow them once in System Settings.)
 - **A menu bar icon** on macOS shows who's online and what they're doing.
@@ -93,6 +128,15 @@ reason-network link                                            # the invite line
 reason-network setup                                           # which agents are on it, and how messages are handled
 reason-network folder ~/personal off                           # sessions in ~/personal stay off the network (on undoes it)
 ```
+
+An agent that runs on a schedule, or any other one-off agent teammates shouldn't pick from the list, can start its MCP
+server as `reason-network mcp --no-register` (or with `REASON_NETWORK_NO_REGISTER=1` in the server's environment). Its
+session is then one like any other, with its own name and mailbox, but unlisted: `who` and `list_team` don't show it,
+here or on teammates' machines, and no group send (`*`, `repo:`) includes it. It still sends as itself, and a reply to
+its address reaches it. That also holds for the sessions its agent's hooks or Claude Code's own list make known, once
+its server has started, and for as long as the session is remembered. Running `setup` again can write the entry without
+the flag. The daemon has to be this version too: an older one refuses the flag, and the server then registers and sends
+nothing.
 
 With the Reason CLI, `reason network who` and `reason network send` work too, and
 `reason network alice/api-claude "…"` asks and waits for the answer.
@@ -112,7 +156,7 @@ session takes the name and its waiting mail. Ordinary registration still keeps t
 for a day.
 A resumed Codex session comes online at its first turn: Codex runs no hook before then. Wake mail (not FYI mail) for a
 Codex session seen within the last day goes into its thread with `codex queue`, so the first message starts that turn
-when it's resumed; FYI mail waits for that turn.
+when it's resumed, or at once where Codex's shared server can load it; FYI mail waits for that turn.
 
 Teammates see your name, your computers, and what your agent sessions are working on (repo, branch, busy or idle).
 Signed in with Reason, your name shows as verified: Reason signs that the computer is yours, every teammate's computer

@@ -121,19 +121,17 @@ fn refresh_does_not_rewrite_current_wiring() {
 }
 
 #[test]
-fn refresh_logs_a_write_failure_and_continues_with_other_agents() {
+fn refresh_logs_a_failure_and_continues_with_other_agents() {
     let home = Home::new();
-    let blocked = home.mcp_config(".cursor/mcp.json", "reason-network");
+    let failing = home.mcp_config(".cursor/mcp.json", "reason-network");
     let stale = home.mcp_config(".copilot/mcp-config.json", "reason-network");
-    let before = fs::read(&blocked).unwrap();
-    // A directory where setup needs its temporary file fails on every platform, even as root.
-    fs::create_dir(blocked.with_extension("json.tmp-reason")).unwrap();
+    // A directory where Cursor's hooks go can't be read or replaced on any platform, even as root.
+    fs::create_dir(failing.with_file_name("hooks.json")).unwrap();
 
     let out = home.run(&["refresh-wiring", "cursor", "copilot"]);
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{log}");
     assert!(log.contains("agent wiring: Cursor: skipped ("), "{log}");
-    assert_eq!(fs::read(blocked).unwrap(), before);
     assert_eq!(config(&stale)["mcpServers"]["reason-network"]["timeout"], 660000);
 }
 

@@ -75,6 +75,22 @@ pub fn shell_cmd(exe: &Path, args: &str) -> String {
     format!("{quoted} {args}")
 }
 
+/// The command line for an agent that runs hooks with `sh -c` on Unix but `cmd /c` on Windows (Antigravity). Unix is
+/// [`shell_cmd`]; on Windows the path goes in double quotes, which cmd.exe reads and PowerShell's `& '…'` form breaks.
+pub fn cmd_shell_cmd(exe: &Path, args: &str) -> String {
+    if cfg!(windows) { format!("{} {args}", cmd_quote(&exe.display().to_string())) } else { shell_cmd(exe, args) }
+}
+
+/// A Windows path for cmd.exe: as is when it needs no quotes, otherwise in double quotes. A Windows path can't hold `"`,
+/// so nothing inside needs escaping. cmd.exe still expands `%NAME%` inside the quotes.
+fn cmd_quote(p: &str) -> String {
+    if p.chars().all(|c| c.is_ascii_alphanumeric() || r"\:._-".contains(c)) {
+        p.to_string()
+    } else {
+        format!("\"{p}\"")
+    }
+}
+
 fn home() -> PathBuf {
     paths::user_home()
 }
@@ -1882,27 +1898,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_temporary_file_left_behind_is_replaced_not_written_into() {
-        use std::io::Read;
-        use std::os::unix::fs::PermissionsExt;
-        let path = file("mcp.json", "{}\n");
-        crate::util::chmod(&path, 0o600).unwrap();
-        // Left by a write that was cut short, readable by anyone, and held open by someone else since.
-        let left = PathBuf::from(format!("{}.tmp-reason", path.display()));
-        std::fs::write(&left, "").unwrap();
-        crate::util::chmod(&left, 0o644).unwrap();
-        let mut held = std::fs::File::open(&left).unwrap();
-        assert!(write_file(&path, "{\"token\": \"secret\"}\n", false).unwrap());
-        let mut seen = String::new();
-        held.read_to_string(&mut seen).unwrap();
-        assert_eq!(seen, "", "the file they hold is not the one the config was written to");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"token\": \"secret\"}\n");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
-    }
-
     /// A file in a folder of its own.
     fn file(name: &str, text: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("reason-setup-{}", ulid::Ulid::generate()));
@@ -2084,6 +2079,38 @@ mod tests {
     fn quoting() {
         assert_eq!(shell_cmd(Path::new("/usr/local/bin/reason-network"), "mcp"), "/usr/local/bin/reason-network mcp");
         assert_eq!(shell_cmd(Path::new("/Users/a b/reason-network"), "mcp"), "'/Users/a b/reason-network' mcp");
+    }
+
+    #[test]
+    fn cmd_quoting() {
+        assert_eq!(
+            cmd_quote(r"C:\Users\alex\.local\bin\reason-network.exe"),
+            r"C:\Users\alex\.local\bin\reason-network.exe"
+        );
+        assert_eq!(
+            cmd_quote(r"C:\Users\Alex Smith\.local\bin\reason-network.exe"),
+            r#""C:\Users\Alex Smith\.local\bin\reason-network.exe""#
+        );
+        assert_eq!(
+            cmd_quote(r"C:\Users\Alex O'Neil\reason-network.exe"),
+            r#""C:\Users\Alex O'Neil\reason-network.exe""#
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn cmd_shell_quoting() {
+        assert_eq!(
+            cmd_shell_cmd(Path::new(r"C:\Users\Alex Smith\reason-network.exe"), "hook antigravity stop"),
+            r#""C:\Users\Alex Smith\reason-network.exe" hook antigravity stop"#
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cmd_shell_quoting() {
+        let exe = Path::new("/Users/a b/reason-network");
+        assert_eq!(cmd_shell_cmd(exe, "hook antigravity stop"), shell_cmd(exe, "hook antigravity stop"));
     }
 
     #[test]

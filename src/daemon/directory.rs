@@ -57,6 +57,8 @@ struct Cand {
     /// For the default name a session here went by before its title named it, the name it goes by now: it reaches that
     /// session by name only.
     former: Option<String>,
+    /// A session here that is in no directory (`mcp --no-register`): in no group, reached by its name only.
+    unlisted: bool,
 }
 
 enum Place {
@@ -172,7 +174,9 @@ impl Daemon {
             }
         }
         let mut rows = Vec::new();
-        let mut matched = HashSet::new();
+        // Claude Code processes with a session here; and those a `mcp --no-register` server serves, which have none
+        // yet and are not to be shown as sessions without Reason Network either.
+        let mut matched: HashSet<u32> = g.unlisted_conns.values().flatten().copied().collect();
         for l in g.live.values() {
             let mut row = self.row(&l.name, &l.reg.agent, &l.reg.cwd, Some(&l.git));
             row.since = Some(l.since);
@@ -181,12 +185,17 @@ impl Daemon {
                 row.since = Some(*at);
             }
             // Claude Code's registry knows whether the session is busy or idle.
-            if let Some(c) = claude.iter().find(|c| claude_match(c, &l.reg)) {
-                matched.insert(c.pid);
-                if let Some(st) = &c.status {
-                    row.status = st.clone();
-                    row.since = c.status_updated_at.or(row.since);
-                }
+            let in_registry = claude.iter().find(|c| claude_match(c, &l.reg));
+            matched.extend(in_registry.map(|c| c.pid));
+            // In no directory (`mcp --no-register`): no row, nor one for its Claude Code process.
+            if l.unlisted {
+                continue;
+            }
+            if let Some(c) = in_registry
+                && let Some(st) = &c.status
+            {
+                row.status = st.clone();
+                row.since = c.status_updated_at.or(row.since);
             }
             row.doing = l.doing.clone().or_else(|| doings.get(&l.reg.key).cloned());
             row.tier = l.reg.tier;
@@ -343,7 +352,11 @@ impl Daemon {
         // A session's former default name (see `Live::former`) reaches it from teammates' machines too, and stays its
         // own on the person's other machines: a live one's, and an offline one's while its name is kept.
         let offline_formers = g.store.formers().unwrap_or_default();
-        let formers: Vec<String> = g.live.values().filter_map(|l| l.former.clone()).collect();
+        // So does the name of a live session that is in no directory (`mcp --no-register`), which is not among
+        // `sessions`: teammates' machines hear it as they do an offline session's, so a reply to what it sent reaches
+        // it and nobody is shown it.
+        let unlisted = g.live.values().filter(|l| l.unlisted).map(|l| l.name.clone());
+        let formers: Vec<String> = g.live.values().filter_map(|l| l.former.clone()).chain(unlisted).collect();
         let kept: Vec<String> = formers
             .iter()
             .cloned()
@@ -372,7 +385,11 @@ impl Daemon {
             sessions,
             known: formers.into_iter().chain(known).take(PRESENCE_NAMES).collect(),
             kept: kept.into_iter().take(PRESENCE_NAMES).collect(),
-            features: vec![crate::files::FEATURE.into(), super::sessions::TERMINALS.into()],
+            features: vec![
+                crate::files::FEATURE.into(),
+                crate::files::IMAGES.into(),
+                super::sessions::TERMINALS.into(),
+            ],
         }
     }
 
@@ -385,7 +402,8 @@ impl Daemon {
         let mut rows = self.local_rows(me.as_deref(), true).await?;
         if all {
             let g = self.inner.lock().unwrap();
-            for r in self.remembered(&g) {
+            let unlisted = g.store.unlisted()?;
+            for r in self.remembered(&g).into_iter().filter(|r| !unlisted.contains(&r.key)) {
                 let git = GitInfo { root: None, repo: r.repo.clone(), branch: r.branch.clone() };
                 let mut row = self.row(&r.name, &r.agent, &r.cwd, Some(&git));
                 row.status = "offline".into();
@@ -461,6 +479,7 @@ impl Daemon {
                     repo: l.git.repo.clone(),
                     place: Place::Local(Some(l.reg.key.clone())),
                     former: former.cloned(),
+                    unlisted: l.unlisted,
                 });
             }
         }
@@ -477,6 +496,7 @@ impl Daemon {
                     repo: r.repo.clone(),
                     place: Place::Local(None),
                     former: is_former,
+                    unlisted: false,
                 });
             }
         }
@@ -493,6 +513,7 @@ impl Daemon {
                     repo: s.repo.clone(),
                     place: Place::Remote(*id, rem.online),
                     former: None,
+                    unlisted: false,
                 });
             }
             for n in rem.presence.known.iter().filter(|n| !names.contains(n.as_str())) {
@@ -504,6 +525,7 @@ impl Daemon {
                     repo: None,
                     place: Place::Remote(*id, rem.online),
                     former: None,
+                    unlisted: false,
                 });
             }
         }
@@ -549,7 +571,7 @@ impl Daemon {
             },
         };
         let live_matching = |f: &dyn Fn(&Cand) -> bool| -> Vec<Target> {
-            cands.iter().filter(|c| c.live && c.former.is_none() && f(c)).map(|c| target(c)).collect()
+            cands.iter().filter(|c| c.live && c.former.is_none() && !c.unlisted && f(c)).map(|c| target(c)).collect()
         };
 
         let targets = if spec == "*" {
@@ -579,7 +601,7 @@ impl Daemon {
             // Messages go to agents, never to a person.
             let mut theirs: Vec<String> = cands
                 .iter()
-                .filter(|c| c.person == spec && c.live)
+                .filter(|c| c.person == spec && c.live && !c.unlisted)
                 .map(|c| format!("{}/{}", c.person, c.name))
                 .collect();
             theirs.sort();
@@ -1376,6 +1398,147 @@ mod tests {
         let free = free.lock().unwrap();
         assert!(free.len() > 2 && free.iter().all(|free| *free), "{free:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_session_is_in_no_directory_and_mail_to_its_name_still_reaches_it() {
+        let cfg = crate::config::Config { person: Some("alex".into()), ..Default::default() };
+        let d = Arc::new(super::super::test_daemon(cfg));
+        let reg = |key: &str, cwd: &str| SessionReg {
+            key: key.into(),
+            agent: "codex".into(),
+            cwd: cwd.into(),
+            agent_session_id: None,
+            pid: None,
+            tier: Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        // Connection 1 is a `mcp --no-register` server's; connection 2 an MCP server's like any other.
+        d.unlist(1, None).unwrap();
+        assert_eq!(
+            d.register(Some(1), reg("codex:task", "/work/nightly"), GitInfo::default()).unwrap().name,
+            "nightly-codex"
+        );
+        d.register(Some(2), reg("codex:api", "/work/api"), GitInfo::default()).unwrap();
+        let names = |rows: Vec<SessionInfo>| {
+            let mut names: Vec<String> = rows.into_iter().map(|r| r.name).collect();
+            names.sort();
+            names
+        };
+        // Not here, live or (once it has left) offline; and not among the sessions teammates' machines are told of,
+        // which hear its name as an offline session's, kept for it.
+        assert_eq!(names(d.who(Some("codex:task".into()), None, true).await.unwrap().sessions), ["api-codex"]);
+        let presence = d.presence().await;
+        assert_eq!(names(presence.sessions), ["api-codex"]);
+        assert_eq!(
+            (presence.known, presence.kept),
+            (vec!["nightly-codex".to_string()], vec!["nightly-codex".to_string()])
+        );
+        {
+            let g = d.inner.lock().unwrap();
+            let to = |spec: &str| {
+                let found = d.resolve(&g, &HashMap::new(), spec, None).map_err(|e| e.to_string())?;
+                Ok::<_, String>(found.iter().map(Target::address).collect::<Vec<_>>())
+            };
+            // In no group, and not offered as one of the person's sessions; by its name, it is found.
+            assert_eq!(to("*").unwrap(), ["alex/api-codex"]);
+            assert_eq!(to("alex/*").unwrap(), ["alex/api-codex"]);
+            assert!(to("alex").unwrap_err().ends_with("alex's are: alex/api-codex"));
+            assert_eq!(to("alex/nightly-codex").unwrap(), ["alex/nightly-codex"]);
+        }
+        // Everything else is as for any session: it sends as itself, and mail to its name is its own.
+        let sent =
+            d.send("codex:task".into(), "api-codex", "hello", None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!(sent.recipients[0].address, "alex/api-codex");
+        d.send("codex:api".into(), "nightly-codex", "the reply", None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!(d.unread("codex:task").unwrap().from, ["alex/api-codex"]);
+        // The mark is the session's: gone offline it is not listed, and its hooks bring it back unlisted. A server
+        // without the flag lists it.
+        d.drop_conn(1);
+        assert_eq!(names(d.who(None, None, true).await.unwrap().sessions), ["api-codex"]);
+        d.register(None, reg("codex:task", "/work/nightly"), GitInfo::default()).unwrap();
+        assert_eq!(names(d.presence().await.sessions), ["api-codex"]);
+        d.register(Some(2), reg("codex:task", "/work/nightly"), GitInfo::default()).unwrap();
+        assert_eq!(names(d.presence().await.sessions), ["api-codex", "nightly-codex"]);
+        // Sessions of the agent process such a server serves are unlisted however they become known: those its hooks
+        // made known before it said so, and after.
+        let hooked = |key: &str, pid: u32| SessionReg { pid: Some(pid), ..reg(key, "/work/web") };
+        d.register(None, hooked("codex:before", 7), GitInfo::default()).unwrap();
+        d.register(None, hooked("codex:other", 8), GitInfo::default()).unwrap();
+        d.unlist(3, Some(7)).unwrap();
+        d.register(None, hooked("codex:after", 7), GitInfo::default()).unwrap();
+        let g = d.inner.lock().unwrap();
+        let unlisted = |key: &str| g.live[key].unlisted;
+        assert_eq!((unlisted("codex:before"), unlisted("codex:after"), unlisted("codex:other")), (true, true, false));
+    }
+
+    /// A server whose client names no session takes its agent's only busy one, which may be another server's. One
+    /// without the flag that finds a session a connected `mcp --no-register` server holds must not list it.
+    #[tokio::test]
+    async fn a_server_without_the_flag_leaves_unlisted_what_a_connected_no_register_server_holds() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let reg = |key: &str, pid: Option<u32>| SessionReg {
+            key: key.into(),
+            agent: "codex".into(),
+            cwd: "/work/nightly".into(),
+            agent_session_id: None,
+            pid,
+            tier: Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        let unlisted = |key: &str| d.inner.lock().unwrap().live[key].unlisted;
+        // Connection 1 is a `mcp --no-register` server's, serving agent process 7, whose hooks made `task` known.
+        // Connection 2 is a `mcp --no-register` server's that registered `own` itself. Connection 3 has no flag.
+        d.unlist(1, Some(7)).unwrap();
+        d.register(None, reg("codex:task", Some(7)), GitInfo::default()).unwrap();
+        d.unlist(2, None).unwrap();
+        d.register(Some(2), reg("codex:own", None), GitInfo::default()).unwrap();
+        assert!(unlisted("codex:task") && unlisted("codex:own"));
+        d.mark_attached(3, Some("codex:task")).unwrap();
+        d.mark_attached(3, Some("codex:own")).unwrap();
+        assert_eq!((unlisted("codex:task"), unlisted("codex:own")), (true, true));
+        // Once that server has gone, one without the flag that finds the session lists it, as before.
+        d.drop_conn(1);
+        d.mark_attached(3, Some("codex:task")).unwrap();
+        assert!(!unlisted("codex:task"));
+        // The other way: a `mcp --no-register` server (connection 4, serving process 9) that finds another agent
+        // process's session leaves it listed. Its own process's, or one whose process isn't known, it unlists.
+        d.unlist(4, Some(9)).unwrap();
+        d.register(None, reg("codex:desk", Some(8)), GitInfo::default()).unwrap();
+        d.register(None, reg("codex:anon", None), GitInfo::default()).unwrap();
+        for key in ["codex:desk", "codex:task", "codex:anon"] {
+            d.mark_attached(4, Some(key)).unwrap();
+        }
+        assert_eq!((unlisted("codex:desk"), unlisted("codex:task"), unlisted("codex:anon")), (false, false, true));
+        // A session the client names is its own, whatever process its hooks ran from.
+        d.mark_found(4, Some("codex:task")).unwrap();
+        assert!(unlisted("codex:task"));
+        d.unlist(5, Some(8)).unwrap();
+        assert!(unlisted("codex:desk"));
+    }
+
+    /// A `mcp --no-register` server that has hung up before the daemon reads what it said.
+    #[test]
+    fn a_no_register_server_that_has_gone_leaves_nothing_behind() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        // Connection 1 was handed out and has hung up since.
+        d.inner.lock().unwrap().next_conn = 1;
+        d.unlist(1, Some(7)).unwrap();
+        assert!(d.inner.lock().unwrap().unlisted_conns.is_empty());
+        let hooked = SessionReg {
+            key: "codex:next".into(),
+            agent: "codex".into(),
+            cwd: "/work/web".into(),
+            agent_session_id: None,
+            pid: Some(7),
+            tier: Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        d.register(None, hooked, GitInfo::default()).unwrap();
+        assert!(!d.inner.lock().unwrap().live["codex:next"].unlisted);
     }
 
     #[test]

@@ -335,7 +335,12 @@ enum Cmd {
         wait: u64,
     },
     /// Run the MCP server on stdio (what agents launch)
-    Mcp,
+    Mcp {
+        /// Keep this agent's session out of the team's directory (also REASON_NETWORK_NO_REGISTER=1), e.g. for
+        /// scheduled tasks: it still sends, and replies to what it sent still reach it
+        #[arg(long)]
+        no_register: bool,
+    },
     /// Local JSON-lines transport for native agent adapters
     Bridge,
     /// Run the App-managed Antigravity delivery sidecar
@@ -364,7 +369,7 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
         }
         Some(Cmd::RefreshWiring { unchanged: true, .. }) => setup::print_unchanged(),
         Some(Cmd::RefreshWiring { agents, .. }) => setup::refresh_wiring(&agents).await,
-        Some(Cmd::Mcp) => mcp::run().await,
+        Some(Cmd::Mcp { no_register }) => mcp::run(no_register || paths::env_var_os("NO_REGISTER").is_some()).await,
         Some(Cmd::AntigravitySidecar) => antigravity::run().await,
         Some(Cmd::Bridge) => bridge::run().await,
         // Blocks this (the main) thread with AppKit's event loop; its daemon calls run on the runtime's workers.
@@ -539,6 +544,10 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 }
             };
             print!("{}", shown(&render::send_result(&r)));
+            // Queued mail is accepted. A mixed receipt may also have delivered mail, so don't signal a total failure.
+            if !r.recipients.is_empty() && r.recipients.iter().all(|rc| rc.state == "refused") {
+                bail!("message refused");
+            }
         }
         Cmd::Status { doing, name } => {
             let Some(key) = current_session() else {
@@ -760,7 +769,7 @@ async fn cli(cmd: Cmd) -> Result<()> {
         }
         Cmd::Daemon { .. }
         | Cmd::RefreshWiring { .. }
-        | Cmd::Mcp
+        | Cmd::Mcp { .. }
         | Cmd::Bridge
         | Cmd::AntigravitySidecar
         | Cmd::Hook { .. }

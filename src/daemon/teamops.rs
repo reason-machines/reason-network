@@ -152,10 +152,14 @@ impl Daemon {
         messages
     }
 
-    pub fn outbox_done(&self, peer: &EndpointId, id: &str, taken: bool, seen: bool, note: &str) {
-        if self.inner.lock().unwrap().store.outbox_done(&peer.to_string(), id, taken, seen, note).unwrap_or(false) {
+    /// `peer` answered for message `id`. True if that took it out of the outbox for that machine.
+    pub fn outbox_done(&self, peer: &EndpointId, id: &str, taken: bool, seen: bool, note: &str) -> bool {
+        let done =
+            self.inner.lock().unwrap().store.outbox_done(&peer.to_string(), id, taken, seen, note).unwrap_or(false);
+        if done {
             self.usage.stage(id, if taken { "accepted" } else { "rejected" });
         }
+        done
     }
 
     /// Takes in a teammate's copy of the team state, passing it on if it taught us something.
@@ -499,17 +503,21 @@ impl Daemon {
         if let Some(net) = self.net() {
             net.online(Duration::from_secs(5)).await;
         }
-        let state = {
+        let (state, made) = {
             let mut g = self.inner.lock().unwrap();
             let team = g.team.as_mut().ok_or_else(|| anyhow!("not in a team yet: run `{CLI}`"))?;
-            if new || team.link_secret().is_none() {
+            // A link whose maker has left the team no longer lets anyone in, so it's replaced too. A damaged one is
+            // not: that is said below.
+            let damaged = team.link_secret().is_some_and(|s| !team::fits_a_link(s));
+            let made = new || !damaged && !team.link_usable();
+            if made {
                 team.new_link(&self.key);
             }
             let state = team.clone();
             self.save_team(&g)?;
-            state
+            (state, made)
         };
-        if new && let Some(net) = self.net() {
+        if made && let Some(net) = self.net() {
             net.broadcast(&Wire::State { state: Box::new(state.clone()) });
         }
         let secret = state.link_secret().expect("just made").to_string();
@@ -764,6 +772,52 @@ mod tests {
         assert!(sign_in_needs_a_link(&code.replace('-', " "), Some("jws")).is_err());
         assert!(sign_in_needs_a_link(&code, None).is_ok(), "codes still work without signing in");
         assert!(sign_in_needs_a_link("https://reasonmachines.com/network/join/#rn1-AAAA", Some("jws")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_team_link_is_replaced_when_its_maker_has_left() {
+        let founder = iroh::SecretKey::generate();
+        let cfg = Config { person: Some("alice".into()), ..Default::default() };
+        let d = Arc::new(super::super::test_daemon(cfg));
+        let mut team = TeamState::found("acme", "alex", "mbp", &founder);
+        team.put_member(&founder, d.key.public(), "alice", &d.machine, true);
+        let first = team.link_secret().unwrap().to_string();
+        // The founder made the team link and then left the team, as `leave` does.
+        team.put_member(&founder, founder.public(), "alex", "mbp", false);
+        d.inner.lock().unwrap().team = Some(team);
+
+        let shown = Ticket::decode(&d.link(false).await.unwrap().ticket).unwrap();
+        assert_ne!(shown.secret, first, "the dead link was shown");
+        let req = JoinRequest {
+            team: shown.team,
+            secret: shown.secret.clone(),
+            person: "sam".into(),
+            machine: "nuc".into(),
+            proof: None,
+            owner_only: false,
+        };
+        d.redeem(iroh::SecretKey::generate().public(), &req).unwrap();
+        // A link that works is kept.
+        assert_eq!(Ticket::decode(&d.link(false).await.unwrap().ticket).unwrap().secret, shown.secret);
+    }
+
+    #[tokio::test]
+    async fn a_team_link_without_an_invite_that_works_is_replaced() {
+        let secret = |d: &Daemon| d.team_state().unwrap().link_secret().unwrap().to_string();
+        // Its invite isn't in what this machine has of the team.
+        let (d, team) = in_a_team();
+        d.inner.lock().unwrap().team.as_mut().unwrap().invites.clear();
+        d.link(false).await.unwrap();
+        assert_ne!(secret(&d), team.link_secret().unwrap());
+        // Its invite has expired.
+        let (d, team) = in_a_team();
+        {
+            let mut g = d.inner.lock().unwrap();
+            let invites = &mut g.team.as_mut().unwrap().invites;
+            invites.values_mut().for_each(|i| i.body.expires = crate::util::now_ms() - 1);
+        }
+        d.link(false).await.unwrap();
+        assert_ne!(secret(&d), team.link_secret().unwrap());
     }
 
     /// A daemon in a team of its own.
