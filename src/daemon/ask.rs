@@ -667,7 +667,7 @@ pub(super) fn asker_bin(name: &str, system: &[&str]) -> Option<std::path::PathBu
 
 /// Reason's icon for the panel, kept beside the network's database.
 #[cfg(target_os = "macos")]
-fn icon() -> Option<std::path::PathBuf> {
+pub(super) fn icon() -> Option<std::path::PathBuf> {
     const ICON: &[u8] = include_bytes!("../../assets/reason.icns");
     let path = crate::paths::home().join("reason.icns");
     keep(&path, ICON).ok()?;

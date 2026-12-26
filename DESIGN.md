@@ -209,7 +209,7 @@ machine can no longer connect, but it is not made cryptographically powerless: t
 
 **Gate.** Incoming connections on the team protocol are dropped unless the peer is an active member. A machine
 that was removed while away is first sent the state that says so; strangers learn nothing. A machine that learns it was
-removed shows its person a notification.
+removed tells its person once: a notification, on macOS a small window (notifications there show only once allowed).
 
 **Invites.** The main way in is the **team link**: `https://<site>/join/#<ticket>`, where the ticket packs the
 team id, the team link's secret, the inviting machine's relay and LAN address hints, and the keys of the inviting

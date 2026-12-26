@@ -40,10 +40,16 @@ impl Daemon {
     }
 }
 
-/// Tells this machine's person `body`, from Reason Network itself, where there is a desktop.
+/// Tells this machine's person `body`, from Reason Network itself, where there is a desktop: for what is said only once,
+/// so on macOS it is a window. Notifications there come from Script Editor, which shows none until the person allows
+/// them in System Settings, and macOS doesn't ask.
 pub(super) fn tell(body: String) {
     std::thread::spawn(move || {
-        if let Some(cmd) = command("Reason Network", &body) {
+        #[cfg(target_os = "macos")]
+        let cmd = window(NOTICE, &body);
+        #[cfg(not(target_os = "macos"))]
+        let cmd = command("Reason Network", &body);
+        if let Some(cmd) = cmd {
             show(cmd);
         }
     });
@@ -55,6 +61,40 @@ fn show(mut cmd: Command) {
         Ok(o) => log(&format!("notification failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
         Err(e) => log(&format!("notification failed: {e}")),
     }
+}
+
+/// A window with an OK button. It shows on top without taking the keyboard, so a Return typed elsewhere can't close it
+/// unread, and stays until it is clicked.
+#[cfg(target_os = "macos")]
+const NOTICE: &str = r#"ObjC.import("Cocoa")
+function run([title, body, icon]) {
+  const app = $.NSApplication.sharedApplication
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+  const alert = $.NSAlert.alloc.init
+  alert.messageText = title
+  alert.informativeText = body
+  const image = icon && $.NSImage.alloc.initWithContentsOfFile(icon)
+  if (image && !image.isNil()) alert.icon = image
+  const ok = alert.addButtonWithTitle("OK")
+  ok.target = app
+  ok.action = "terminate:"
+  alert.layout
+  const panel = alert.window
+  panel.styleMask = panel.styleMask | 128 // non-activating
+  panel.level = 8
+  panel.becomesKeyOnlyIfNeeded = true
+  panel.collectionBehavior = 1 | 256 // on every Space, and over full-screen apps
+  panel.center
+  panel.orderFrontRegardless
+  app.run
+}"#;
+
+#[cfg(target_os = "macos")]
+fn window(script: &str, body: &str) -> Option<Command> {
+    let mut cmd = crate::util::no_window(Command::new(agent::find_bin("osascript")?));
+    let icon = super::ask::icon().map(|p| p.display().to_string()).unwrap_or_default();
+    cmd.args(["-l", "JavaScript", "-e", script, "Reason Network", body, &icon]);
+    Some(cmd)
 }
 
 #[cfg(target_os = "macos")]
@@ -233,5 +273,33 @@ mod tests {
     fn a_notification_server_the_bus_starts_on_demand_is_a_desktop() {
         let Some(on) = notifications_on_bus(&["org.freedesktop.Notifications"]) else { return };
         assert!(on);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use super::*;
+
+    /// The window itself, invisible: it stays until OK is clicked, and then ends well.
+    #[test]
+    fn the_mac_window_stays_until_ok_is_clicked() {
+        assert_eq!(NOTICE.matches("  panel.orderFrontRegardless\n").count(), 1);
+        let unseen = NOTICE.replace("  panel.orderFrontRegardless\n", "  panel.alphaValue = 0\n");
+        let run = |script: &str| {
+            let mut child = window(script, "Removed from the team \"acme\".").unwrap().spawn().unwrap();
+            let until = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < until {
+                if let Some(ended) = child.try_wait().unwrap() {
+                    return Some(ended.success());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            None
+        };
+        assert_eq!(run(&unseen), None);
+        let click = "  ok.performSelectorWithObjectAfterDelay(\"performClick:\", null, 0.3)\n  app.run\n";
+        assert_eq!(run(&unseen.replace("  app.run\n", click)), Some(true));
     }
 }
