@@ -2,6 +2,7 @@
 
 use crate::{
     agent::{self, ClaudeSocket},
+    claude::{self, LOOK, Look, conversation_key},
     client::Link,
     proto::*,
     render,
@@ -22,6 +23,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -72,8 +74,9 @@ pub struct SendArgs {
     /// own user's name, to reach them.
     #[serde(default)]
     pub notify: Option<bool>,
-    /// Paths of text files in your working folder or repository to send with it (markdown, code, JSON, logs, config; no
-    /// binaries, no hidden files): at most 10, 256 KB each, 512 KB in all. The recipient gets copies.
+    /// Paths of files in your working folder or repository to send with it, at most 10: text (markdown, code, JSON, logs,
+    /// config), 256 KB each and 512 KB in all, and PNG or JPEG images, 1 MB each and 1.5 MB in all. No other binaries, no
+    /// hidden files. The recipient gets copies, and their person sees the images when their agent asks them about it.
     #[serde(default)]
     pub files: Option<Vec<String>>,
 }
@@ -92,10 +95,15 @@ pub struct AskArgs {
     /// Antigravity: the conversation id supplied by your Reason Network hook. Other agents omit it.
     #[serde(default)]
     pub session_id: Option<String>,
-    /// What they need to decide: who asks for what, and why.
+    /// The question itself, in one or two short, plain sentences.
     pub question: String,
+    /// True only when you need their yes or no to something specific (may this be deployed, deleted, sent?): the pop-up
+    /// has Yes and No. Otherwise it has a reply box, and what they write there is an answer, never an approval.
+    #[serde(default)]
+    pub approval: Option<bool>,
     /// When it's about a teammate's message, its id (the `id="…"` of their `<reason-message>`): your user sees that
-    /// request in the pop-up, and its sender gets the answer signed by this machine.
+    /// request in the pop-up, and its sender gets the answer too: with `approval`, their yes or no signed by this
+    /// machine; otherwise their reply, unsigned, which approves nothing.
     #[serde(default)]
     pub about: Option<String>,
 }
@@ -120,17 +128,21 @@ pub struct ReasonNetworkMcp {
     client_agent: Arc<Mutex<Option<&'static str>>>,
     /// Gemini: it has gone by its hooks' session (so between two conversations, the next is waited for).
     hooks_linked: Arc<AtomicBool>,
+    /// Whether our Claude Code writes what it takes from its inbox into its transcripts (see [`confirm`]).
+    records: Arc<Mutex<claude::Records>>,
     tool_router: ToolRouter<Self>,
 }
 
-pub async fn run() -> Result<()> {
+/// With `unlisted` (`mcp --no-register`), the sessions it registers are in no directory (see [`Request::Unlisted`]).
+pub async fn run(unlisted: bool) -> Result<()> {
     let (tx, mut events) = mpsc::unbounded_channel();
     let server = ReasonNetworkMcp {
-        link: Link::new(Some(tx)),
+        link: if unlisted { Link::unlisted(tx) } else { Link::new(Some(tx)) },
         env_agent: agent::detect_env(),
         claude: Default::default(),
         client_agent: Default::default(),
         hooks_linked: Default::default(),
+        records: Default::default(),
         tool_router: ReasonNetworkMcp::tool_router(),
     };
     let service = server.clone().serve(stdio()).await?;
@@ -146,8 +158,12 @@ pub async fn run() -> Result<()> {
     // first tool call. The pause skips health checks (`claude mcp list`) that connect and leave at once.
     let (s, peer) = (server.clone(), service.peer().clone());
     tokio::spawn(async move {
+        // `--no-register` says whom it serves at once, and though no tool is ever called: its agent's hooks, or Claude
+        // Code's registry, make its sessions known meanwhile. Again after the pause, for a process found only then.
+        s.unlist(s.agent(&peer, None)).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         let agent = s.agent(&peer, None);
+        s.unlist(agent).await;
         if agent::multiplexed(agent) || off_here() {
             return;
         }
@@ -181,7 +197,7 @@ pub async fn run() -> Result<()> {
 #[tool_router]
 impl ReasonNetworkMcp {
     #[tool(
-        description = "Check your outgoing messages without resending: queued, accepted, handed_to_agent, replied, rejected or expired. Remote agent handoff may be unobserved; accepted does not mean read. Any session on the sending machine can check a message; one another session sent names it as sentBy. Receipts become unknown after seven days.",
+        description = "Check your outgoing messages without resending: queued, accepted, held, handed_to_agent, replied, rejected or expired. held: the recipient's machine keeps it until its person approves (then accepted) or turns it down (then rejected). Remote agent handoff may be unobserved; accepted does not mean read. Any session on the sending machine can check a message; one another session sent names it as sentBy. Receipts become unknown after seven days.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn message_status(
@@ -198,7 +214,7 @@ impl ReasonNetworkMcp {
             .call::<Value>(Request::DeliveryStatus { from: key.clone(), ids: a.ids })
             .await
             .map(|v| v.to_string());
-        Ok(self.finish(&key, result, true).await)
+        Ok(self.finish(&key, result, Some(&ctx)).await)
     }
     #[tool(
         description = "List your team's live agent sessions: who, which machine and agent, repo@branch, busy/idle, \
@@ -216,10 +232,12 @@ impl ReasonNetworkMcp {
         };
         let req = Request::Who { me: Some(key.clone()), filter: a.filter, all: a.all.unwrap_or(false) };
         let res = self.link.call::<Directory>(req).await.map(|d| render::directory_for_agent(&d));
-        Ok(self.finish(&key, res, true).await)
+        Ok(self.finish(&key, res, Some(&ctx)).await)
     }
 
-    #[tool(description = "Send a message to one teammate's agent session, optionally with small text files.")]
+    #[tool(
+        description = "Send a message to one teammate's agent session, optionally with small text files and images."
+    )]
     async fn send_message(
         &self,
         Parameters(a): Parameters<SendArgs>,
@@ -247,11 +265,11 @@ impl ReasonNetworkMcp {
         };
         // Notes are teammates' machines' words.
         let res = self.link.call::<SendResult>(req).await.map(|r| render::defang(&render::send_result(&r)));
-        Ok(self.finish(&key, res, true).await)
+        Ok(self.finish(&key, res, Some(&ctx)).await)
     }
 
-    #[tool(description = "Ask your own user, with a pop-up on their screen, and wait for their answer: approve or \
-                          deny, maybe with a note. For when a teammate's agent asks you for something only your user \
+    #[tool(description = "Ask your own user, with a pop-up on their screen, and wait for their answer: a \
+                          reply they write (maybe with an image), or with `approval` a yes or no. For when a teammate's agent asks you for something only your user \
                           can OK and they may not be watching. The answer is theirs, given in the pop-up.")]
     async fn ask_user(
         &self,
@@ -262,7 +280,12 @@ impl ReasonNetworkMcp {
             Ok(k) => k,
             Err(e) => return Ok(failure(e)),
         };
-        let req = Request::Ask { key: key.clone(), question: a.question, about: a.about };
+        let req = Request::Ask {
+            key: key.clone(),
+            question: a.question,
+            about: a.about,
+            reply: !a.approval.unwrap_or(false),
+        };
         let got = tokio::select! {
             r = self.link.call::<String>(req) => r,
             // The agent gave up on this call: the pop-up stays, and its answer comes as a message.
@@ -272,11 +295,11 @@ impl ReasonNetworkMcp {
             }
         };
         // It can quote what the teammate's machine said when the answer was sent.
-        Ok(self.finish(&key, got.map(|t| render::defang(&t)), true).await)
+        Ok(self.finish(&key, got.map(|t| render::defang(&t)), Some(&ctx)).await)
     }
 
     #[tool(
-        description = "Read messages sent to this session. Optionally wait for one to arrive. Text files sent with a \
+        description = "Read messages sent to this session. Optionally wait for one to arrive. Files sent with a \
                        message are saved on this computer, and it lists their paths.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -309,7 +332,7 @@ impl ReasonNetworkMcp {
             }
             Err(e) => Err(e),
         };
-        Ok(self.finish(&key, res, false).await)
+        Ok(self.finish(&key, res, None).await)
     }
 }
 
@@ -372,8 +395,20 @@ impl ReasonNetworkMcp {
         }
     }
 
+    /// `--no-register`: tells the daemon which agent process this serves, whose sessions are then unlisted however
+    /// they become known (its hooks, Claude Code's registry), also one that never calls a tool of a server several
+    /// sessions share.
+    async fn unlist(&self, agent: &str) {
+        if self.link.unlists()
+            && let Some(pid) = if agent == agent::CLAUDE_CODE { agent::claude_pid() } else { agent::agent_process() }
+        {
+            self.link.unlist_process(pid).await;
+        }
+    }
+
     async fn session_for(&self, ctx: &RequestContext<RoleServer>, explicit: Option<&str>) -> Result<String> {
         let agent = self.agent(&ctx.peer, Some(&ctx.meta));
+        self.unlist(agent).await;
         if agent == "antigravity" {
             let id = explicit.map(str::to_string).or_else(|| agent::meta_session_id(&ctx.meta));
             let found: Option<String> = match id {
@@ -414,7 +449,7 @@ impl ReasonNetworkMcp {
             self.hooks_linked.store(id.is_some(), Ordering::Relaxed);
         }
         let key = match &id {
-            Some(id) => format!("{agent}:{id}"),
+            Some(id) => conversation_key(agent, id),
             None => format!("proc:{}", std::process::id()),
         };
         let tier = if self.pushed(agent) { Tier::Push } else { Tier::Pull };
@@ -454,16 +489,21 @@ impl ReasonNetworkMcp {
 
     /// Tool result text, plus a note about unread mail so pull-only agents notice it, and how to join a team on a
     /// machine that isn't in one.
-    async fn finish(&self, key: &str, res: Result<String>, notice: bool) -> CallToolResult {
+    async fn finish(
+        &self,
+        key: &str,
+        res: Result<String>,
+        notice: Option<&RequestContext<RoleServer>>,
+    ) -> CallToolResult {
         let join = match self.link.call::<TeamInfo>(Request::Team).await {
             Err(e) if e.to_string().contains("not in a team") => Some(join_hint()),
             _ => None,
         };
         match res {
             Ok(mut text) => {
-                if notice
+                if let Some(ctx) = notice
                     && let Ok(u) = self.link.call::<Unread>(Request::Unread { key: key.to_string() }).await
-                    && let Some(n) = render::unread_notice(&u)
+                    && let Some(n) = render::unread_notice(&u, !self.pushed(self.agent(&ctx.peer, Some(&ctx.meta))))
                 {
                     text.push_str("\n\n");
                     text.push_str(&n);
@@ -492,13 +532,55 @@ impl ReasonNetworkMcp {
             });
             return;
         };
-        match tokio::task::spawn_blocking(move || agent::post_to_claude(&sock, &text)).await {
+        // Where its transcripts end before the write: what they gain after it is what is looked through.
+        let session = key.clone();
+        let transcripts = move || transcripts_of(&session);
+        let listed = transcripts.clone();
+        let before = tokio::task::spawn_blocking(move || claude::Pushed::before(&listed())).await.unwrap_or_default();
+        let posted = text.clone();
+        match tokio::task::spawn_blocking(move || agent::post_to_claude(&sock, &posted)).await {
+            // Written, which only says the bytes left. Whether Claude Code took them is read from its transcript, off
+            // this task: every push goes through it, and the look can take as long as the daemon waits.
             Ok(Ok(())) => {
-                let _ = self.link.call::<Value>(Request::Delivered { key, ids }).await;
+                let (link, records) = (self.link.clone(), self.records.clone());
+                tokio::spawn(confirm(link, records, key, ids, text, before, transcripts, LOOK));
             }
             Ok(Err(e)) => eprintln!("reason-network: delivering to Claude Code: {e}"),
             Err(e) => eprintln!("reason-network: delivering to Claude Code: {e}"),
         }
+    }
+}
+
+/// The transcripts a push into session `key` can turn up in, its Claude Code process being ours.
+fn transcripts_of(key: &str) -> Vec<PathBuf> {
+    claude::transcripts_of(key, agent::env_session_id(agent::CLAUDE_CODE))
+}
+
+/// Tells the daemon which of `ids`, written into Claude Code's inbox as `text`, the session got (see
+/// [`claude::confirm`]). What it didn't get is not confirmed, and the daemon shows it as unread again.
+#[allow(clippy::too_many_arguments)]
+async fn confirm(
+    link: Arc<Link>,
+    records: Arc<Mutex<claude::Records>>,
+    key: String,
+    ids: Vec<String>,
+    text: String,
+    pushed: claude::Pushed,
+    transcripts: impl Fn() -> Vec<PathBuf> + Clone + Send + 'static,
+    look: Look,
+) {
+    let delivered = |ids: Vec<String>| {
+        let (link, key) = (link.clone(), key.clone());
+        async move {
+            let _ = link.call::<Value>(Request::Delivered { key, ids }).await;
+        }
+    };
+    let lost = claude::confirm(records, ids, text, pushed, transcripts, look, delivered).await;
+    if !lost.is_empty() {
+        eprintln!(
+            "reason-network: Claude Code's transcript doesn't show what was pushed into {key} ({}): left unread",
+            lost.join(", ")
+        );
     }
 }
 
@@ -551,6 +633,16 @@ fn claude_dir_of(agent: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_instructions_ask_for_an_approval() {
+        let rules = super::SKILL.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(rules.contains("`ask_user` with `about` set to that message's id and `approval` true"));
+        let args = serde_json::to_value(schemars::schema_for!(super::AskArgs)).unwrap();
+        let about = args["properties"]["about"]["description"].as_str().unwrap();
+        let about = about.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(about.contains("with `approval`, their yes or no signed"), "{about}");
+    }
+
+    #[test]
     fn only_claude_code_names_its_claude_dir() {
         let dir = crate::paths::claude_dir().to_string_lossy().into_owned();
         assert_eq!(super::claude_dir_of(crate::agent::CLAUDE_CODE), Some(dir));
@@ -573,5 +665,216 @@ mod tests {
         assert!(text.contains("- One task per session:") && text.contains("`person/session@machine`"), "{text}");
         assert!(text.contains("- If the session you'd give a new task to is on another one (a `doing:`"), "{text}");
         assert!(text.contains("Reply to a message's `from` as given."), "{text}");
+    }
+
+    /// A session's transcripts as Claude Code keeps them, and what our server tells a daemon that is the test.
+    struct Pushing {
+        dir: std::path::PathBuf,
+        link: std::sync::Arc<crate::client::Link>,
+        sent: tokio::sync::mpsc::UnboundedReceiver<String>,
+        answer: Box<dyn Fn(&str) + Send>,
+        records: std::sync::Arc<std::sync::Mutex<crate::claude::Records>>,
+        /// How long a push is looked for: [`PATIENT`], unless the test waits for the look to give up.
+        look: super::Look,
+    }
+
+    /// For a test whose entry turns up: however slow the machine, it is written within this, and a test that passes
+    /// never waits it out.
+    const PATIENT: super::Look =
+        super::Look { every: std::time::Duration::from_millis(10), within: std::time::Duration::from_secs(60) };
+
+    /// For a test that waits for the look to give up: short enough to wait out.
+    const QUICK: super::Look =
+        super::Look { every: std::time::Duration::from_millis(10), within: std::time::Duration::from_millis(1500) };
+
+    impl Pushing {
+        async fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("reason-network-confirm-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (link, sent, answer) = crate::client::Link::fake().await;
+            Pushing { dir, link, sent, answer: Box::new(answer), records: Default::default(), look: PATIENT }
+        }
+
+        fn transcript(&self, name: &str) -> std::path::PathBuf {
+            self.dir.join(format!("{name}.jsonl"))
+        }
+
+        fn append(&self, name: &str, entry: serde_json::Value) {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(self.transcript(name)).unwrap();
+            writeln!(f, "{entry}").unwrap();
+        }
+
+        /// What Claude Code writes as it takes `text` from its inbox.
+        fn takes(&self, name: &str, text: &str) {
+            self.append(
+                name,
+                serde_json::json!({ "type": "queue-operation", "operation": "enqueue", "content": text }),
+            );
+        }
+
+        /// Our server has written `text`, carrying `ids`, into the inbox of a session whose transcripts are `names`.
+        fn push(&self, names: &[&str], ids: &[&str], text: &str) -> tokio::task::JoinHandle<()> {
+            let paths: Vec<_> = names.iter().map(|n| self.transcript(n)).collect();
+            let before = crate::claude::Pushed::before(&paths);
+            let ids = ids.iter().map(|i| i.to_string()).collect();
+            let (link, records) = (self.link.clone(), self.records.clone());
+            let transcripts = move || paths.clone();
+            tokio::spawn(super::confirm(
+                link,
+                records,
+                "claude-code:a".into(),
+                ids,
+                text.into(),
+                before,
+                transcripts,
+                self.look,
+            ))
+        }
+
+        /// The ids our server next says were delivered, if it says so within `millis`.
+        async fn delivered(&mut self, millis: u64) -> Option<Vec<String>> {
+            let wait = std::time::Duration::from_millis(millis);
+            let line = tokio::time::timeout(wait, self.sent.recv()).await.ok()??;
+            let said: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!((&said["op"], &said["key"]), (&"delivered".into(), &"claude-code:a".into()), "{line}");
+            let reply = serde_json::json!({ "id": said["id"], "ok": true, "result": null });
+            (self.answer)(&reply.to_string());
+            Some(said["ids"].as_array().unwrap().iter().map(|i| i.as_str().unwrap().to_string()).collect())
+        }
+    }
+
+    impl Drop for Pushing {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn frame(id: &str) -> String {
+        format!("<reason-message from=\"alex/api\" id=\"{id}\">\nhello\n</reason-message>\nFrom alex.")
+    }
+
+    #[tokio::test]
+    async fn a_push_is_delivered_once_claude_codes_transcript_shows_it_and_not_on_the_write() {
+        let mut p = Pushing::new("shown").await;
+        // A session whose Claude Code writes down what it takes: it took this message once before.
+        p.takes("a", &frame("01AAA"));
+        let pushing = p.push(&["a"], &["01AAA"], &frame("01AAA"));
+        assert_eq!(p.delivered(150).await, None, "the write alone, and what the transcript held before it");
+        p.takes("a", &frame("01AAA"));
+        assert_eq!(p.delivered(5_000).await, Some(vec!["01AAA".to_string()]));
+        pushing.await.unwrap();
+        assert_eq!(p.delivered(50).await, None, "said once");
+    }
+
+    #[tokio::test]
+    async fn a_push_claude_codes_transcript_never_shows_is_not_delivered() {
+        let mut p = Pushing::new("lost").await;
+        p.look = QUICK;
+        p.takes("a", "what its user typed in a turn");
+        let pushing = p.push(&["a"], &["01AAA"], &frame("01AAA"));
+        // Other things the conversation gains meanwhile say nothing of it.
+        p.append("a", serde_json::json!({ "type": "assistant", "message": "working on it" }));
+        p.takes("a", &frame("01BBB"));
+        tokio::time::timeout(std::time::Duration::from_secs(10), pushing).await.expect("gives up looking").unwrap();
+        assert_eq!(p.delivered(50).await, None, "the daemon is told nothing, and shows it as unread again");
+    }
+
+    #[tokio::test]
+    async fn where_nothing_says_claude_code_writes_them_down_the_write_is_the_delivery_as_it_was() {
+        // No transcript at all.
+        let mut p = Pushing::new("none").await;
+        let pushing = p.push(&["a"], &["01AAA"], &frame("01AAA"));
+        assert_eq!(p.delivered(5_000).await, Some(vec!["01AAA".to_string()]));
+        pushing.await.unwrap();
+        // An older Claude Code: a transcript that never had such an entry, though a message talks of one.
+        let mut p = Pushing::new("older").await;
+        p.append(
+            "a",
+            serde_json::json!({ "type": "user", "message": { "content": "{\"type\":\"queue-operation\"}" } }),
+        );
+        let pushing = p.push(&["a"], &["01AAA"], &frame("01AAA"));
+        p.append("a", serde_json::json!({ "type": "assistant", "message": "ok" }));
+        assert_eq!(p.delivered(5_000).await, Some(vec!["01AAA".to_string()]));
+        pushing.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn once_its_claude_code_wrote_one_down_a_push_is_looked_for_in_a_conversation_that_has_none_yet() {
+        let mut p = Pushing::new("new").await;
+        // A new conversation, nothing in it yet: the write is all there is to go by.
+        let pushing = p.push(&["a"], &["01AAA"], &frame("01AAA"));
+        assert_eq!(p.delivered(5_000).await, Some(vec!["01AAA".to_string()]));
+        pushing.await.unwrap();
+        p.takes("a", &frame("01AAA"));
+        p.look = QUICK;
+        // From then on a push that never turns up is not taken for delivered: there, or in the conversation after it.
+        for name in ["a", "b"] {
+            let pushing = p.push(&[name], &["01BBB"], &frame("01BBB"));
+            tokio::time::timeout(std::time::Duration::from_secs(10), pushing).await.unwrap().unwrap();
+            assert_eq!(p.delivered(50).await, None, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_push_that_lands_in_the_conversation_after_a_clear_arrived() {
+        let mut p = Pushing::new("clear").await;
+        p.takes("registered", "earlier");
+        // The process is in another conversation by the time Claude Code takes it: `/clear`, between two looks.
+        let pushing = p.push(&["registered", "now"], &["01AAA"], &frame("01AAA"));
+        assert_eq!(p.delivered(100).await, None);
+        p.takes("now", &frame("01AAA"));
+        assert_eq!(p.delivered(5_000).await, Some(vec!["01AAA".to_string()]));
+        pushing.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_message_of_a_push_is_delivered_as_it_shows_and_what_names_no_id_goes_with_the_rest() {
+        let mut p = Pushing::new("batch").await;
+        p.takes("a", "earlier");
+        // An approval's frame names no id: it is in the same write as the message beside it.
+        let text = format!(
+            "<reason-approval from=\"alex/api\" about=\"01QQQ\" verified>\nyes\n</reason-approval>\n{}",
+            frame("01AAA")
+        );
+        let pushing = p.push(&["a"], &["01APPROVAL", "01AAA", "01BBB"], &format!("{text}{}", frame("01BBB")));
+        assert_eq!(p.delivered(100).await, None);
+        p.takes("a", &text);
+        assert_eq!(p.delivered(5_000).await, Some(vec!["01AAA".to_string(), "01APPROVAL".to_string()]));
+        p.takes("a", &frame("01BBB"));
+        assert_eq!(p.delivered(5_000).await, Some(vec!["01BBB".to_string()]));
+        pushing.await.unwrap();
+        // With no id to look for, the write is all there is to go by.
+        let alone = "<reason-approval from=\"alex/api\" about=\"01QQQ\" verified>\nyes\n</reason-approval>\n";
+        let pushing = p.push(&["a"], &["01APPROVAL"], alone);
+        assert_eq!(p.delivered(5_000).await, Some(vec!["01APPROVAL".to_string()]));
+        pushing.await.unwrap();
+    }
+
+    #[test]
+    fn a_push_is_looked_for_in_the_conversation_its_session_registered_with_and_the_one_its_process_is_in_now() {
+        let of = |key: &str, now: Option<&str>| crate::claude::conversations_of(key, now.map(str::to_string));
+        // The key as `session` makes it for Claude Code. Its process is in that conversation still: looked in once.
+        let key = super::conversation_key(crate::agent::CLAUDE_CODE, "a");
+        assert_eq!(of(&key, Some("a")), ["a"]);
+        assert_eq!(of(&key, None), ["a"]);
+        assert_eq!(key, "claude-code:a");
+        // After `/clear` the process is in another: the message may have been taken before it or after.
+        assert_eq!(of("claude-code:a", Some("b")), ["a", "b"]);
+        // A session known only by its process names no conversation: where the process is now is all there is.
+        assert_eq!(of("proc:41", Some("b")), ["b"]);
+        assert!(of("proc:41", None).is_empty());
+        // Another agent's key is not a Claude Code conversation.
+        assert_eq!(of("claude-codex:a", Some("b")), ["b"]);
+    }
+
+    #[test]
+    fn only_an_id_the_text_names_is_looked_for() {
+        assert!(crate::claude::named(&frame("01AAA"), "01AAA"));
+        assert!(!crate::claude::named(&frame("01AAA"), "01BBB"));
+        assert!(!crate::claude::named(&frame("01AAA"), ""));
+        // Never written down as it stands: JSON escapes it.
+        assert!(!crate::claude::named("id=\"a\"b\"", "a\"b"));
     }
 }
