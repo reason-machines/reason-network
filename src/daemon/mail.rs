@@ -20,6 +20,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
 use std::{
     collections::HashMap,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -703,10 +704,11 @@ impl Daemon {
                 )
             }
             Channel::ClaudeDirect(sock) => {
+                let at = Instant::now();
                 for id in &ids {
-                    g.in_flight.insert(id.clone(), Instant::now());
+                    g.in_flight.insert(id.clone(), at);
                 }
-                self.post_direct(key.to_string(), sock, ids, text);
+                self.post_direct(key.to_string(), sock, ids, text, at);
                 let note = claude::held_note(claude_session.as_deref())
                     .unwrap_or("delivered into the session: it reads it between tool calls, or wakes up if idle");
                 ("pushed".into(), note.into())
@@ -824,29 +826,67 @@ impl Daemon {
         self.arrived.notify_waiters();
     }
 
-    /// Posts into a Claude Code session's messaging socket; read once it took it.
-    fn post_direct(self: &Arc<Self>, key: String, sock: agent::ClaudeSocket, ids: Vec<String>, text: String) {
+    /// Posts into a Claude Code session's messaging socket, the mail in flight since `at`; read once its transcript
+    /// shows it took it (see `claude::confirm`), and unread again if it never does. Then the session's own server pushes
+    /// it, if it has one by now: it came up while the mail was in flight, and passed it over.
+    fn post_direct(
+        self: &Arc<Self>,
+        key: String,
+        sock: agent::ClaudeSocket,
+        ids: Vec<String>,
+        text: String,
+        at: Instant,
+    ) {
         let this = self.clone();
         tokio::spawn(async move {
-            let res = tokio::task::spawn_blocking(move || agent::post_to_claude(&sock, &text)).await;
+            let (session, path) = (key.clone(), sock.path.clone());
+            let transcripts = move || {
+                let here = |c: &claude::ClaudeSession| c.messaging_socket_path.as_deref().map(Path::new) == Some(&path);
+                claude::transcripts_of(&session, claude::scan().into_iter().find(here).and_then(|c| c.session_id))
+            };
+            let (listed, posted) = (transcripts.clone(), text.clone());
+            let res = tokio::task::spawn_blocking(move || {
+                let before = claude::Pushed::before(&listed());
+                agent::post_to_claude(&sock, &posted).map(|()| before)
+            });
+            let mut lost = Vec::new();
+            let failed = match res.await {
+                Ok(Ok(before)) => {
+                    let delivered = |ids: Vec<String>| {
+                        let g = this.inner.lock().unwrap();
+                        let changed = g.store.mark_read(&ids, util::now_ms()).unwrap_or_default();
+                        let _ = g.store.handoff(&changed, util::now_ms());
+                        for id in &changed {
+                            this.usage.stage(id, "delivered");
+                        }
+                        std::future::ready(())
+                    };
+                    let (records, ids) = (Default::default(), ids.clone());
+                    lost = claude::confirm(records, ids, text, before, transcripts, claude::LOOK, delivered).await;
+                    None
+                }
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
             let mut g = this.inner.lock().unwrap();
             for id in &ids {
-                g.in_flight.remove(id);
-            }
-            if !matches!(res, Ok(Ok(()))) {
-                this.arrived.notify_waiters();
-            }
-            match res {
-                Ok(Ok(())) => {
-                    let changed = g.store.mark_read(&ids, util::now_ms()).unwrap_or_default();
-                    let _ = g.store.handoff(&changed, util::now_ms());
-                    for id in &changed {
-                        this.usage.stage(id, "delivered");
-                    }
+                // Not one that something else has taken since: in flight anew.
+                if g.in_flight.get(id) == Some(&at) {
+                    g.in_flight.remove(id);
                 }
-                Ok(Err(e)) => log(&format!("delivering to Claude session {}: {e}", this.logged(&g, &key))),
-                Err(e) => log(&format!("delivering to Claude session {}: {e}", this.logged(&g, &key))),
             }
+            let who = this.logged(&g, &key);
+            if let Some(e) = failed {
+                log(&format!("delivering to Claude session {who}: {e}"));
+            } else if !lost.is_empty() {
+                let ids = lost.join(", ");
+                log(&format!("Claude Code's transcript doesn't show what was pushed into {who} ({ids}): left unread"));
+                if g.live.get(&key).is_some_and(|l| l.conn.is_some() && l.mcp_push) {
+                    this.push_waiting(&mut g, &key);
+                }
+            }
+            drop(g);
+            this.arrived.notify_waiters();
         });
     }
 
@@ -863,11 +903,15 @@ impl Daemon {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let mut g = self.inner.lock().unwrap();
+        self.push_waiting(&mut self.inner.lock().unwrap(), key);
+    }
+
+    /// Pushes the wake mail that waits for `key`, the usual way.
+    fn push_waiting(self: &Arc<Self>, g: &mut Inner, key: &str) {
         let Some(address) = g.live.get(key).map(|l| self.addr(&l.name)) else { return };
         let waiting: Vec<Message> = g.pending(&address).unwrap_or_default().into_iter().filter(|m| m.wake).collect();
         if !waiting.is_empty() {
-            self.deliver(&mut g, key, waiting, true);
+            self.deliver(g, key, waiting, true);
         }
     }
 
