@@ -2,7 +2,7 @@
 //! own and re-register their sessions, so a daemon restart is invisible to the agent.
 
 use crate::{ipc, paths, proto::*};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
@@ -37,6 +37,24 @@ impl std::fmt::Display for DiagnosticsUnsupported {
 }
 
 impl std::error::Error for DiagnosticsUnsupported {}
+
+/// The daemon went away (it restarts at each update) or didn't come back in time: a later call may reach it again.
+#[derive(Debug)]
+pub enum Away {
+    Closed,
+    NotStarted,
+}
+
+impl std::fmt::Display for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Away::Closed => f.write_str(CLOSED),
+            Away::NotStarted => write!(f, "could not start the network daemon; see {}", paths::log().display()),
+        }
+    }
+}
+
+impl std::error::Error for Away {}
 
 fn rejects_diagnostics(reply: &Reply) -> bool {
     !reply.ok && reply.error.as_deref().is_some_and(|e| e.starts_with("bad request: unknown variant `diagnostics`"))
@@ -82,6 +100,9 @@ pub struct Link {
     /// `mcp --no-register`: says so to each daemon it connects to, before it registers anything, with the agent
     /// process it serves once that is known (see [`Request::Unlisted`]). `None` for every other client.
     unlisted: Option<Mutex<Option<u32>>>,
+    /// The last call made with [`Link::keep`]: made again first on each new connection, so a restarted daemon knows
+    /// whoever this client speaks for before anything else is asked.
+    kept: Mutex<Option<Request>>,
 }
 
 impl Link {
@@ -100,8 +121,9 @@ impl Link {
     }
 
     fn with(events: Option<mpsc::UnboundedSender<Event>>, start: bool, unlisted: bool) -> Arc<Self> {
-        let (conn, regs, next_id) = (Default::default(), Default::default(), AtomicU64::new(1));
-        Arc::new(Link { conn, regs, events, next_id, start, unlisted: unlisted.then(Default::default) })
+        let (conn, regs, kept) = (Default::default(), Default::default(), Default::default());
+        let next_id = AtomicU64::new(1);
+        Arc::new(Link { conn, regs, events, next_id, start, unlisted: unlisted.then(Default::default), kept })
     }
 
     /// Whether this is `mcp --no-register`'s link.
@@ -138,6 +160,13 @@ impl Link {
         Ok(serde_json::from_value(v)?)
     }
 
+    /// A call that is made again on every new connection (the latest one kept), before any other call there.
+    pub async fn keep<T: DeserializeOwned>(self: &Arc<Self>, req: Request) -> Result<T> {
+        let r = self.call(req.clone()).await?;
+        *self.kept.lock().unwrap() = Some(req);
+        Ok(r)
+    }
+
     pub async fn register(self: &Arc<Self>, reg: SessionReg) -> Result<Registered> {
         let r = self.call(Request::Register { session: reg.clone() }).await?;
         remember(&mut self.regs.lock().unwrap(), reg);
@@ -161,16 +190,16 @@ impl Link {
         {
             let mut pending = conn.pending.lock().unwrap();
             if !conn.alive.load(Ordering::Relaxed) {
-                bail!("network daemon connection closed");
+                return Err(Away::Closed.into());
             }
             pending.insert(id, PendingCall { tx, diagnostics });
         }
         if conn.tx.send(line).is_err() {
             conn.pending.lock().unwrap().remove(&id);
-            bail!("network daemon connection closed");
+            return Err(Away::Closed.into());
         }
         let reply = match tokio::time::timeout(patience, rx).await {
-            Ok(reply) => reply.map_err(|_| anyhow!("network daemon connection closed"))?,
+            Ok(reply) => reply.map_err(|_| Away::Closed)?,
             Err(_) => {
                 conn.pending.lock().unwrap().remove(&id);
                 let said =
@@ -204,6 +233,10 @@ impl Link {
                 }
                 self.regs.lock().unwrap().remove(&reg.key);
             }
+        }
+        let kept = self.kept.lock().unwrap().clone();
+        if let Some(req) = kept {
+            self.raw(&c, &req).await?;
         }
         *slot = Some(c.clone());
         Ok(c)
@@ -320,6 +353,14 @@ fn holder(path: &std::path::Path) -> Option<u32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// A call's connection to the daemon went away (it restarted, as it does after each update); the next call reconnects.
+pub const CLOSED: &str = "network daemon connection closed";
+
+/// The daemon is away for now (see [`Away`]), or none is listening yet: worth asking again shortly.
+pub fn daemon_away(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Away>().is_some() || daemon_not_running(e)
+}
+
 /// No daemon is listening on the local socket (or named pipe), rather than replying with an error.
 pub fn daemon_not_running(e: &anyhow::Error) -> bool {
     e.downcast_ref::<io::Error>()
@@ -343,7 +384,7 @@ async fn connect_or_start(start: bool) -> Result<ipc::Stream> {
             child = Some(start_daemon(false)?);
         }
     }
-    let failed = || anyhow!("could not start the network daemon; see {}", paths::log().display());
+    let failed = || anyhow::Error::from(Away::NotStarted);
     let mut connected = None;
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(50)).await;
