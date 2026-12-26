@@ -59,11 +59,12 @@ struct Asked {
     reply: bool,
 }
 
-/// Whether an answer sent to the one session that asked went: a send can also be refused (its pair is past the loop
-/// limit), with a note that says why.
+/// Whether an answer sent to the one session that asked went: a send that comes back can still be refused, here (a
+/// reply past the loop limit) or by the asker's machine (that session is gone, or its person takes nothing from this
+/// one), with a note that says why.
 fn went(sent: SendResult) -> Result<()> {
     match sent.recipients.into_iter().find(|r| r.state == "refused") {
-        Some(r) => Err(anyhow!("{}", r.note)),
+        Some(r) => Err(anyhow!("{}", r.note.trim_end_matches('.'))),
         None => Ok(()),
     }
 }
@@ -955,7 +956,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_approval_that_was_refused_doesnt_say_it_went() {
+    async fn a_persons_answer_isnt_counted_as_the_agents_and_a_refused_one_says_so() {
         let cfg = crate::config::Config { person: Some("alex".into()), ..Default::default() };
         let d = Arc::new(super::super::test_daemon(cfg));
         let team = crate::team::TeamState::found("acme", &d.person, &d.machine, &d.key);
@@ -979,10 +980,13 @@ mod tests {
         }
         let asked = Shown::of(Message { from: asker.clone(), to: worker, ..request() });
         let said = d.send_approval("codex:1", &asked, None, "deploy?", &Answer::Approved(String::new())).await;
-        assert!(
-            said.starts_with(&format!(" (Couldn't send it to {asker}: refused: you've sent that session ")),
-            "{said}"
-        );
+        assert_eq!(said, format!(" (Sent to {asker}, signed.)"));
+        let unread = d.inner.lock().unwrap().store.unread(&asker).unwrap();
+        assert!(unread.last().is_some_and(|m| m.approval.is_some() && m.body.starts_with("alex approved.")));
+        // A reply typed in the pop-up is counted (it is signed as no approval): refused, and it says so, in one sentence.
+        let said = d.send_reply("codex:1", &asked.message, "not yet", None).await;
+        let loop_note = super::super::mail::LOOP_NOTE.trim_end_matches('.');
+        assert_eq!(said, format!(" (Couldn't send it to {asker}: {loop_note}.)"));
     }
 
     #[test]
