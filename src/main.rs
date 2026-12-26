@@ -363,7 +363,14 @@ enum Cmd {
 fn main() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
-    daemon::runtime::build(matches!(cmd, Some(Cmd::Daemon { .. }))).block_on(command(cmd))
+    // What it exits with if its runtime dies.
+    let code = match cmd {
+        Some(Cmd::Daemon { .. }) => daemon::runtime::DIED,
+        // A hook never fails its agent.
+        Some(Cmd::Hook { .. }) => 0,
+        _ => 1,
+    };
+    daemon::runtime::build(code).block_on(command(cmd))
 }
 
 async fn command(cmd: Option<Cmd>) -> Result<()> {

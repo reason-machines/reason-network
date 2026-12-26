@@ -1,4 +1,5 @@
-//! A daemon whose runtime can't wait for I/O exits instead of staying up dead, and the next one starts.
+//! A daemon whose runtime can't wait for I/O exits instead of staying up dead, and the next one starts. Any other
+//! command exits too, instead of waiting for good.
 #![cfg(target_os = "linux")]
 use std::{
     io::{BufRead, BufReader, Read},
@@ -85,4 +86,42 @@ fn a_daemon_that_cant_wait_for_io_exits_and_the_next_one_starts() {
     let _ = std::fs::remove_dir_all(&home);
     assert!(line.contains("listening on"), "{line}");
     assert!(who.status.success(), "{}", String::from_utf8_lossy(&who.stderr));
+}
+
+#[test]
+fn a_command_that_cant_wait_for_io_exits() {
+    let home = std::env::temp_dir().join(format!("rn-dead-command-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    // They have a daemon to talk to: only their own runtime is broken.
+    let mut daemon = reason_network(&home).arg("daemon").stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut log = BufReader::new(daemon.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("listening on") && log.read_line(&mut line).unwrap() > 0 {}
+    let commands: [(&[&str], i32); 3] =
+        [(&["who"], 1), (&["mcp"], 1), (&["hook", "claude-code", "session-start", "--session", "s"], 0)];
+    let ended = commands.map(|(args, code)| {
+        let mut cmd = reason_network(&home);
+        without_epoll_wait(cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()));
+        let mut cmd = cmd.spawn().unwrap();
+        // Open for as long as it runs, as an agent keeps it.
+        let _stdin = cmd.stdin.take();
+        let begun = Instant::now();
+        while cmd.try_wait().unwrap().is_none() && begun.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = cmd.kill();
+        (args, code, cmd.wait_with_output().unwrap())
+    });
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(line.contains("listening on"), "{line}");
+    for (args, code, out) in ended {
+        let said = String::from_utf8_lossy(&out.stderr);
+        // One still there after 30 seconds was stopped, and has no exit code.
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {}\n{said}", out.status);
+        assert!(said.contains("unexpected error when polling the I/O driver"), "{args:?}: {said}");
+        let lost = said.lines().filter(|l| l.starts_with("Error: the runtime lost a worker thread")).count();
+        assert_eq!(lost, 1, "{args:?}: {said}");
+    }
 }
