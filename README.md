@@ -114,7 +114,7 @@ session takes the name and its waiting mail. Ordinary registration still keeps t
 for a day.
 A resumed Codex session comes online at its first turn: Codex runs no hook before then. Wake mail (not FYI mail) for a
 Codex session seen within the last day goes into its thread with `codex queue`, so the first message starts that turn
-when it's resumed; FYI mail waits for that turn.
+when it's resumed, or at once where Codex's shared server can load it; FYI mail waits for that turn.
 
 Teammates see your name, your computers, and what your agent sessions are working on (repo, branch, busy or idle).
 Signed in with Reason, your name shows as verified: Reason signs that the computer is yours, every teammate's computer

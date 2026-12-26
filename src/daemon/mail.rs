@@ -208,6 +208,15 @@ fn codex_queue(thread: &str) -> Vec<String> {
     vec!["queue".into(), "--thread".into(), thread.into(), "--message".into()]
 }
 
+/// The same for a thread that is offline: Codex also loads it where its app-server runs, so the mail starts a turn now.
+/// Codex refuses an archived thread, and without a server only queues the message.
+fn codex_queue_offline(thread: &str) -> Vec<String> {
+    vec!["queue".into(), "--thread".into(), thread.into(), RESUME.into(), "--message".into()]
+}
+
+/// The flag of `codex queue` that loads the thread; an older Codex doesn't know it (see [`Daemon::send_with`]).
+const RESUME: &str = "--resume";
+
 /// The note for mail queued for a session that is offline. Its unread mail is deleted at the first cleanup a day after
 /// it was last seen, unless it is one of the person's own mailboxes (`terminal`, `listen --as`), which are kept. Until then it waits for
 /// that session or one that explicitly reclaims its name. For a session without a durable id it waits for the name.
@@ -724,10 +733,10 @@ impl Daemon {
     }
 
     /// Mail for a session here that is offline waits for it, except wake mail for a Codex thread seen within the last
-    /// day: that goes to `codex queue`, which holds it until the thread is resumed and then starts a turn with it. In
-    /// flight meanwhile, so the hooks of that turn don't show it again; if `codex queue` fails, they show it instead,
-    /// and that thread's mail waits for them until its next SessionStart or a `codex queue` that works. Never for a
-    /// thread in a folder that is off.
+    /// day: that goes to `codex queue --resume`, which starts a turn with it, now if a shared app-server can load the
+    /// thread, or else once the thread is resumed. In flight meanwhile, so the hooks of that turn don't show it again; if
+    /// `codex queue` fails, they show it instead, and that thread's mail waits for them until its next SessionStart or a
+    /// `codex queue` that works. Never for a thread in a folder that is off.
     fn deliver_offline(
         self: &Arc<Self>,
         g: &mut Inner,
@@ -750,13 +759,13 @@ impl Daemon {
         for id in batches.iter().flat_map(|(ids, _)| ids) {
             g.in_flight.insert(id.clone(), Instant::now());
         }
-        self.send_with("codex", codex_queue(&thread), codex_home, r.key.clone(), batches);
+        self.send_with("codex", codex_queue_offline(&thread), codex_home, r.key.clone(), batches);
         let seen = util::ago(r.last_seen, now);
         (
             "pushed".into(),
             format!(
-                "queued into the Codex thread, which is offline (last seen {seen} ago): it starts a turn when the \
-                 thread is resumed"
+                "queued into the Codex thread, which is offline (last seen {seen} ago): it starts a turn now if Codex \
+                 can load the thread, or else when the thread is resumed"
             ),
         )
     }
@@ -920,7 +929,7 @@ impl Daemon {
     fn send_with(
         self: &Arc<Self>,
         bin: &'static str,
-        args: Vec<String>,
+        mut args: Vec<String>,
         codex_home: Option<String>,
         key: String,
         batches: Vec<Handoff>,
@@ -930,14 +939,22 @@ impl Daemon {
             let mut rest = batches.into_iter();
             while let Some((ids, text)) = rest.next() {
                 let run = async {
-                    let program =
-                        this.agent_bin(bin).map(|b| agent::command_at(&b)).ok_or_else(|| format!("{bin} not found"))?;
-                    let out = handoff_command(program, &args, &text, codex_home.as_deref()).output();
-                    match tokio::time::timeout(Duration::from_secs(30), out).await {
-                        Ok(Ok(o)) if o.status.success() => Ok(()),
-                        Ok(Ok(o)) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-                        Ok(Err(e)) => Err(e.to_string()),
-                        Err(_) => Err("timed out".into()),
+                    loop {
+                        let program = this.agent_bin(bin).map(|b| agent::command_at(&b));
+                        let program = program.ok_or_else(|| format!("{bin} not found"))?;
+                        let out = handoff_command(program, &args, &text, codex_home.as_deref()).output();
+                        let why = match tokio::time::timeout(Duration::from_secs(30), out).await {
+                            Ok(Ok(o)) if o.status.success() => return Ok(()),
+                            Ok(Ok(o)) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                            Ok(Err(e)) => e.to_string(),
+                            Err(_) => "timed out".into(),
+                        };
+                        // An older Codex refuses the flag before it queues anything: again without it.
+                        let unknown = why.contains(&format!("unexpected argument '{RESUME}'"));
+                        if !unknown || !args.iter().any(|a| a == RESUME) {
+                            return Err(why);
+                        }
+                        args.retain(|a| a != RESUME);
                     }
                 };
                 let res: std::result::Result<(), String> = run.await;
@@ -1884,6 +1901,8 @@ mod tests {
         let program = || std::process::Command::new("codex");
         let theirs = handoff_command(program(), &codex_queue("t1"), "hi", Some("/work/.codex-b"));
         assert_eq!(args(&theirs), ["queue", "--thread", "t1", "--message", "hi"]);
+        let offline = handoff_command(program(), &codex_queue_offline("t1"), "hi", None);
+        assert_eq!(args(&offline), ["queue", "--thread", "t1", "--resume", "--message", "hi"]);
         assert_eq!(env(&theirs).as_deref(), Some(std::ffi::OsStr::new("/work/.codex-b")));
         // Unset: the command gets the daemon's own environment, as before.
         let default = handoff_command(program(), &codex_queue("t1"), "hi", None);
@@ -2220,12 +2239,17 @@ mod tests {
     /// folder returned, and fails if `fails`, as `codex queue` does when it can't reach an app-server.
     #[cfg(unix)]
     fn fake_codex(d: &Daemon, fails: bool) -> std::path::PathBuf {
+        fake_codex_that(d, if fails { "echo 'no app-server' >&2; exit 1" } else { "exit 0" })
+    }
+
+    /// The same, ending each command with the shell code `end`.
+    #[cfg(unix)]
+    fn fake_codex_that(d: &Daemon, end: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("reason-network-fake-codex-{}", Ulid::generate()));
         let log = dir.join("commands");
         std::fs::create_dir_all(&log).unwrap();
         let bin = dir.join("codex");
-        let end = if fails { "echo 'no app-server' >&2; exit 1" } else { "exit 0" };
         let script =
             format!("#!/bin/sh\nprintf '%s|%s' \"${{CODEX_HOME:-default}}\" \"$*\" > '{}/'$$\n{end}\n", log.display());
         std::fs::write(&bin, script).unwrap();
@@ -2234,16 +2258,25 @@ mod tests {
         log
     }
 
+    /// Every command the fake recorded in `log`, as it ran.
+    #[cfg(unix)]
+    fn codex_ran(log: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(log).unwrap().map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap()).collect()
+    }
+
     /// The `codex queue` commands for `thread` the fake recorded in `log`, each as `CODEX_HOME|message`, once every one
     /// started has finished.
     #[cfg(unix)]
     async fn codex_queued(d: &Daemon, log: &std::path::Path, thread: &str) -> Vec<String> {
         for _ in 0..1000 {
             if d.inner.lock().unwrap().in_flight.is_empty() {
-                let start = format!("|queue --thread {thread} --message ");
-                let commands =
-                    std::fs::read_dir(log).unwrap().map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap());
-                return commands.filter_map(|c| c.split_once(&start).map(|(home, m)| format!("{home}|{m}"))).collect();
+                let start = format!("|queue --thread {thread} ");
+                let message = |c: &str| {
+                    let (home, rest) = c.split_once(&start)?;
+                    let (_, m) = rest.split_once("--message ")?;
+                    Some(format!("{home}|{m}"))
+                };
+                return codex_ran(log).iter().filter_map(|c| message(c)).collect();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2323,6 +2356,31 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_codex_without_the_resume_flag_is_asked_again_without_it_and_no_other_failure_is() {
+        let refuses =
+            "case \"$*\" in *' --resume '*) echo \"error: unexpected argument '--resume' found\" >&2; exit 2;; esac";
+        // What Codex 0.179.0 says of an archived thread: the mail stays here, unread.
+        let archived = "echo 'Error: failed to queue session message: session t1 is archived.' >&2; exit 1";
+        for (end, runs, unread) in [(refuses, 2, 0), (archived, 1, 1)] {
+            let (d, _, _) = with_teammate();
+            let log = fake_codex_that(&d, end);
+            d.hook(codex_hook("t1", "start", None)).await.unwrap();
+            let name = gone(&d, "codex:t1", HOUR);
+            let res = d.send("codex:1".into(), &name, "hi", None, true, false, None, Vec::new()).await;
+            assert_eq!(res.unwrap().recipients[0].state, "pushed");
+            assert_eq!(codex_queued(&d, &log, "t1").await.len(), runs, "{end}");
+            let without = |c: &&String| c.contains("|queue --thread t1 --message ");
+            assert_eq!(codex_ran(&log).iter().filter(without).count(), runs - 1, "{end}");
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.store.unread(&d.addr(&name)).unwrap().len(), unread, "{end}");
+            assert_eq!(g.codex_failed.contains("codex:t1"), unread == 1);
+            drop(g);
+            let _ = std::fs::remove_dir_all(log.parent().unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn once_codex_queue_fails_for_an_offline_codex_thread_its_mail_waits_for_its_hooks() {
         let (d, bob, _) = with_teammate();
         let log = fake_codex(&d, true);
@@ -2389,6 +2447,10 @@ mod tests {
         let queued = codex_queued(&d, &working, "t1").await;
         assert_eq!(queued.len(), 2, "{queued:?}");
         assert_eq!(queued.iter().filter(|q| q.contains("once it is gone again")).count(), 1, "{queued:?}");
+        // Codex is asked to load the thread only while it is offline.
+        for ran in codex_ran(&working) {
+            assert_eq!(ran.contains("--thread t1 --resume --message "), ran.contains("once it is gone again"), "{ran}");
+        }
         assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty());
         // Read: the turn it starts doesn't show it again.
         assert_eq!(d.hook(codex_hook("t1", "start", None)).await.unwrap().text, None);
