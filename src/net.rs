@@ -139,12 +139,12 @@ pub struct LinkInfo {
 #[derive(Clone)]
 struct Link {
     id: u64,
-    /// What this machine tells the other of itself: hello, team state, presence, and what came of a held message from
-    /// there (see `Daemon::answer_held`). Written first. Only this machine
-    /// adds to it (a presence when its sessions change, the team's state when that does), whatever the other sends:
-    /// full, the other has taken nothing for a long while, and the link is dropped. A new one starts with the team
-    /// state and presence of then. (Leaving one out for a full link would leave that machine with an old team: a
-    /// team state goes out when it changes, and not again.)
+    /// What this machine tells the other of itself: hello, team state, presence, and what came of held messages from
+    /// there (see `Daemon::answer_held`). Written first. Only this machine adds to it (a presence when its sessions
+    /// change, the team's state when that does, an answer for each held message its person settles), whatever the other
+    /// sends. A presence or team state that finds it full drops the link: a new one starts with the team state and
+    /// presence of then. (Leaving one out for a full link would leave that machine with an old team: a team state goes
+    /// out when it changes, and not again.) An answer that finds it full goes on the next link.
     tx: mpsc::Sender<Wire>,
     /// Messages for it (see `Mail`).
     mail: Arc<Mail>,
@@ -1335,7 +1335,8 @@ impl Net {
         }
         let _ = tx.try_send(Wire::Presence { presence: daemon.presence().await });
         mail.flush(daemon.outbox_for(&peer));
-        for ack in daemon.answers_for(&peer) {
+        // At most half the queue, so what else this machine has to tell the other still fits.
+        for ack in daemon.answers_for(&peer, LINK_QUEUE / 2) {
             let _ = tx.try_send(ack);
         }
         drop(daemon);
@@ -1788,8 +1789,8 @@ mod tests {
         use noq::rustls::{NamedGroup, crypto::ring};
         const TEST_ALPN: &[u8] = b"test/key-exchange";
         let relay = Some("https://relay.example.com");
-        let ours = || async {
-            let e = bind(SecretKey::generate(), relay, false, None, RelayTls::Embedded).await.unwrap().endpoint;
+        let ours = |relay_tls| async move {
+            let e = bind(SecretKey::generate(), relay, false, None, relay_tls).await.unwrap().endpoint;
             e.set_alpns(vec![TEST_ALPN.to_vec()]);
             e
         };
@@ -1820,9 +1821,13 @@ mod tests {
             assert_eq!(dialed.negotiated_key_exchange_group, accepted);
             accepted.unwrap()
         };
-        assert_eq!(group(ours().await, ours().await).await, NamedGroup::X25519MLKEM768);
-        assert_eq!(group(ours().await, earlier().await).await, NamedGroup::X25519);
-        assert_eq!(group(earlier().await, ours().await).await, NamedGroup::X25519);
+        let (embedded, system) = (RelayTls::Embedded, RelayTls::System);
+        assert_eq!(group(ours(embedded).await, ours(embedded).await).await, NamedGroup::X25519MLKEM768);
+        // Whose roots a relay's certificate is checked against changes nothing between teammates.
+        assert_eq!(group(ours(system).await, ours(embedded).await).await, NamedGroup::X25519MLKEM768);
+        assert_eq!(group(ours(embedded).await, ours(system).await).await, NamedGroup::X25519MLKEM768);
+        assert_eq!(group(ours(embedded).await, earlier().await).await, NamedGroup::X25519);
+        assert_eq!(group(earlier().await, ours(embedded).await).await, NamedGroup::X25519);
     }
 
     #[tokio::test]

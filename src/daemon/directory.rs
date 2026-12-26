@@ -1657,6 +1657,52 @@ mod tests {
         assert!(unlisted("codex:desk"));
     }
 
+    /// A `mcp --no-register` server registers a session while one without the flag finds it: whichever is first, it
+    /// ends unlisted.
+    #[tokio::test]
+    async fn a_session_registered_unlisted_while_another_server_finds_it_stays_unlisted() {
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::{Duration, Instant},
+        };
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let reg = SessionReg {
+            key: "codex:task".into(),
+            agent: "codex".into(),
+            cwd: "/work/nightly".into(),
+            agent_session_id: None,
+            pid: None,
+            tier: Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        // Connection 1 is the `mcp --no-register` server's. Connection 2 has no flag.
+        d.unlist(1, None).unwrap();
+        d.register(None, reg.clone(), GitInfo::default()).unwrap();
+        let (done, mut listed, mut rounds) = (AtomicBool::new(false), 0, 0);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = d.mark_attached(2, Some("codex:task"));
+                    }
+                });
+            }
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(500) {
+                let _ = d.register(Some(1), reg.clone(), GitInfo::default());
+                std::thread::yield_now();
+                // As it was before that, for the next round.
+                let mut g = d.inner.lock().unwrap();
+                let l = g.live.get_mut("codex:task").unwrap();
+                listed += usize::from(!l.unlisted);
+                (l.conn, l.unlisted, rounds) = (None, false, rounds + 1);
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(listed, 0, "of {rounds}");
+    }
+
     /// A `mcp --no-register` server that has hung up before the daemon reads what it said.
     #[test]
     fn a_no_register_server_that_has_gone_leaves_nothing_behind() {

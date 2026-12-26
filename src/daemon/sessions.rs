@@ -790,8 +790,10 @@ impl Daemon {
     /// A session that the MCP server on `conn` found without registering it (`Attach`, Antigravity's conversation, one
     /// of its agent's process): unlisted or listed from now on as that server says, like one it registers.
     pub(super) fn mark_found(&self, conn: u64, key: Option<&str>) -> Result<()> {
-        let mut g = self.inner.lock().unwrap();
-        let g = &mut *g;
+        self.mark_in(&mut self.inner.lock().unwrap(), conn, key)
+    }
+
+    fn mark_in(&self, g: &mut Inner, conn: u64, key: Option<&str>) -> Result<()> {
         // Gone already (as in `register`): its flag went with it.
         if conn <= g.next_conn && !g.conns.contains_key(&conn) {
             return Ok(());
@@ -809,10 +811,10 @@ impl Daemon {
     }
 
     /// As [`Self::mark_found`], for what `Attach` found: its agent's only busy session, as the client named none, so it
-    /// may be another server's. One of another agent process than a `mcp --no-register` server serves stays listed, and
-    /// one a connected `mcp --no-register` server holds (its own, or its agent's process's) stays unlisted.
+    /// may be another server's. One of another agent process than a `mcp --no-register` server serves stays as it was,
+    /// and one a connected `mcp --no-register` server holds (its own, or its agent's process's) stays unlisted.
     pub(super) fn mark_attached(&self, conn: u64, key: Option<&str>) -> Result<()> {
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
         let held = |l: &Live| {
             l.conn.is_some_and(|c| g.unlisted_conns.contains_key(&c))
                 || l.reg.pid.is_some_and(|p| g.unlisted_conns.values().any(|served| *served == Some(p)))
@@ -821,8 +823,7 @@ impl Daemon {
             Some(served) => served.zip(l.reg.pid).is_some_and(|(ours, its)| ours != its),
             None => held(l),
         });
-        drop(g);
-        if others { Ok(()) } else { self.mark_found(conn, key) }
+        if others { Ok(()) } else { self.mark_in(&mut g, conn, key) }
     }
 
     pub(super) fn drop_conn(&self, conn: u64) {
@@ -2045,15 +2046,17 @@ mod tests {
         let told = d.told.lock().unwrap().clone();
         // Kept for Bob's machine, and sent again on each new link to it: nothing says one arrived.
         let kept: Vec<String> = d
-            .answers_for(&bob.public())
+            .answers_for(&bob.public(), 2)
             .into_iter()
             .map(|w| match w {
                 crate::net::Wire::Ack { id, state, .. } => format!("{id} {state}"),
                 _ => panic!("not an ack"),
             })
             .collect();
-        assert_eq!(kept, [format!("{} released", keep.id), format!("{} turned_down", drop.id)]);
-        assert_eq!(d.answers_for(&bob.public()).len(), 2);
+        // The newest first, and those when not all may go.
+        assert_eq!(kept, [format!("{} turned_down", drop.id), format!("{} released", keep.id)]);
+        let newest = d.answers_for(&bob.public(), 1);
+        assert!(matches!(&newest[..], [crate::net::Wire::Ack { id, .. }] if *id == drop.id));
         let bob = bob.public().to_string();
         assert_eq!(told, [(bob.clone(), keep.id, "released".to_string()), (bob, drop.id, "turned_down".to_string())]);
     }
@@ -2103,6 +2106,19 @@ mod tests {
         d.acked(&bob.public(), &taken.id, "held", "", None, true);
         d.acked(&carol.public(), &kept, "held", "", None, true);
         assert_eq!([stage(&d, &taken.id), stage(&d, &kept)], ["accepted", "accepted"]);
+        // The second answer, with the first lost or still to come, counts as both: the message leaves the outbox.
+        for (answer, came_of_it) in [("released", "accepted"), ("turned_down", "rejected")] {
+            let m =
+                Message { from: d.addr("api"), to: "bob/web".into(), sent_at: util::now_ms(), ..from_bob(&d, "api") };
+            d.inner.lock().unwrap().store.record_sent("codex:1", &m, "bob/web", "queued").unwrap();
+            d.inner.lock().unwrap().store.outbox_add(&bob.public().to_string(), &m, Some("codex:1")).unwrap();
+            d.acked(&carol.public(), &m.id, answer, "", None, false);
+            assert_eq!((stage(&d, &m.id), d.outbox_for(&bob.public()).len()), ("queued".into(), 1));
+            d.acked(&bob.public(), &m.id, answer, "", None, false);
+            assert_eq!((stage(&d, &m.id), d.outbox_for(&bob.public()).len()), (came_of_it.into(), 0));
+            d.acked(&bob.public(), &m.id, "held", "", None, false);
+            assert_eq!(stage(&d, &m.id), came_of_it);
+        }
     }
 
     /// Alex's daemon, with Bob's machine in the team and mail from teammates held when `hold`.

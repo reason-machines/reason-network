@@ -267,8 +267,10 @@ machine on ALPN `tincan/1`, length-prefixed JSON frames. The receiver persists, 
 `stored | delivered | held | refused`; later receipts (`delivered`, `read`) flow back. A held message gets a second
 ack once its person settles it (`released`, `turned_down`), so its sender's `message_status` moves from `held` to
 `accepted` or `rejected`; an engine from before that finds it out of its outbox, and ignores it. The second ack goes
-at once and again on each new link to the sender's machine, for as long as a receipt is kept (a week): nothing says it
-arrived, and a repeat changes nothing. Only the machine a message went to sets `held`, as it takes the message out of
+at once and again on each new link to the sender's machine (the newest 256), for as long as a receipt is kept (a week):
+nothing says it arrived, and a repeat changes nothing. If more than that went unheard, the older ones aren't sent
+again, and their receipts stay at `held`. One that finds the message still in the outbox counts as the first ack too,
+and takes it out of there. Only the machine a message went to sets `held`, as it takes the message out of
 the outbox; only a machine of the person it went to moves it on, and only from `held`. The sender keeps an
 outbox and retries when the target machine comes back. A message's text is at most 64 KB; the receiver holds a
 teammate's message to that as well (and its files to theirs, below): one past it is refused, not retried, and none of it
@@ -351,12 +353,12 @@ which an older daemon refuses), with its agent's process once it knows it. A ses
 finds, and one that process's hooks or Claude Code's registry make known while it is connected, carries the mark, kept
 with the remembered session, so it holds when its hooks bring it back, until a server without the flag registers or
 finds it. A client that names no session gets its agent's only busy one, which may be another server's: a server with
-the flag then leaves another agent process's session listed, and one without it leaves unlisted what a connected
-`--no-register` server holds. An unlisted session is left out of `who` (live or offline), of group sends, and of the
-sessions presence carries; presence names it among `known` and `kept`, as it does an offline session, so teammates'
-replies still resolve and the person's other machines don't give its name away. Sending, replies, `check_inbox`,
-`ask_user`, folders that are
-off and the repository on its messages are as for any session.
+the flag then leaves another agent process's session as it was, and one without it leaves unlisted what a connected
+`--no-register` server holds (checked and marked in one step, so one that registers it meanwhile isn't overruled).
+An unlisted session is left out of `who` (live or offline), of group sends, and of the sessions presence carries;
+presence names it among `known` and `kept`, as it does an offline session, so teammates' replies still resolve and the
+person's other machines don't give its name away. Sending, replies, `check_inbox`, `ask_user`, folders that are off and
+the repository on its messages are as for any session.
 
 A conversation keeps its name across a resume as long as its agent keeps the id (Claude Code does unless told to fork
 the session; `/clear` starts a new one).

@@ -1229,24 +1229,24 @@ impl Daemon {
     /// was sent to. Whether its sender `seen` that answer decides whether a refusal gets a notice (see
     /// `Store::outbox_done`), which passes `note` on.
     pub fn acked(&self, peer: &EndpointId, id: &str, state: &str, note: &str, to: Option<String>, seen: bool) {
-        // A second answer, once the person there settled a message it held: long out of the outbox.
-        if matches!(state, RELEASED | TURNED_DOWN) {
-            let person = self.team_state().and_then(|t| t.member(peer).map(|m| m.person.clone()));
-            let stage = if state == RELEASED { "accepted" } else { "rejected" };
-            if let Some(person) = person {
-                let _ = self.inner.lock().unwrap().store.settled_there(id, &person, stage);
-            }
-            return;
-        }
         // Only once it was taken: a "retry" may go elsewhere next time, or nowhere.
         if let Some(to) = to.filter(|_| state != "refused" && state != "retry") {
             self.readdressed(peer, id, &to);
         }
         // "retry": the other side is busy; keep it in the outbox for the next flush.
         // Taken, but not for its session yet (`held`): a second answer says what the person there made of it. Only
-        // from the machine it went to, as it leaves the outbox for that machine.
-        if state != "retry" && self.outbox_done(peer, id, state != "refused", seen, note) && state == "held" {
+        // from the machine it went to, as it leaves the outbox for that machine. A second answer that finds it there
+        // still (the first was lost, or comes after it) counts as the first too.
+        let settled = matches!(state, RELEASED | TURNED_DOWN);
+        if state != "retry"
+            && self.outbox_done(peer, id, state != "refused", seen, note)
+            && (settled || state == "held")
+        {
             let _ = self.inner.lock().unwrap().store.held_there(id);
+        }
+        if settled && let Some(person) = self.team_state().and_then(|t| t.member(peer).map(|m| m.person.clone())) {
+            let stage = if state == RELEASED { "accepted" } else { "rejected" };
+            let _ = self.inner.lock().unwrap().store.settled_there(id, &person, stage);
         }
     }
 
@@ -1443,9 +1443,9 @@ impl Daemon {
         }
     }
 
-    /// The answers for held messages kept for machine `peer`, as `Ack`s to send it on a new link.
-    pub fn answers_for(&self, peer: &EndpointId) -> Vec<crate::net::Wire> {
-        let kept = self.inner.lock().unwrap().store.answers_for(&peer.to_string()).unwrap_or_default();
+    /// The answers for held messages kept for machine `peer`, as `Ack`s to send it on a new link: the newest `limit`.
+    pub fn answers_for(&self, peer: &EndpointId, limit: usize) -> Vec<crate::net::Wire> {
+        let kept = self.inner.lock().unwrap().store.answers_for(&peer.to_string(), limit).unwrap_or_default();
         kept.into_iter().map(|(id, state)| crate::net::Wire::Ack { id, state, note: String::new(), to: None }).collect()
     }
 
@@ -3745,9 +3745,9 @@ mod resend_tests {
     }
 
     /// One message its machine resends while this one's database is failing: each "retry" is the same message, not a
-    /// new agent-to-agent message, so it must never end up refused as a loop.
+    /// new agent-to-agent message, so it must never end up refused.
     #[test]
-    fn resending_one_message_while_the_store_fails_is_never_refused_as_a_loop() {
+    fn resending_one_message_while_the_store_fails_is_never_refused() {
         let (d, db, home, bob, to) = setup();
         let m = msg("bob/web", &to, Vec::new());
         // Writes fail, reads work: a full disk (SQLITE_FULL).
