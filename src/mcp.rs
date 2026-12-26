@@ -214,7 +214,7 @@ impl ReasonNetworkMcp {
             .call::<Value>(Request::DeliveryStatus { from: key.clone(), ids: a.ids })
             .await
             .map(|v| v.to_string());
-        Ok(self.finish(&key, result, true).await)
+        Ok(self.finish(&key, result, Some(&ctx)).await)
     }
     #[tool(
         description = "List your team's live agent sessions: who, which machine and agent, repo@branch, busy/idle, \
@@ -232,7 +232,7 @@ impl ReasonNetworkMcp {
         };
         let req = Request::Who { me: Some(key.clone()), filter: a.filter, all: a.all.unwrap_or(false) };
         let res = self.link.call::<Directory>(req).await.map(|d| render::directory_for_agent(&d));
-        Ok(self.finish(&key, res, true).await)
+        Ok(self.finish(&key, res, Some(&ctx)).await)
     }
 
     #[tool(
@@ -265,7 +265,7 @@ impl ReasonNetworkMcp {
         };
         // Notes are teammates' machines' words.
         let res = self.link.call::<SendResult>(req).await.map(|r| render::defang(&render::send_result(&r)));
-        Ok(self.finish(&key, res, true).await)
+        Ok(self.finish(&key, res, Some(&ctx)).await)
     }
 
     #[tool(description = "Ask your own user, with a pop-up on their screen, and wait for their answer: a \
@@ -295,7 +295,7 @@ impl ReasonNetworkMcp {
             }
         };
         // It can quote what the teammate's machine said when the answer was sent.
-        Ok(self.finish(&key, got.map(|t| render::defang(&t)), true).await)
+        Ok(self.finish(&key, got.map(|t| render::defang(&t)), Some(&ctx)).await)
     }
 
     #[tool(
@@ -332,7 +332,7 @@ impl ReasonNetworkMcp {
             }
             Err(e) => Err(e),
         };
-        Ok(self.finish(&key, res, false).await)
+        Ok(self.finish(&key, res, None).await)
     }
 }
 
@@ -489,16 +489,21 @@ impl ReasonNetworkMcp {
 
     /// Tool result text, plus a note about unread mail so pull-only agents notice it, and how to join a team on a
     /// machine that isn't in one.
-    async fn finish(&self, key: &str, res: Result<String>, notice: bool) -> CallToolResult {
+    async fn finish(
+        &self,
+        key: &str,
+        res: Result<String>,
+        notice: Option<&RequestContext<RoleServer>>,
+    ) -> CallToolResult {
         let join = match self.link.call::<TeamInfo>(Request::Team).await {
             Err(e) if e.to_string().contains("not in a team") => Some(join_hint()),
             _ => None,
         };
         match res {
             Ok(mut text) => {
-                if notice
+                if let Some(ctx) = notice
                     && let Ok(u) = self.link.call::<Unread>(Request::Unread { key: key.to_string() }).await
-                    && let Some(n) = render::unread_notice(&u)
+                    && let Some(n) = render::unread_notice(&u, !self.pushed(self.agent(&ctx.peer, Some(&ctx.meta))))
                 {
                     text.push_str("\n\n");
                     text.push_str(&n);
