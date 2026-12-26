@@ -60,8 +60,8 @@ struct Asked {
 }
 
 /// Whether an answer sent to the one session that asked went: a send that comes back can still be refused, here (a
-/// reply past the loop limit) or by the asker's machine (that session is gone, or its person takes nothing from this
-/// one), with a note that says why.
+/// reply past the loop limit, or an image the asker's engine can't take) or by the asker's machine (that session is
+/// gone, or its person takes nothing from this one), with a note that says why.
 fn went(sent: SendResult) -> Result<()> {
     match sent.recipients.into_iter().find(|r| r.state == "refused") {
         Some(r) => Err(anyhow!("{}", r.note.trim_end_matches('.'))),
@@ -983,7 +983,7 @@ mod tests {
         assert_eq!(said, format!(" (Sent to {asker}, signed.)"));
         let unread = d.inner.lock().unwrap().store.unread(&asker).unwrap();
         assert!(unread.last().is_some_and(|m| m.approval.is_some() && m.body.starts_with("alex approved.")));
-        // A reply typed in the pop-up is counted (it is signed as no approval): refused, and it says so, in one sentence.
+        // A reply typed in the pop-up is counted (it is signed as no approval): refused, and says so in one sentence.
         let said = d.send_reply("codex:1", &asked.message, "not yet", None).await;
         let loop_note = super::super::mail::LOOP_NOTE.trim_end_matches('.');
         assert_eq!(said, format!(" (Couldn't send it to {asker}: {loop_note}.)"));
