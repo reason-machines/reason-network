@@ -156,6 +156,14 @@ impl TeamState {
         self.link.as_ref().map(|l| l.body.secret.as_str())
     }
 
+    /// Whether the team link still lets someone in: `redeem` refuses it once it has expired or the machine that
+    /// made it has left the team.
+    pub fn link_usable(&self) -> bool {
+        self.link_secret()
+            .and_then(|s| self.invites.get(&hash(s)))
+            .is_some_and(|i| self.is_active(&i.by) && i.body.expires > util::now_ms())
+    }
+
     /// Replaces the team link: the old one stops working.
     pub fn new_link(&mut self, key: &SecretKey) {
         let now = util::now_ms();
@@ -818,6 +826,7 @@ mod tests {
             request: "please rename billing".into(),
             note: "ok".into(),
             at: 1,
+            images: None,
         };
         let signed = Signed::new(approval, &k, "acme", "approval");
         assert!(signed.verify("acme", "approval"));
@@ -828,6 +837,9 @@ mod tests {
             |a: &mut crate::proto::Approval| a.asker = "mallory/api".into(),
             |a: &mut crate::proto::Approval| a.approved = false,
             |a: &mut crate::proto::Approval| a.request = "drop the table".into(),
+            |a: &mut crate::proto::Approval| {
+                a.images = Some(crate::proto::SeenImages { sent: 1, shown: vec!["0".repeat(64)] })
+            },
         ] {
             let mut forged = signed.clone();
             change(&mut forged.body);
@@ -836,6 +848,8 @@ mod tests {
         let mut wrong = signed.clone();
         wrong.by = key().public();
         assert!(!wrong.verify("acme", "approval"));
+        // Without images it is signed as before there were any, so an older engine still verifies it.
+        assert!(!serde_json::to_string(&signed).unwrap().contains("images"));
     }
 
     fn random_secret() -> String {

@@ -1,12 +1,14 @@
 //! Keeps a standalone install up to date: every few hours the daemon looks for a newer release and, if there is one,
-//! installs it over its own binary (with the install.sh, or install.ps1 on Windows, it shipped with, which checks the
-//! archive's checksum before running it) and restarts on it.
-//! Off with `auto_update = false`; never for builds run from a source tree, nor for the build the Reason CLI pins
-//! (in `~/.reason/bin`), which updates with the CLI.
+//! installs it over its own binary using the bundled installer (`install.sh` or `install.ps1` on Windows), then
+//! restarts. The installer verifies the release archive's checksum before running the new binary.
+//! Off with `auto_update = false`. A folder set by `REASON_NETWORK_HOME` (or `TINCAN_HOME`) also needs a `config.toml`
+//! or team membership. Never for builds run from a source tree, nor for the build the Reason CLI pins (in
+//! `~/.reason/bin`), which updates with the CLI.
 
 use super::{Daemon, log};
+use crate::paths;
 use anyhow::{Result, bail};
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 
@@ -29,8 +31,21 @@ impl Daemon {
 }
 
 /// Whether this binary may replace itself.
-pub(super) fn allowed(enabled: bool) -> bool {
-    enabled && !crate::util::from_source() && !crate::managed() && crate::paths::env_var_os("NO_UPDATE").is_none()
+pub(super) fn allowed(enabled: bool, in_team: bool) -> bool {
+    let enabled =
+        enabled && !crate::util::from_source() && !crate::managed() && paths::env_var_os("NO_UPDATE").is_none();
+    let default_home = paths::env_var_os("HOME").is_none();
+    let wanted = wanted(enabled, default_home, in_team, &paths::config());
+    if enabled && !wanted {
+        log("skipping auto-update for folder set by REASON_NETWORK_HOME or TINCAN_HOME (no config.toml and no team)");
+    }
+    wanted
+}
+
+/// Non-interactive setup can leave the default folder without a `config.toml`. An override set by
+/// `REASON_NETWORK_HOME` (or `TINCAN_HOME`) needs a config or team membership to replace the shared binary.
+fn wanted(enabled: bool, default_home: bool, in_team: bool, config: &Path) -> bool {
+    enabled && (default_home || in_team || config.exists())
 }
 
 /// Installs the latest release if it is newer than this one; returns its version.
@@ -127,5 +142,25 @@ mod tests {
         assert!(super::newer("1.0.0", "0.99.99"));
         assert!(!super::newer("0.6.3", "0.6.3"));
         assert!(!super::newer("0.6.2", "0.6.10"));
+    }
+
+    #[test]
+    fn only_a_set_up_folder_updates() {
+        let home = std::env::temp_dir().join(format!("reason-network-update-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&home).unwrap();
+        let config = home.join("config.toml");
+        // Non-interactive setup can leave the default folder without a config or a team.
+        assert!(super::wanted(true, true, false, &config));
+        assert!(!super::wanted(false, true, false, &config));
+        // An override with neither skips updates (#171).
+        assert!(!super::wanted(true, false, false, &config));
+        // A restored team folder can still update without its config.
+        assert!(super::wanted(true, false, true, &config));
+        assert!(!super::wanted(false, false, true, &config));
+        // Set up, with `auto_update` at its default.
+        std::fs::write(&config, "").unwrap();
+        assert!(super::wanted(true, false, false, &config));
+        assert!(!super::wanted(false, false, false, &config));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }
