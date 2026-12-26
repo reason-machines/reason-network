@@ -377,6 +377,8 @@ impl Store {
             ("former", "TEXT"),
             // Its hooks have told it the name it goes by now, in place of `former`.
             ("told_renamed", "INTEGER NOT NULL DEFAULT 0"),
+            // In no directory (`mcp --no-register`): see `set_unlisted`.
+            ("unlisted", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name=?1")?.exists([column])? {
                 db.execute(&format!("ALTER TABLE sessions ADD COLUMN {column} {definition}"), [])?;
@@ -967,7 +969,8 @@ impl Store {
                  native_dirs = CASE WHEN key = ?2 THEN native_dirs ELSE '[]' END,
                  codex_home = CASE WHEN key = ?2 THEN codex_home ELSE NULL END,
                  former = CASE WHEN key = ?2 THEN former ELSE NULL END,
-                 told_renamed = CASE WHEN key = ?2 THEN told_renamed ELSE 0 END"
+                 told_renamed = CASE WHEN key = ?2 THEN told_renamed ELSE 0 END,
+                 unlisted = CASE WHEN key = ?2 THEN unlisted ELSE 0 END"
             ),
             params![
                 s.name,
@@ -1088,6 +1091,20 @@ impl Store {
             params![name, key],
         )?;
         Ok(())
+    }
+
+    /// Whether a remembered session is in no directory (`mcp --no-register`): its mark, kept with it, so it stays
+    /// out while it is offline and when its hooks bring it back.
+    pub fn set_unlisted(&self, key: &str, unlisted: bool) -> Result<()> {
+        self.db.execute("UPDATE sessions SET unlisted = ?2 WHERE key = ?1", params![key, unlisted])?;
+        Ok(())
+    }
+
+    /// The keys of the remembered sessions that are in no directory (see `set_unlisted`).
+    pub fn unlisted(&self) -> Result<HashSet<String>> {
+        let mut st = self.db.prepare_cached("SELECT key FROM sessions WHERE unlisted = 1")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Each remembered session's former default name (see `set_former`), by its name now.

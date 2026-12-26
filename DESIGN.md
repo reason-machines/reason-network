@@ -338,6 +338,19 @@ The key is `<agent>:<id>`, and it is what a name is kept for (above). Where each
 | `listen --as <name>`, `terminal` | the name | `cli:<name>` |
 | DeepSeek Harness, ZCode, other MCP clients | none | `proc:<pid>` (`REASON_NETWORK_SESSION`, when set, gives one) |
 
+`mcp --no-register` (`REASON_NETWORK_NO_REGISTER`) changes none of this: the session gets the key, name and mailbox it
+would have, and is marked unlisted. The server says so on its connection before it registers anything (`Unlisted`,
+which an older daemon refuses), with its agent's process once it knows it. A session that connection registers or
+finds, and one that process's hooks or Claude Code's registry make known while it is connected, carries the mark, kept
+with the remembered session, so it holds when its hooks bring it back, until a server without the flag registers or
+finds it. A client that names no session gets its agent's only busy one, which may be another server's: a server with
+the flag then leaves another agent process's session listed, and one without it leaves unlisted what a connected
+`--no-register` server holds. An unlisted session is left out of `who` (live or offline), of group sends, and of the
+sessions presence carries; presence names it among `known` and `kept`, as it does an offline session, so teammates'
+replies still resolve and the person's other machines don't give its name away. Sending, replies, `check_inbox`,
+`ask_user`, folders that are
+off and the repository on its messages are as for any session.
+
 A conversation keeps its name across a resume as long as its agent keeps the id (Claude Code does unless told to fork
 the session; `/clear` starts a new one).
 

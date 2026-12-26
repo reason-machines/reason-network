@@ -79,20 +79,42 @@ pub struct Link {
     next_id: AtomicU64,
     /// Start the daemon when it isn't running.
     start: bool,
+    /// `mcp --no-register`: says so to each daemon it connects to, before it registers anything, with the agent
+    /// process it serves once that is known (see [`Request::Unlisted`]). `None` for every other client.
+    unlisted: Option<Mutex<Option<u32>>>,
 }
 
 impl Link {
     pub fn new(events: Option<mpsc::UnboundedSender<Event>>) -> Arc<Self> {
-        Self::with(events, true)
+        Self::with(events, true, false)
     }
 
     /// A one-shot client that never starts the daemon: it fails while none is running.
     pub fn existing() -> Arc<Self> {
-        Self::with(None, false)
+        Self::with(None, false, false)
     }
 
-    fn with(events: Option<mpsc::UnboundedSender<Event>>, start: bool) -> Arc<Self> {
-        Arc::new(Link { conn: Default::default(), regs: Default::default(), events, next_id: AtomicU64::new(1), start })
+    /// For `mcp --no-register`: the sessions it registers are unlisted (see [`Request::Unlisted`]).
+    pub fn unlisted(events: mpsc::UnboundedSender<Event>) -> Arc<Self> {
+        Self::with(Some(events), true, true)
+    }
+
+    fn with(events: Option<mpsc::UnboundedSender<Event>>, start: bool, unlisted: bool) -> Arc<Self> {
+        let (conn, regs, next_id) = (Default::default(), Default::default(), AtomicU64::new(1));
+        Arc::new(Link { conn, regs, events, next_id, start, unlisted: unlisted.then(Default::default) })
+    }
+
+    /// Whether this is `mcp --no-register`'s link.
+    pub fn unlists(&self) -> bool {
+        self.unlisted.is_some()
+    }
+
+    /// `mcp --no-register`: the agent process it serves, said to the daemon now and to each one it reconnects to.
+    pub async fn unlist_process(self: &Arc<Self>, pid: u32) {
+        let Some(served) = &self.unlisted else { return };
+        if served.lock().unwrap().replace(pid) != Some(pid) {
+            let _ = self.call::<Value>(Request::Unlisted { pid: Some(pid) }).await;
+        }
     }
 
     /// A link whose daemon is the test: the lines sent to it, and a way to answer them.
@@ -172,7 +194,7 @@ impl Link {
         {
             return Ok(c.clone());
         }
-        let c = self.spawn_io(connect_or_start(self.start).await?);
+        let c = self.open(connect_or_start(self.start).await?).await?;
         let regs: Vec<SessionReg> = self.regs.lock().unwrap().values().cloned().collect();
         for reg in regs {
             if let Err(e) = self.raw(&c, &Request::Register { session: reg.clone() }).await {
@@ -187,7 +209,26 @@ impl Link {
         Ok(c)
     }
 
-    fn spawn_io(self: &Arc<Self>, stream: ipc::Stream) -> Conn {
+    /// A connection over `stream`. With `mcp --no-register`, one that has said so first, so nothing is registered with
+    /// a daemon that would list it: one from before the flag refuses this, and the connection is closed again (each
+    /// later call tries anew, and must not leave one more open).
+    async fn open(self: &Arc<Self>, stream: ipc::Stream) -> Result<Conn> {
+        let (c, reader) = self.spawn_io(stream);
+        let unlisted = self.unlisted.as_ref().map(|served| *served.lock().unwrap());
+        if let Some(pid) = unlisted
+            && let Err(e) = self.raw(&c, &Request::Unlisted { pid }).await
+        {
+            reader.abort();
+            if e.to_string().starts_with("bad request") {
+                bail!("the network daemon running is older than `mcp --no-register`: update it and start this again");
+            }
+            return Err(e);
+        }
+        Ok(c)
+    }
+
+    /// The connection, and the task that reads it: aborted, it hangs up.
+    fn spawn_io(self: &Arc<Self>, stream: ipc::Stream) -> (Conn, tokio::task::AbortHandle) {
         let (rd, mut wr) = tokio::io::split(stream);
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let conn = Conn {
@@ -207,7 +248,7 @@ impl Link {
         let (reader, alive, events, link) =
             (conn.clone(), conn.alive.clone(), self.events.clone(), Arc::downgrade(self));
         let pending = conn.pending.clone();
-        tokio::spawn(async move {
+        let reading = tokio::spawn(async move {
             let mut lines = BufReader::new(rd).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 reader.dispatch(&line, events.as_ref());
@@ -218,7 +259,7 @@ impl Link {
                 tokio::spawn(reconnect(link));
             }
         });
-        conn
+        (conn, reading.abort_handle())
     }
 }
 
@@ -407,6 +448,29 @@ mod tests {
         let id = serde_json::from_str::<Value>(&line).unwrap()["id"].as_u64().unwrap();
         conn.dispatch(&serde_json::to_string(&Reply::ok(id, serde_json::json!(7))).unwrap(), None);
         assert_eq!(call.await.unwrap().unwrap(), serde_json::json!(7));
+    }
+
+    /// What 0.12.18 does with `mcp --no-register`: it can't read `Unlisted`. Each call of the server then connects
+    /// again, so the connection it was refused on must not stay open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connection_an_older_daemon_refuses_no_register_on_is_closed() {
+        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        let daemon = tokio::spawn(async move {
+            let (rd, mut wr) = tokio::io::split(theirs);
+            let mut lines = BufReader::new(rd).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let id = serde_json::from_str::<Value>(&line).unwrap()["id"].as_u64().unwrap();
+            let no = format!("{{\"id\":{id},\"ok\":false,\"error\":\"bad request: unknown variant `unlisted`\"}}\n");
+            wr.write_all(no.as_bytes()).await.unwrap();
+            // The client's end hanging up.
+            lines.next_line().await
+        });
+        let (events, _pushed) = mpsc::unbounded_channel();
+        let Err(e) = Link::unlisted(events).open(ours).await else { panic!("an older daemon took it") };
+        assert!(e.to_string().contains("older than `mcp --no-register`"), "{e}");
+        let closed = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+        assert!(matches!(closed, Ok(Ok(Ok(None)))), "left open: {closed:?}");
     }
 
     #[test]

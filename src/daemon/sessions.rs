@@ -102,6 +102,16 @@ impl Daemon {
             bail!("the connection that registered this session has closed");
         }
         let key = reg.key.clone();
+        // In no directory (see `Live::unlisted`), as its MCP server says: with `--no-register` or without. With no
+        // server saying (its hooks, a scan, or Antigravity's sidecar, which is not its server), as it was last, or
+        // as the `--no-register` server of its agent's process says.
+        let unlisted = match conn {
+            Some(c) if reg.agent != "antigravity" => g.unlisted_conns.contains_key(&c),
+            _ => {
+                reg.pid.is_some_and(|p| g.unlisted_conns.values().any(|served| *served == Some(p)))
+                    || g.store.unlisted()?.contains(&key)
+            }
+        };
         if reg.agent == "antigravity" && conn.is_some() && reg.tier == Tier::Push {
             let allowed =
                 g.store.native_app_roots(&key)?.is_some_and(|roots| roots.iter().all(|root| !self.cfg.off_in(root)));
@@ -147,6 +157,10 @@ impl Daemon {
                 l.conn = conn;
                 l.attached = true;
                 l.mcp_push = reg.tier == Tier::Push;
+            }
+            if l.unlisted != unlisted {
+                l.unlisted = unlisted;
+                self.presence_changed();
             }
             // A hosted assistant the relay carries stays `pull`, whatever tier it is registered with again.
             if !l.relayed() {
@@ -215,12 +229,14 @@ impl Daemon {
                     introduced: false,
                     told_renamed: former.as_ref().is_some_and(|(_, told)| *told),
                     former: former.map(|(f, _)| f),
+                    unlisted,
                 },
             );
             self.presence_changed();
         }
         let l = &g.live[&key];
         g.store.upsert_session(&remembered(l, now), &self.person)?;
+        g.store.set_unlisted(&key, l.unlisted)?;
         let name = l.name.clone();
         let address = self.addr(&name);
         let pending: Vec<Message> = g.pending(&address)?;
@@ -755,10 +771,65 @@ impl Daemon {
         }
     }
 
+    /// `conn` is a `mcp --no-register` server's (see [`Request::Unlisted`]), serving agent process `pid` if it says:
+    /// the sessions it registers from now on are unlisted, and so are that process's, those here already too.
+    pub(super) fn unlist(&self, conn: u64, pid: Option<u32>) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        // Gone already (as in `register`): nothing would ever take it out again.
+        if conn <= g.next_conn && !g.conns.contains_key(&conn) {
+            return Ok(());
+        }
+        let served = g.unlisted_conns.entry(conn).or_default();
+        *served = pid.or(*served);
+        let theirs = |l: &Live| pid.is_some() && l.reg.pid == pid && l.conn.is_none();
+        let keys: Vec<String> = g.live.iter().filter(|(_, l)| theirs(l)).map(|(k, _)| k.clone()).collect();
+        drop(g);
+        keys.iter().try_for_each(|key| self.mark_found(conn, Some(key)))
+    }
+
+    /// A session that the MCP server on `conn` found without registering it (`Attach`, Antigravity's conversation, one
+    /// of its agent's process): unlisted or listed from now on as that server says, like one it registers.
+    pub(super) fn mark_found(&self, conn: u64, key: Option<&str>) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let g = &mut *g;
+        // Gone already (as in `register`): its flag went with it.
+        if conn <= g.next_conn && !g.conns.contains_key(&conn) {
+            return Ok(());
+        }
+        let unlisted = g.unlisted_conns.contains_key(&conn);
+        if let Some(key) = key
+            && let Some(l) = g.live.get_mut(key)
+            && l.unlisted != unlisted
+        {
+            l.unlisted = unlisted;
+            g.store.set_unlisted(key, unlisted)?;
+            self.presence_changed();
+        }
+        Ok(())
+    }
+
+    /// As [`Self::mark_found`], for what `Attach` found: its agent's only busy session, as the client named none, so it
+    /// may be another server's. One of another agent process than a `mcp --no-register` server serves stays listed, and
+    /// one a connected `mcp --no-register` server holds (its own, or its agent's process's) stays unlisted.
+    pub(super) fn mark_attached(&self, conn: u64, key: Option<&str>) -> Result<()> {
+        let g = self.inner.lock().unwrap();
+        let held = |l: &Live| {
+            l.conn.is_some_and(|c| g.unlisted_conns.contains_key(&c))
+                || l.reg.pid.is_some_and(|p| g.unlisted_conns.values().any(|served| *served == Some(p)))
+        };
+        let others = key.and_then(|key| g.live.get(key)).is_some_and(|l| match g.unlisted_conns.get(&conn) {
+            Some(served) => served.zip(l.reg.pid).is_some_and(|(ours, its)| ours != its),
+            None => held(l),
+        });
+        drop(g);
+        if others { Ok(()) } else { self.mark_found(conn, key) }
+    }
+
     pub(super) fn drop_conn(&self, conn: u64) {
         let now = util::now_ms();
         let mut g = self.inner.lock().unwrap();
         g.conns.remove(&conn);
+        g.unlisted_conns.remove(&conn);
         if g.antigravity_conn == Some(conn) {
             g.antigravity_conn = None;
         }
