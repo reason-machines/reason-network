@@ -671,6 +671,20 @@ check("…and one she turns down says rejected", stage("alex", turned) == "rejec
 n = int(re.search(r"Delivered (\d+)", approved).group(1))
 check("…and counted as received now", n >= 1 and counts("alice")[1] == totals["alice"][1] + n, (approved, totals, counts("alice")))
 check("…with its files saved now", [os.path.basename(p) for p in saved(message_with(out, "held message"), "alice")] == ["notes.md"], out)
+# Settled while the sender's machine is off: it hears once it is back.
+sent = cli("alex", "send", "alice/work-codex", "held, approved while alex is off")
+away = re.search(r"message id (\w+)", sent).group(1)
+before = stage("alex", away)
+cli("alex", "stop")
+cli("alice", "approve", away)
+cli("alex", "team")  # starts it again
+for _ in range(40):
+    if stage("alex", away) != "held":
+        break
+    time.sleep(0.5)
+after = stage("alex", away)
+check("a sender whose machine was off hears what came of its held message", (before, after) == ("held", "accepted"), (before, after))
+codex.tool("check_inbox", {}, meta)
 # Refused: nothing of it is kept.
 text = open(cfg).read()
 open(cfg, "w").write(text.replace('alex = "hold"', 'alex = "refuse"'))
