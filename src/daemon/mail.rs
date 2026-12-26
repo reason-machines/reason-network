@@ -20,6 +20,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
 use std::{
     collections::HashMap,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -29,9 +30,15 @@ use ulid::Ulid;
 const MAX_BODY: usize = 64 * 1024;
 /// Messages per minute accepted from one teammate's machine; more are deferred, not dropped.
 const RATE_LIMIT: usize = 60;
-/// Agent-to-agent messages allowed between one pair in `LOOP_WINDOW`; past that it is probably a loop.
-const LOOP_LIMIT: usize = 12;
+/// From this many messages from one agent session to another in `LOOP_WINDOW` on, each send tells the sender so. It goes
+/// out all the same: work can need that many.
+const BURST_NOTICE: usize = 12;
+/// More than this in `LOOP_WINDOW` is no work any more but a loop, and refused.
+const LOOP_LIMIT: usize = 100;
 const LOOP_WINDOW: Duration = Duration::from_secs(600);
+/// What a machine answers, a second time, for a held message once its person settles it (see `Daemon::answer_held`).
+pub(crate) const RELEASED: &str = "released";
+pub(crate) const TURNED_DOWN: &str = "turned_down";
 /// A push or hook not confirmed within this long is shown through the inbox and hooks again.
 const IN_FLIGHT_TTL: Duration = Duration::from_secs(90);
 /// How often a Codex session's rollout is checked while mail waits for a hook of its turn.
@@ -73,23 +80,37 @@ impl Inner {
         Some((thread.to_string(), self.store.codex_home(&r.key).ok().flatten()))
     }
 
-    /// Records an agent-to-agent message; false if this pair has been talking suspiciously much.
-    fn loop_ok(&mut self, from: &str, to: &str) -> bool {
+    /// Counts an agent-to-agent message this machine sends. Returns how many the pair is at in `LOOP_WINDOW` with it, or
+    /// `None` (and it isn't counted) past `LOOP_LIMIT`. Not where a teammate's machine takes one: what waited here while
+    /// that was offline gets there all at once.
+    fn count_pair(&mut self, from: &str, to: &str, now: Instant) -> Option<usize> {
         // A person typing in a terminal (`<person>/terminal`) isn't an agent loop (as before, when such messages came
         // from the person).
         if from.ends_with("/terminal") {
-            return true;
+            return Some(0);
         }
         let q = self.pairs.entry((from.to_string(), to.to_string())).or_default();
-        while q.front().is_some_and(|t| t.elapsed() > LOOP_WINDOW) {
+        while q.front().is_some_and(|t| now.duration_since(*t) > LOOP_WINDOW) {
             q.pop_front();
         }
         if q.len() >= LOOP_LIMIT {
-            return false;
+            return None;
         }
-        q.push_back(Instant::now());
-        true
+        q.push_back(now);
+        Some(q.len())
     }
+}
+
+/// Tells the sender, in the note of a message that went out, that it is the `count`th to that session in a short time.
+fn add_burst_notice(r: &mut Recipient, count: usize) {
+    if count < BURST_NOTICE || r.state == "refused" {
+        return;
+    }
+    let notice = format!(
+        "You've sent that session {count} messages in the last 10 minutes, which is a lot (the most is {LOOP_LIMIT}). \
+         Put several points in one message, and don't reply only to acknowledge."
+    );
+    r.note = if r.note.is_empty() { notice } else { format!("{}. {notice}", r.note.trim_end_matches('.')) };
 }
 
 /// The command that hands `text` to `program` (`args` end with its message flag). With `codex_home`, it talks to that
@@ -188,8 +209,9 @@ const UPGRADE: &str =
 const THROUGH_REASON: &str = "queued: this agent is connected through Reason and only sees it the next time it calls \
                               check_inbox (or its wake webhook starts it); it hasn't read it yet";
 
-const LOOP_NOTE: &str = "refused: these two agents have exchanged a lot of messages in the last few minutes, which \
-                         looks like a loop. Check with your user before continuing.";
+const LOOP_NOTE: &str = "refused: you've sent that session 100 messages in the last 10 minutes, which looks like a \
+                         loop. If it is one, stop. If not, wait a few minutes and put the rest in one message; no need \
+                         to ask your user.";
 
 /// What a failure of this machine's own store or disk is marked with while it takes a teammate's message: not the
 /// message's fault, so the sender is asked to try again (see [`Daemon::receive_readdressed`]), not told it was refused.
@@ -206,6 +228,15 @@ impl std::fmt::Display for Unavailable {
 fn codex_queue(thread: &str) -> Vec<String> {
     vec!["queue".into(), "--thread".into(), thread.into(), "--message".into()]
 }
+
+/// The same for a thread that is offline: Codex also loads it where its app-server runs, so the mail starts a turn now.
+/// Codex refuses an archived thread, and without a server only queues the message.
+fn codex_queue_offline(thread: &str) -> Vec<String> {
+    vec!["queue".into(), "--thread".into(), thread.into(), RESUME.into(), "--message".into()]
+}
+
+/// The flag of `codex queue` that loads the thread; an older Codex doesn't know it (see [`Daemon::send_with`]).
+const RESUME: &str = "--resume";
 
 /// The note for mail queued for a session that is offline. Its unread mail is deleted at the first cleanup a day after
 /// it was last seen, unless it is one of the person's own mailboxes (`terminal`, `listen --as`), which are kept. Until then it waits for
@@ -316,6 +347,8 @@ impl Daemon {
 
         let mut res = SendResult { ids: Vec::new(), recipients: Vec::new() };
         let mut remote_jobs = Vec::new();
+        // Where each message's result is, and how many its pair is at (see `count_pair`).
+        let mut counts: Vec<(usize, usize)> = Vec::new();
         let mut send_key = None;
         let mut send_nonce = String::new();
         {
@@ -491,10 +524,10 @@ impl Daemon {
                 // Set before the first durable write: any later failure must not authorize a reroute.
                 *may_have_dispatched = true;
                 g.store.record_sent(&exclude, &msg, &shown, "queued")?;
+                let count = g.count_pair(&msg.from, &msg.to, Instant::now());
+                counts.push((res.recipients.len(), count.unwrap_or(0)));
                 let (state, mut note): (String, String) = match t {
-                    _ if !matches!(t, Target::Remote { .. }) && !g.loop_ok(&msg.from, &msg.to) => {
-                        ("refused".into(), LOOP_NOTE.into())
-                    }
+                    _ if count.is_none() => ("refused".into(), LOOP_NOTE.into()),
                     Target::Session { key: Some(key), .. } => {
                         g.store.insert_sent(&mut msg, &exclude)?;
                         self.deliver(&mut g, &key, vec![msg.clone()], wake)
@@ -559,6 +592,10 @@ impl Daemon {
             for (i, name, verdict) in futures_join(sends).await {
                 answered(&mut res.recipients[i], &name, verdict);
             }
+        }
+        // After a teammate's machine answered: its answer replaces the note.
+        for (i, count) in counts {
+            add_burst_notice(&mut res.recipients[i], count);
         }
         if let Some(key) = &send_key {
             self.inner.lock().unwrap().store.finish_send(key, &res)?;
@@ -658,6 +695,17 @@ impl Daemon {
             "queued: delivered within seconds once the session is idle"
         } else if l.reg.agent == "cli" {
             "queued: it gets it the next time it listens"
+        } else if !codex_turn
+            && l.status.as_ref().is_some_and(|(s, _)| s == "idle")
+            && !(l.reg.agent == "antigravity"
+                && g.antigravity_conn.is_some()
+                && matches!(g.store.native_app_roots(&l.reg.key), Ok(Some(_))))
+        {
+            // Its hooks only run inside a turn, and nothing here starts one. "idle" is only the last
+            // hook's word (a Stop that handed over mail, or an agent with no prompt hook, also reads
+            // idle), so the note says "looks". The Antigravity App's sidecar delivers by itself, to the App's
+            // own conversations only: one in its CLI waits for its hooks.
+            "queued: the session looks idle; if it is, it sees this in its next turn, once its user prompts it"
         } else {
             "queued: it sees it at its next tool call or when its turn ends"
         };
@@ -692,10 +740,11 @@ impl Daemon {
                 )
             }
             Channel::ClaudeDirect(sock) => {
+                let at = Instant::now();
                 for id in &ids {
-                    g.in_flight.insert(id.clone(), Instant::now());
+                    g.in_flight.insert(id.clone(), at);
                 }
-                self.post_direct(key.to_string(), sock, ids, text);
+                self.post_direct(key.to_string(), sock, ids, text, at);
                 let note = claude::held_note(claude_session.as_deref())
                     .unwrap_or("delivered into the session: it reads it between tool calls, or wakes up if idle");
                 ("pushed".into(), note.into())
@@ -711,10 +760,10 @@ impl Daemon {
     }
 
     /// Mail for a session here that is offline waits for it, except wake mail for a Codex thread seen within the last
-    /// day: that goes to `codex queue`, which holds it until the thread is resumed and then starts a turn with it. In
-    /// flight meanwhile, so the hooks of that turn don't show it again; if `codex queue` fails, they show it instead,
-    /// and that thread's mail waits for them until its next SessionStart or a `codex queue` that works. Never for a
-    /// thread in a folder that is off.
+    /// day: that goes to `codex queue --resume`, which starts a turn with it, now if a shared app-server can load the
+    /// thread, or else once the thread is resumed. In flight meanwhile, so the hooks of that turn don't show it again; if
+    /// `codex queue` fails, they show it instead, and that thread's mail waits for them until its next SessionStart or a
+    /// `codex queue` that works. Never for a thread in a folder that is off.
     fn deliver_offline(
         self: &Arc<Self>,
         g: &mut Inner,
@@ -737,13 +786,13 @@ impl Daemon {
         for id in batches.iter().flat_map(|(ids, _)| ids) {
             g.in_flight.insert(id.clone(), Instant::now());
         }
-        self.send_with("codex", codex_queue(&thread), codex_home, r.key.clone(), batches);
+        self.send_with("codex", codex_queue_offline(&thread), codex_home, r.key.clone(), batches);
         let seen = util::ago(r.last_seen, now);
         (
             "pushed".into(),
             format!(
-                "queued into the Codex thread, which is offline (last seen {seen} ago): it starts a turn when the \
-                 thread is resumed"
+                "queued into the Codex thread, which is offline (last seen {seen} ago): it starts a turn now if Codex \
+                 can load the thread, or else when the thread is resumed"
             ),
         )
     }
@@ -813,29 +862,67 @@ impl Daemon {
         self.arrived.notify_waiters();
     }
 
-    /// Posts into a Claude Code session's messaging socket; read once it took it.
-    fn post_direct(self: &Arc<Self>, key: String, sock: agent::ClaudeSocket, ids: Vec<String>, text: String) {
+    /// Posts into a Claude Code session's messaging socket, the mail in flight since `at`; read once its transcript
+    /// shows it took it (see `claude::confirm`), and unread again if it never does. Then the session's own server pushes
+    /// it, if it has one by now: it came up while the mail was in flight, and passed it over.
+    fn post_direct(
+        self: &Arc<Self>,
+        key: String,
+        sock: agent::ClaudeSocket,
+        ids: Vec<String>,
+        text: String,
+        at: Instant,
+    ) {
         let this = self.clone();
         tokio::spawn(async move {
-            let res = tokio::task::spawn_blocking(move || agent::post_to_claude(&sock, &text)).await;
+            let (session, path) = (key.clone(), sock.path.clone());
+            let transcripts = move || {
+                let here = |c: &claude::ClaudeSession| c.messaging_socket_path.as_deref().map(Path::new) == Some(&path);
+                claude::transcripts_of(&session, claude::scan().into_iter().find(here).and_then(|c| c.session_id))
+            };
+            let (listed, posted) = (transcripts.clone(), text.clone());
+            let res = tokio::task::spawn_blocking(move || {
+                let before = claude::Pushed::before(&listed());
+                agent::post_to_claude(&sock, &posted).map(|()| before)
+            });
+            let mut lost = Vec::new();
+            let failed = match res.await {
+                Ok(Ok(before)) => {
+                    let delivered = |ids: Vec<String>| {
+                        let g = this.inner.lock().unwrap();
+                        let changed = g.store.mark_read(&ids, util::now_ms()).unwrap_or_default();
+                        let _ = g.store.handoff(&changed, util::now_ms());
+                        for id in &changed {
+                            this.usage.stage(id, "delivered");
+                        }
+                        std::future::ready(())
+                    };
+                    let (records, ids) = (Default::default(), ids.clone());
+                    lost = claude::confirm(records, ids, text, before, transcripts, claude::LOOK, delivered).await;
+                    None
+                }
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
             let mut g = this.inner.lock().unwrap();
             for id in &ids {
-                g.in_flight.remove(id);
-            }
-            if !matches!(res, Ok(Ok(()))) {
-                this.arrived.notify_waiters();
-            }
-            match res {
-                Ok(Ok(())) => {
-                    let changed = g.store.mark_read(&ids, util::now_ms()).unwrap_or_default();
-                    let _ = g.store.handoff(&changed, util::now_ms());
-                    for id in &changed {
-                        this.usage.stage(id, "delivered");
-                    }
+                // Not one that something else has taken since: in flight anew.
+                if g.in_flight.get(id) == Some(&at) {
+                    g.in_flight.remove(id);
                 }
-                Ok(Err(e)) => log(&format!("delivering to Claude session {}: {e}", this.logged(&g, &key))),
-                Err(e) => log(&format!("delivering to Claude session {}: {e}", this.logged(&g, &key))),
             }
+            let who = this.logged(&g, &key);
+            if let Some(e) = failed {
+                log(&format!("delivering to Claude session {who}: {e}"));
+            } else if !lost.is_empty() {
+                let ids = lost.join(", ");
+                log(&format!("Claude Code's transcript doesn't show what was pushed into {who} ({ids}): left unread"));
+                if g.live.get(&key).is_some_and(|l| l.conn.is_some() && l.mcp_push) {
+                    this.push_waiting(&mut g, &key);
+                }
+            }
+            drop(g);
+            this.arrived.notify_waiters();
         });
     }
 
@@ -852,11 +939,15 @@ impl Daemon {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let mut g = self.inner.lock().unwrap();
+        self.push_waiting(&mut self.inner.lock().unwrap(), key);
+    }
+
+    /// Pushes the wake mail that waits for `key`, the usual way.
+    fn push_waiting(self: &Arc<Self>, g: &mut Inner, key: &str) {
         let Some(address) = g.live.get(key).map(|l| self.addr(&l.name)) else { return };
         let waiting: Vec<Message> = g.pending(&address).unwrap_or_default().into_iter().filter(|m| m.wake).collect();
         if !waiting.is_empty() {
-            self.deliver(&mut g, key, waiting, true);
+            self.deliver(g, key, waiting, true);
         }
     }
 
@@ -865,7 +956,7 @@ impl Daemon {
     fn send_with(
         self: &Arc<Self>,
         bin: &'static str,
-        args: Vec<String>,
+        mut args: Vec<String>,
         codex_home: Option<String>,
         key: String,
         batches: Vec<Handoff>,
@@ -875,14 +966,22 @@ impl Daemon {
             let mut rest = batches.into_iter();
             while let Some((ids, text)) = rest.next() {
                 let run = async {
-                    let program =
-                        this.agent_bin(bin).map(|b| agent::command_at(&b)).ok_or_else(|| format!("{bin} not found"))?;
-                    let out = handoff_command(program, &args, &text, codex_home.as_deref()).output();
-                    match tokio::time::timeout(Duration::from_secs(30), out).await {
-                        Ok(Ok(o)) if o.status.success() => Ok(()),
-                        Ok(Ok(o)) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-                        Ok(Err(e)) => Err(e.to_string()),
-                        Err(_) => Err("timed out".into()),
+                    loop {
+                        let program = this.agent_bin(bin).map(|b| agent::command_at(&b));
+                        let program = program.ok_or_else(|| format!("{bin} not found"))?;
+                        let out = handoff_command(program, &args, &text, codex_home.as_deref()).output();
+                        let why = match tokio::time::timeout(Duration::from_secs(30), out).await {
+                            Ok(Ok(o)) if o.status.success() => return Ok(()),
+                            Ok(Ok(o)) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                            Ok(Err(e)) => e.to_string(),
+                            Err(_) => "timed out".into(),
+                        };
+                        // An older Codex refuses the flag before it queues anything: again without it.
+                        let unknown = why.contains(&format!("unexpected argument '{RESUME}'"));
+                        if !unknown || !args.iter().any(|a| a == RESUME) {
+                            return Err(why);
+                        }
+                        args.retain(|a| a != RESUME);
                     }
                 };
                 let res: std::result::Result<(), String> = run.await;
@@ -1069,21 +1168,22 @@ impl Daemon {
             // Text and files take room here: past the quota, the sender's machine keeps the message and tries again
             // later.
             let bytes = files::size(&msg.files);
+            let arrived = Instant::now();
             let (mut kept, mut from_sender) = (0, 0);
             if bytes > 0 {
                 kept = g.store.files_kept().context(Unavailable)?;
                 from_sender = g.store.files_kept_from(&sender).context(Unavailable)?;
             }
-            if let Err(why) = g.quota.admit(&sender, msg.body.len(), bytes, kept, from_sender, Instant::now()) {
+            if let Err(why) = g.quota.check(&sender, msg.body.len(), bytes, kept, from_sender, arrived) {
                 let what = if bytes > 0 { "these files" } else { "this message" };
                 return Ok((
                     "retry".into(),
                     format!("queued: {} can't take {what} now ({why}); retrying later", self.machine),
                 ));
             }
-            if !g.loop_ok(&msg.from, &msg.to) {
-                return Ok(("refused".into(), LOOP_NOTE.into()));
-            }
+            // Counted once the message is stored (below, where `sender` is shadowed).
+            let counted = sender.clone();
+            let size = msg.body.len() + bytes;
             // Only an older Reason Network still sends an agent's group message; a teammate's isn't taken.
             let sender = msg.from.split_once('/').map_or(msg.from.as_str(), |(p, _)| p);
             if msg.via.is_some() && !msg.from.ends_with("/terminal") && sender != self.person {
@@ -1097,10 +1197,14 @@ impl Daemon {
             let held = policy == Policy::Hold;
             // Held for a session whose name is kept, it is that session's: it goes when the session does.
             let kept = held && g.store.session_by_name(name).context(Unavailable)?.is_some_and(|r| r.kept());
-            // Counted once, when it is new here; a held one once approved.
-            if g.store.insert_from(&mut msg, held, Some(&peer.to_string())).context(Unavailable)? && !held {
-                self.record_remote_received(&msg);
-                let _ = g.store.count(util::now_ms(), Counted::Received);
+            if g.store.insert_from(&mut msg, held, Some(&peer.to_string())).context(Unavailable)? {
+                // Only now, so a resend after a write that failed is no more text and files for the quota.
+                g.quota.record(&counted, size, arrived);
+                // Counted once, when it is new here; a held one once approved.
+                if !held {
+                    self.record_remote_received(&msg);
+                    let _ = g.store.count(util::now_ms(), Counted::Received);
+                }
             }
             let (state, note) = match key {
                 _ if kept => (
@@ -1125,13 +1229,24 @@ impl Daemon {
     /// was sent to. Whether its sender `seen` that answer decides whether a refusal gets a notice (see
     /// `Store::outbox_done`), which passes `note` on.
     pub fn acked(&self, peer: &EndpointId, id: &str, state: &str, note: &str, to: Option<String>, seen: bool) {
+        // A second answer, once the person there settled a message it held: long out of the outbox.
+        if matches!(state, RELEASED | TURNED_DOWN) {
+            let person = self.team_state().and_then(|t| t.member(peer).map(|m| m.person.clone()));
+            let stage = if state == RELEASED { "accepted" } else { "rejected" };
+            if let Some(person) = person {
+                let _ = self.inner.lock().unwrap().store.settled_there(id, &person, stage);
+            }
+            return;
+        }
         // Only once it was taken: a "retry" may go elsewhere next time, or nowhere.
         if let Some(to) = to.filter(|_| state != "refused" && state != "retry") {
             self.readdressed(peer, id, &to);
         }
         // "retry": the other side is busy; keep it in the outbox for the next flush.
-        if state != "retry" {
-            self.outbox_done(peer, id, state != "refused", seen, note);
+        // Taken, but not for its session yet (`held`): a second answer says what the person there made of it. Only
+        // from the machine it went to, as it leaves the outbox for that machine.
+        if state != "retry" && self.outbox_done(peer, id, state != "refused", seen, note) && state == "held" {
+            let _ = self.inner.lock().unwrap().store.held_there(id);
         }
     }
 
@@ -1308,10 +1423,48 @@ impl Daemon {
         self.arrived.notify_waiters();
     }
 
+    /// Tells the teammate's machine a held message came from (`source`, see `Store::source`) what the person here made
+    /// of it: `RELEASED` or `TURNED_DOWN`, as a second `Ack`, so its sender's `message_status` moves on from held. An
+    /// engine from before this finds it out of its outbox, and leaves the receipt as it was. Sent now, and kept and
+    /// sent again on each new link to that machine for as long as a receipt is kept (see `answers_for`): nothing says
+    /// one arrived, and a repeat changes nothing. `g`: the daemon's state, locked by the caller.
+    fn answer_held(&self, g: &Inner, source: Option<String>, id: &str, state: &str) {
+        let Some(peer) = source.and_then(|s| s.parse::<EndpointId>().ok()) else { return };
+        #[cfg(test)]
+        self.told.lock().unwrap().push((peer.to_string(), id.to_string(), state.to_string()));
+        if let Err(e) = g.store.answer_later(&peer.to_string(), id, state) {
+            log(&format!("couldn't keep the answer for held message {id}: {e:#}"));
+        }
+        if let Some(net) = self.net() {
+            net.tell(
+                &peer,
+                &crate::net::Wire::Ack { id: id.into(), state: state.into(), note: String::new(), to: None },
+            );
+        }
+    }
+
+    /// The answers for held messages kept for machine `peer`, as `Ack`s to send it on a new link.
+    pub fn answers_for(&self, peer: &EndpointId) -> Vec<crate::net::Wire> {
+        let kept = self.inner.lock().unwrap().store.answers_for(&peer.to_string()).unwrap_or_default();
+        kept.into_iter().map(|(id, state)| crate::net::Wire::Ack { id, state, note: String::new(), to: None }).collect()
+    }
+
     /// Approves or drops held messages. Approved ones go to their session now.
     pub(super) fn settle(self: &Arc<Self>, ids: &[String], release: bool) -> Result<usize> {
         let mut g = self.inner.lock().unwrap();
+        // Where each came from, by the ids asked for (all that are held, for none).
+        let asked: Vec<String> =
+            if ids.is_empty() { g.store.held()?.into_iter().map(|m| m.id).collect() } else { ids.to_vec() };
+        let mut sources = HashMap::new();
+        for id in asked {
+            let source = g.store.source(&id)?;
+            sources.insert(id, source);
+        }
         let (msgs, unsaved) = g.store.settle_held(ids, release)?;
+        for m in &msgs {
+            let state = if release { RELEASED } else { TURNED_DOWN };
+            self.answer_held(&g, sources.remove(&m.id).flatten(), &m.id, state);
+        }
         for (id, why) in &unsaved {
             log(&format!("held message {id} stays held: its files couldn't be saved ({why})"));
         }
@@ -1479,6 +1632,88 @@ mod tests {
         assert_eq!(res.recipients[0].state, "queued");
         let days = d.inner.lock().unwrap().store.counts(util::now_ms()).unwrap();
         assert_eq!(days.iter().map(|d| (d.sent, d.received)).collect::<Vec<_>>(), [(1, 1)]);
+    }
+
+    #[tokio::test]
+    async fn mail_for_an_idle_hook_session_says_only_its_next_prompt_shows_it() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let cursor =
+            SessionReg { agent: "cursor".into(), tier: Tier::Turn, cwd: "/work/web".into(), ..codex("cursor:1") };
+        let to = d.register(Some(2), cursor, crate::git::GitInfo::default()).unwrap().address;
+        let set = |status: &str| {
+            let mut g = d.inner.lock().unwrap();
+            let l = g.live.get_mut("cursor:1").unwrap();
+            l.last_hook = Some(util::now_ms());
+            l.status = Some((status.into(), util::now_ms()));
+        };
+        set("busy");
+        let res = d.send("codex:1".into(), &to, "mid-turn", None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!(res.recipients[0].state, "queued");
+        assert!(res.recipients[0].note.contains("next tool call"), "{}", res.recipients[0].note);
+        set("idle");
+        let res = d.send("codex:1".into(), &to, "while idle", None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!(res.recipients[0].state, "queued");
+        assert!(res.recipients[0].note.contains("looks idle"), "{}", res.recipients[0].note);
+    }
+
+    /// A Stop that hands over mail keeps the turn going, and no hook says so: the session reads idle while it works. The
+    /// note must hold then too.
+    #[tokio::test]
+    async fn mail_after_a_stop_that_handed_over_mail_says_the_session_only_looks_idle() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let hook = |event: &str| HookCall {
+            through_reason: Some(false),
+            agent: "cursor".into(),
+            event: event.into(),
+            session_id: "1".into(),
+            cwd: Some("/work/web".into()),
+            pid: None,
+            mail: true,
+            transcript: None,
+            doing: None,
+            name: None,
+            dirs: Vec::new(),
+            keep: false,
+            codex_home: None,
+        };
+        let to = d.hook(hook("tool")).await.unwrap().address.unwrap();
+        let res = d.send("codex:1".into(), &to, "first", None, true, false, None, Vec::new()).await.unwrap();
+        assert!(res.recipients[0].note.contains("next tool call"), "{}", res.recipients[0].note);
+        assert!(d.hook(hook("stop")).await.unwrap().text.unwrap().contains("first"));
+        let res = d.send("codex:1".into(), &to, "second", None, true, false, None, Vec::new()).await.unwrap();
+        assert!(res.recipients[0].note.contains("looks idle; if it is"), "{}", res.recipients[0].note);
+        // It was still working: its next tool call shows the second.
+        assert!(d.hook(hook("tool")).await.unwrap().text.unwrap().contains("second"));
+    }
+
+    #[tokio::test]
+    async fn mail_for_an_idle_antigravity_session_with_its_sidecar_attached_does_not_say_it_waits_for_a_prompt() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let agy =
+            SessionReg { agent: "antigravity".into(), tier: Tier::Turn, cwd: "/work/web".into(), ..codex("agy:1") };
+        let to = d.register(Some(2), agy, crate::git::GitInfo::default()).unwrap().address;
+        {
+            let mut g = d.inner.lock().unwrap();
+            g.antigravity_conn = Some(99);
+            let l = g.live.get_mut("agy:1").unwrap();
+            l.last_hook = Some(util::now_ms());
+            l.status = Some(("idle".into(), util::now_ms()));
+        }
+        // A conversation in Antigravity's CLI: the App's sidecar doesn't serve it.
+        let res = d.send("codex:1".into(), &to, "to its CLI", None, true, false, None, Vec::new()).await.unwrap();
+        assert!(res.recipients[0].note.contains("looks idle"), "{}", res.recipients[0].note);
+        // One of the App's own.
+        let roots = ["/work/web".to_string()];
+        d.inner.lock().unwrap().store.remember_native_app("agy:1", Some(util::now_ms()), &roots).unwrap();
+        let res = d.send("codex:1".into(), &to, "while idle", None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!(res.recipients[0].state, "queued");
+        assert!(!res.recipients[0].note.contains("looks idle"), "the sidecar delivers it: {}", res.recipients[0].note);
+        d.inner.lock().unwrap().antigravity_conn = None;
+        let res = d.send("codex:1".into(), &to, "no sidecar", None, true, false, None, Vec::new()).await.unwrap();
+        assert!(res.recipients[0].note.contains("looks idle"), "{}", res.recipients[0].note);
     }
 
     const HOUR: i64 = 3_600_000;
@@ -1701,6 +1936,8 @@ mod tests {
         let program = || std::process::Command::new("codex");
         let theirs = handoff_command(program(), &codex_queue("t1"), "hi", Some("/work/.codex-b"));
         assert_eq!(args(&theirs), ["queue", "--thread", "t1", "--message", "hi"]);
+        let offline = handoff_command(program(), &codex_queue_offline("t1"), "hi", None);
+        assert_eq!(args(&offline), ["queue", "--thread", "t1", "--resume", "--message", "hi"]);
         assert_eq!(env(&theirs).as_deref(), Some(std::ffi::OsStr::new("/work/.codex-b")));
         // Unset: the command gets the daemon's own environment, as before.
         let default = handoff_command(program(), &codex_queue("t1"), "hi", None);
@@ -1727,7 +1964,7 @@ mod tests {
         let away = "queued: last seen 3h ago; unread mail is dropped after about 21h if it stays offline; it reaches \
                     that session when it's back, unless another session here explicitly takes its name";
         let cant_store = "queued: box can't store it right now; retrying later";
-        for note in [THROUGH_REASON, TOO_LONG_NOTE, LOOP_NOTE, cant_store, away, "held until bob approves it"] {
+        for note in [THROUGH_REASON, TOO_LONG_NOTE, cant_store, away, "held until bob approves it"] {
             assert_eq!(line(note), format!("→ bob/web@box: machine box says: \"{note}\"\nmessage id 01SENT\n"));
         }
         assert_eq!(line(" "), "→ bob/web@box: \nmessage id 01SENT\n");
@@ -2037,12 +2274,17 @@ mod tests {
     /// folder returned, and fails if `fails`, as `codex queue` does when it can't reach an app-server.
     #[cfg(unix)]
     fn fake_codex(d: &Daemon, fails: bool) -> std::path::PathBuf {
+        fake_codex_that(d, if fails { "echo 'no app-server' >&2; exit 1" } else { "exit 0" })
+    }
+
+    /// The same, ending each command with the shell code `end`.
+    #[cfg(unix)]
+    fn fake_codex_that(d: &Daemon, end: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("reason-network-fake-codex-{}", Ulid::generate()));
         let log = dir.join("commands");
         std::fs::create_dir_all(&log).unwrap();
         let bin = dir.join("codex");
-        let end = if fails { "echo 'no app-server' >&2; exit 1" } else { "exit 0" };
         let script =
             format!("#!/bin/sh\nprintf '%s|%s' \"${{CODEX_HOME:-default}}\" \"$*\" > '{}/'$$\n{end}\n", log.display());
         std::fs::write(&bin, script).unwrap();
@@ -2051,16 +2293,25 @@ mod tests {
         log
     }
 
+    /// Every command the fake recorded in `log`, as it ran.
+    #[cfg(unix)]
+    fn codex_ran(log: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(log).unwrap().map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap()).collect()
+    }
+
     /// The `codex queue` commands for `thread` the fake recorded in `log`, each as `CODEX_HOME|message`, once every one
     /// started has finished.
     #[cfg(unix)]
     async fn codex_queued(d: &Daemon, log: &std::path::Path, thread: &str) -> Vec<String> {
         for _ in 0..1000 {
             if d.inner.lock().unwrap().in_flight.is_empty() {
-                let start = format!("|queue --thread {thread} --message ");
-                let commands =
-                    std::fs::read_dir(log).unwrap().map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap());
-                return commands.filter_map(|c| c.split_once(&start).map(|(home, m)| format!("{home}|{m}"))).collect();
+                let start = format!("|queue --thread {thread} ");
+                let message = |c: &str| {
+                    let (home, rest) = c.split_once(&start)?;
+                    let (_, m) = rest.split_once("--message ")?;
+                    Some(format!("{home}|{m}"))
+                };
+                return codex_ran(log).iter().filter_map(|c| message(c)).collect();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2140,6 +2391,31 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_codex_without_the_resume_flag_is_asked_again_without_it_and_no_other_failure_is() {
+        let refuses =
+            "case \"$*\" in *' --resume '*) echo \"error: unexpected argument '--resume' found\" >&2; exit 2;; esac";
+        // What Codex 0.179.0 says of an archived thread: the mail stays here, unread.
+        let archived = "echo 'Error: failed to queue session message: session t1 is archived.' >&2; exit 1";
+        for (end, runs, unread) in [(refuses, 2, 0), (archived, 1, 1)] {
+            let (d, _, _) = with_teammate();
+            let log = fake_codex_that(&d, end);
+            d.hook(codex_hook("t1", "start", None)).await.unwrap();
+            let name = gone(&d, "codex:t1", HOUR);
+            let res = d.send("codex:1".into(), &name, "hi", None, true, false, None, Vec::new()).await;
+            assert_eq!(res.unwrap().recipients[0].state, "pushed");
+            assert_eq!(codex_queued(&d, &log, "t1").await.len(), runs, "{end}");
+            let without = |c: &&String| c.contains("|queue --thread t1 --message ");
+            assert_eq!(codex_ran(&log).iter().filter(without).count(), runs - 1, "{end}");
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.store.unread(&d.addr(&name)).unwrap().len(), unread, "{end}");
+            assert_eq!(g.codex_failed.contains("codex:t1"), unread == 1);
+            drop(g);
+            let _ = std::fs::remove_dir_all(log.parent().unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn once_codex_queue_fails_for_an_offline_codex_thread_its_mail_waits_for_its_hooks() {
         let (d, bob, _) = with_teammate();
         let log = fake_codex(&d, true);
@@ -2206,6 +2482,10 @@ mod tests {
         let queued = codex_queued(&d, &working, "t1").await;
         assert_eq!(queued.len(), 2, "{queued:?}");
         assert_eq!(queued.iter().filter(|q| q.contains("once it is gone again")).count(), 1, "{queued:?}");
+        // Codex is asked to load the thread only while it is offline.
+        for ran in codex_ran(&working) {
+            assert_eq!(ran.contains("--thread t1 --resume --message "), ran.contains("once it is gone again"), "{ran}");
+        }
         assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty());
         // Read: the turn it starts doesn't show it again.
         assert_eq!(d.hook(codex_hook("t1", "start", None)).await.unwrap().text, None);
@@ -3172,6 +3452,89 @@ mod tests {
         }
     }
 
+    /// What one send from the session `key` to `to` says of its one recipient.
+    async fn one_send(d: &Arc<Daemon>, key: &str, to: &str, body: &str) -> Recipient {
+        let sent = d.send(key.into(), to, body, None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!((sent.ids.len(), sent.recipients.len()), (1, 1));
+        sent.recipients.into_iter().next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_burst_between_two_agents_is_delivered_with_a_notice_and_only_a_loop_is_refused() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let worker = d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap().address;
+        let asker = d.register(Some(2), codex("codex:2"), crate::git::GitInfo::default()).unwrap().address;
+        let plain = "queued: this agent only sees it when it checks its inbox";
+        for n in 1..=LOOP_LIMIT {
+            let r = one_send(&d, "codex:2", &worker, &format!("question {n}")).await;
+            assert_eq!(r.state, "queued", "{n}: {}", r.note);
+            if n < BURST_NOTICE {
+                assert_eq!(r.note, plain);
+            } else {
+                let said = format!("{plain}. You've sent that session {n} messages in the last 10 minutes, ");
+                assert!(r.note.starts_with(&said), "{}", r.note);
+            }
+        }
+        let refused = one_send(&d, "codex:2", &worker, "one more").await;
+        assert_eq!((refused.state.as_str(), refused.note.as_str()), ("refused", LOOP_NOTE));
+        assert!(
+            LOOP_NOTE.contains(&format!(" {LOOP_LIMIT} messages")) && LOOP_NOTE.contains("no need to ask your user")
+        );
+        assert_eq!(d.inner.lock().unwrap().store.unread(&worker).unwrap().len(), LOOP_LIMIT);
+        // The other direction has its own count: the answer still goes out.
+        assert_eq!(one_send(&d, "codex:1", &asker, "answer").await.note, plain);
+    }
+
+    #[test]
+    fn a_teammates_mail_is_never_refused_for_how_much_there_is() {
+        let (d, bob, address) = with_inbound_policy(Policy::Accept);
+        // What waited on bob's machine arrives at once; past `RATE_LIMIT` the rest is deferred, not refused.
+        for n in 0..RATE_LIMIT + 1 {
+            let msg = from_bob(&address, format!("question {n}"), Vec::new());
+            let (state, note) = d.receive(bob.public(), msg).unwrap();
+            assert_eq!(state == "retry", n >= RATE_LIMIT, "{n}: {state}: {note}");
+            assert_ne!(state, "refused", "{note}");
+        }
+    }
+
+    #[test]
+    fn the_pair_count_forgets_after_the_window_and_leaves_out_a_persons_terminal() {
+        let d = super::super::test_daemon(crate::config::Config::default());
+        let mut g = d.inner.lock().unwrap();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        assert_eq!(g.count_pair("bob/web", "alex/api", start), Some(1));
+        for n in 2..=LOOP_LIMIT {
+            assert_eq!(g.count_pair("bob/web", "alex/api", at(60)), Some(n));
+        }
+        // A refused one isn't counted: one more goes out as soon as the first is older than the window.
+        assert_eq!(g.count_pair("bob/web", "alex/api", at(600)), None);
+        assert_eq!(g.count_pair("bob/web", "alex/api", at(601)), Some(LOOP_LIMIT));
+        assert_eq!(g.count_pair("bob/web", "alex/api", at(1300)), Some(1));
+        for _ in 0..LOOP_LIMIT * 2 {
+            assert_eq!(g.count_pair("bob/terminal", "alex/api", start), Some(0));
+        }
+    }
+
+    #[test]
+    fn the_burst_notice_follows_a_teammates_machines_own_words_whole_and_never_a_refusal() {
+        let answer = |state: &str, note: &str, count| {
+            let mut r = Recipient { address: "bob/web@box".into(), state: "queued".into(), note: String::new() };
+            answered(&mut r, "box", Some((state.into(), note.into())));
+            add_burst_notice(&mut r, count);
+            render::send_result(&SendResult { ids: Vec::new(), recipients: vec![r] })
+        };
+        let end = "Put several points in one message, and don't reply only to acknowledge.\n";
+        let taken = answer("pushed", "in its conversation", BURST_NOTICE);
+        let start = "→ bob/web@box: machine box says: \"in its conversation\". You've sent that session 12 messages";
+        assert!(taken.starts_with(start) && taken.ends_with(end), "{taken}");
+        assert!(answer("pushed", "", BURST_NOTICE).starts_with("→ bob/web@box: You've sent that session 12 messages"));
+        // Its longest note doesn't cut the notice off.
+        assert!(answer("pushed", &"x".repeat(1000), LOOP_LIMIT).ends_with(end));
+        assert!(!answer("pushed", "taken", BURST_NOTICE - 1).contains("You've sent"));
+        assert!(!answer("refused", "no", BURST_NOTICE).contains("You've sent"));
+    }
+
     #[tokio::test]
     async fn held_mail_reaches_the_replacement_only_after_approval() {
         let (d, bob, address) = with_inbound_policy(Policy::Hold);
@@ -3327,5 +3690,108 @@ mod tests {
         assert_eq!(unread(), 2);
         drop(db);
         let _ = std::fs::remove_dir_all(home);
+    }
+}
+
+#[cfg(test)]
+mod resend_tests {
+    use super::*;
+    use crate::team::TeamState;
+    use iroh::SecretKey;
+
+    fn codex(key: &str) -> SessionReg {
+        SessionReg {
+            key: key.into(),
+            agent: "codex".into(),
+            cwd: "/work/api".into(),
+            agent_session_id: None,
+            pid: None,
+            tier: Tier::Pull,
+            name: None,
+            claude_dir: None,
+        }
+    }
+
+    fn setup() -> (Arc<Daemon>, rusqlite::Connection, std::path::PathBuf, SecretKey, String) {
+        let home = std::env::temp_dir().join(format!("reason-network-resend-{}", Ulid::generate()));
+        std::fs::create_dir_all(&home).unwrap();
+        let store = crate::store::Store::open(&home.join("network.db"), home.join("inbox")).unwrap();
+        let d = Arc::new(Daemon::with(crate::config::Config::default(), store, SecretKey::generate()).unwrap());
+        let bob = SecretKey::generate();
+        let mut team = TeamState::found("acme", &d.person, &d.machine, &d.key);
+        team.put_member(&d.key, bob.public(), "bob", "xps", true);
+        d.inner.lock().unwrap().team = Some(team);
+        let to = d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap().address;
+        let db = rusqlite::Connection::open(home.join("network.db")).unwrap();
+        (d, db, home, bob, to)
+    }
+
+    fn msg(from: &str, to: &str, files: Vec<Attachment>) -> Message {
+        Message {
+            id: Ulid::generate().to_string(),
+            from: from.into(),
+            from_agent: None,
+            from_repo: None,
+            to: to.into(),
+            via: None,
+            reply_to: None,
+            body: "the logs".into(),
+            wake: false,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files,
+        }
+    }
+
+    /// One message its machine resends while this one's database is failing: each "retry" is the same message, not a
+    /// new agent-to-agent message, so it must never end up refused as a loop.
+    #[test]
+    fn resending_one_message_while_the_store_fails_is_never_refused_as_a_loop() {
+        let (d, db, home, bob, to) = setup();
+        let m = msg("bob/web", &to, Vec::new());
+        // Writes fail, reads work: a full disk (SQLITE_FULL).
+        db.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON messages BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END;",
+        )
+        .unwrap();
+        let mut states = Vec::new();
+        for _ in 0..13 {
+            states.push(d.receive(bob.public(), m.clone()).unwrap());
+        }
+        db.execute_batch("DROP TRIGGER full").unwrap();
+        let last = d.receive(bob.public(), m).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        for (i, (state, note)) in states.iter().enumerate() {
+            assert_eq!(state, "retry", "attempt {i}: {note}");
+        }
+        assert_eq!(last.0, "queued", "{}", last.1);
+    }
+
+    /// Files this machine never took (its disk failed, so the sender was told to retry) must not count against the
+    /// sender's hourly files quota. (From bob's terminal, which the loop guard leaves alone.)
+    #[test]
+    fn files_this_machine_could_not_store_do_not_use_up_the_senders_hourly_quota() {
+        let (d, _db, home, bob, to) = setup();
+        let files = vec![
+            Attachment { name: "a.txt".into(), content: "x".repeat(files::MAX_FILE), image: false, path: None },
+            Attachment {
+                name: "b.txt".into(),
+                content: "y".repeat(files::MAX_TOTAL - files::MAX_FILE),
+                image: false,
+                path: None,
+            },
+        ];
+        let m = msg("bob/terminal", &to, files);
+        std::fs::write(home.join("inbox"), "").unwrap();
+        for i in 0..40 {
+            let (state, note) = d.receive(bob.public(), m.clone()).unwrap();
+            assert_eq!(state, "retry", "attempt {i}: {note}");
+        }
+        assert_eq!(d.inner.lock().unwrap().store.files_kept().unwrap(), 0);
+        std::fs::remove_file(home.join("inbox")).unwrap();
+        let (state, note) = d.receive(bob.public(), m).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(state, "queued", "{note}");
     }
 }

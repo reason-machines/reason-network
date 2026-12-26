@@ -536,10 +536,11 @@ pub struct Quota {
 }
 
 impl Quota {
-    /// Takes a message of `text` bytes with `bytes` of files from `sender`, with `kept` bytes of teammates' files on this
-    /// machine already (`from_sender` of them that person's), or says why not (a teammate's machine retries later).
-    /// Text counts toward the hour only: files that wait to be read here don't hold up a message without any.
-    pub fn admit(
+    /// Whether a message of `text` bytes with `bytes` of files from `sender` may be taken, with `kept` bytes of teammates'
+    /// files on this machine already (`from_sender` of them that person's), or why not (a teammate's machine retries
+    /// later). Text counts toward the hour only: files that wait to be read here don't hold up a message without any.
+    /// Nothing is counted until `record`, once the message is stored.
+    pub fn check(
         &mut self,
         sender: &str,
         text: usize,
@@ -568,7 +569,27 @@ impl Quota {
             let of_files = if bytes > 0 { " of files" } else { "" };
             return Err(format!("it takes {} MB{of_files} an hour from {sender} at most", QUOTA_SENDER_HOUR >> 20));
         }
-        q.push_back((now, text + bytes));
+        Ok(())
+    }
+
+    /// Counts `bytes` (text and files) stored from `sender` towards the hourly quota.
+    pub fn record(&mut self, sender: &str, bytes: usize, now: Instant) {
+        self.recent.entry(sender.to_string()).or_default().push_back((now, bytes));
+    }
+
+    /// `check`, then `record` if it may be taken.
+    #[cfg(test)]
+    pub fn admit(
+        &mut self,
+        sender: &str,
+        text: usize,
+        bytes: usize,
+        kept: usize,
+        from_sender: usize,
+        now: Instant,
+    ) -> Result<(), String> {
+        self.check(sender, text, bytes, kept, from_sender, now)?;
+        self.record(sender, text + bytes, now);
         Ok(())
     }
 }

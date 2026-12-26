@@ -28,7 +28,8 @@ pub const NOTICE_AGENT: &str = "reason-network";
 
 /// What the `files` column keeps of a message's files: their folder in the inbox folder, named by an id made here
 /// (never the sender's message id, which a teammate could pick to name another's folder, in another case, or a device
-/// name), their size, and their names as saved (and their text while the message is held).
+/// name), their size, and their names as saved (and their text while the message is held). Once they are let go, a
+/// message that had images keeps only those, in no folder: whoever is asked about it is told they can't be shown.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     dir: String,
@@ -105,6 +106,12 @@ CREATE TABLE IF NOT EXISTS outbox (
     msg TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS answers (
+    id TEXT PRIMARY KEY,
+    target TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -162,6 +169,53 @@ impl Store {
         // Mail went from it: a reply goes to the name it sent from (see `settle_name`).
         self.settle_name(key)
     }
+    /// The machine of a teammate's that message `id` came from, as its endpoint id. None for one sent here.
+    pub fn source(&self, id: &str) -> Result<Option<String>> {
+        let source: Option<Option<String>> =
+            self.db.query_row("SELECT source FROM messages WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        Ok(source.flatten().filter(|s| !s.is_empty()))
+    }
+
+    /// The machine message `id` went to took it to hold for its person: its receipt says so, not accepted.
+    pub fn held_there(&self, id: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE sent_receipts SET stage = 'held', updated_at = ?2 WHERE id = ?1 AND stage = 'accepted'",
+            params![id, crate::util::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// `person`'s machine says what came of message `id`, sent there and held for them: `stage`. Only a receipt for a
+    /// message to one of that person's sessions, and only while it says held.
+    pub fn settled_there(&self, id: &str, person: &str, stage: &str) -> Result<bool> {
+        let n = self.db.execute(
+            "UPDATE sent_receipts SET stage = ?3, updated_at = ?4 WHERE id = ?1 AND stage = 'held' \
+             AND substr(recipient, 1, length(?2) + 1) = ?2 || '/'",
+            params![id, person, stage, crate::util::now_ms()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// What the person here made of held message `id` (`state`), for the machine `target` it came from: kept until its
+    /// sender's receipt is gone (see `answers_for`).
+    pub fn answer_later(&self, target: &str, id: &str, state: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO answers (id, target, state, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, target, state, crate::util::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// The answers kept for machine `target`: (message, state). They stay for as long as a receipt is kept, and go
+    /// only then.
+    pub fn answers_for(&self, target: &str) -> Result<Vec<(String, String)>> {
+        self.db.execute("DELETE FROM answers WHERE created_at < ?1", [crate::util::now_ms() - RECEIPT_KEEP_MS])?;
+        let mut st =
+            self.db.prepare_cached("SELECT id, state FROM answers WHERE target = ?1 ORDER BY created_at, rowid")?;
+        let answers = st.query_map([target], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(answers)
+    }
+
     pub fn handoff(&self, ids: &[String], now: i64) -> Result<()> {
         for id in ids {
             self.db.execute(
@@ -323,6 +377,8 @@ impl Store {
             ("former", "TEXT"),
             // Its hooks have told it the name it goes by now, in place of `former`.
             ("told_renamed", "INTEGER NOT NULL DEFAULT 0"),
+            // In no directory (`mcp --no-register`): see `set_unlisted`.
+            ("unlisted", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name=?1")?.exists([column])? {
                 db.execute(&format!("ALTER TABLE sessions ADD COLUMN {column} {definition}"), [])?;
@@ -555,6 +611,9 @@ impl Store {
         let mut keep = HashSet::new();
         for (id, col, read_at, held) in rows {
             let kept: Option<Kept> = serde_json::from_str(&col).ok();
+            if kept.as_ref().is_some_and(|k| k.dir.is_empty()) {
+                continue; // Let go already.
+            }
             let came =
                 kept.as_ref().and_then(|k| ulid::Ulid::from_string(&k.dir).ok()).map(|u| u.timestamp_ms() as i64);
             let fresh = came.is_some_and(|t| t > now - files::KEEP_UNREAD_MS);
@@ -567,7 +626,10 @@ impl Store {
                     keep.insert(k.dir.clone());
                 }
             } else {
-                self.db.execute("UPDATE messages SET files = NULL WHERE id = ?1", [&id])?;
+                let images: Vec<Attachment> = kept.into_iter().flat_map(|k| k.files).filter(|f| f.image).collect();
+                let gone = (!images.is_empty()).then(|| Kept { dir: String::new(), bytes: 0, files: images });
+                let gone = gone.map(|k| serde_json::to_string(&k).expect("files serialize"));
+                self.db.execute("UPDATE messages SET files = ?2 WHERE id = ?1", params![id, gone])?;
             }
         }
         if let Ok(entries) = std::fs::read_dir(&self.inbox) {
@@ -907,7 +969,8 @@ impl Store {
                  native_dirs = CASE WHEN key = ?2 THEN native_dirs ELSE '[]' END,
                  codex_home = CASE WHEN key = ?2 THEN codex_home ELSE NULL END,
                  former = CASE WHEN key = ?2 THEN former ELSE NULL END,
-                 told_renamed = CASE WHEN key = ?2 THEN told_renamed ELSE 0 END"
+                 told_renamed = CASE WHEN key = ?2 THEN told_renamed ELSE 0 END,
+                 unlisted = CASE WHEN key = ?2 THEN unlisted ELSE 0 END"
             ),
             params![
                 s.name,
@@ -1030,6 +1093,20 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a remembered session is in no directory (`mcp --no-register`): its mark, kept with it, so it stays
+    /// out while it is offline and when its hooks bring it back.
+    pub fn set_unlisted(&self, key: &str, unlisted: bool) -> Result<()> {
+        self.db.execute("UPDATE sessions SET unlisted = ?2 WHERE key = ?1", params![key, unlisted])?;
+        Ok(())
+    }
+
+    /// The keys of the remembered sessions that are in no directory (see `set_unlisted`).
+    pub fn unlisted(&self) -> Result<HashSet<String>> {
+        let mut st = self.db.prepare_cached("SELECT key FROM sessions WHERE unlisted = 1")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Each remembered session's former default name (see `set_former`), by its name now.
     pub fn formers(&self) -> Result<HashMap<String, String>> {
         let mut st = self.db.prepare_cached("SELECT name, former FROM sessions WHERE former IS NOT NULL")?;
@@ -1088,6 +1165,7 @@ impl Store {
         // A held message's files aren't saved yet: their text is here. Once released, they are in their folder.
         let files = match kept {
             Some(k) if r.get::<_, bool>(12)? => k.files,
+            Some(k) if k.dir.is_empty() => k.files,
             Some(k) => self.dir(&k).map(|dir| files::located(&dir, &k.files)).unwrap_or_default(),
             None => Vec::new(),
         };
@@ -2249,6 +2327,29 @@ mod tests {
             assert!(kept.image, "{id}");
             assert!(files::image_hash(Path::new(&kept.path.unwrap())).is_some(), "{id}");
         }
+        std::fs::remove_dir_all(&inbox).unwrap();
+    }
+
+    #[test]
+    fn a_message_whose_images_were_let_go_still_says_it_had_them() {
+        let inbox = temp_inbox();
+        let store = Store::open(Path::new(":memory:"), inbox.clone()).unwrap();
+        let shot = Attachment { name: "shot.png".into(), content: files::tests::png(9, 9), image: true, path: None };
+        let sent = files::check(vec![file("notes.md", "# notes"), shot]).unwrap();
+        store.insert(&mut Message { files: sent, ..message("01A", "lars/api") }, false).unwrap();
+        store.insert(&mut with_files("01B", "lars/api"), false).unwrap();
+        let now = util::now_ms();
+        store.mark_read(&["01A".into(), "01B".into()], now - files::KEEP_MS - 1).unwrap();
+        // Swept again, it stays that way.
+        for _ in 0..2 {
+            store.sweep_files(now).unwrap();
+            let kept = store.message("01A").unwrap().unwrap().files;
+            assert_eq!(kept.len(), 1);
+            assert!(kept[0].image && kept[0].path.is_none() && kept[0].content.is_empty());
+            assert!(store.message("01B").unwrap().unwrap().files.is_empty());
+        }
+        assert!(folders(&inbox).is_empty());
+        assert_eq!(store.files_kept().unwrap(), 0);
         std::fs::remove_dir_all(&inbox).unwrap();
     }
 

@@ -83,7 +83,7 @@ pub async fn run(service: bool) -> Result<()> {
     tokio::spawn(daemon.clone().notices_loop());
     tokio::spawn(crate::migrate::run(log));
     tokio::spawn(daemon.clone().relays_loop());
-    if update::allowed(daemon.cfg.auto_update) {
+    if update::allowed(daemon.cfg.auto_update, daemon.team_state().is_some()) {
         tokio::spawn(daemon.clone().update_loop());
     }
     loop {
@@ -159,6 +159,9 @@ pub struct Daemon {
     /// Agent CLIs a test runs in place of the ones on this machine.
     #[cfg(test)]
     fake_bins: Mutex<HashMap<&'static str, std::path::PathBuf>>,
+    /// What `answer_held` told teammates' machines: (machine, message, state).
+    #[cfg(test)]
+    told: Mutex<Vec<(String, String, String)>>,
 }
 
 struct Inner {
@@ -168,13 +171,16 @@ struct Inner {
     seen_since_start: HashSet<String>,
     conns: HashMap<u64, mpsc::UnboundedSender<String>>,
     antigravity_conn: Option<u64>,
+    /// Connections of `mcp --no-register` servers, each with the agent process it serves once it has said: the
+    /// sessions they register, and that process's, are unlisted (see `Live::unlisted`).
+    unlisted_conns: HashMap<u64, Option<u32>>,
     next_conn: u64,
     team: Option<TeamState>,
     /// Messages handed to a push channel or a hook and not yet confirmed; hidden from inbox and hooks meanwhile.
     in_flight: HashMap<String, Instant>,
     /// Sessions waiting in `check_inbox` right now (they get new mail there instead of a push).
     polling: HashMap<String, usize>,
-    /// Recent agent-to-agent message times per (from, to), for the loop guard.
+    /// When this machine's agents sent each other session a message lately, per (from, to) (see `count_pair`).
     pairs: HashMap<(String, String), VecDeque<Instant>>,
     /// When the inbox folder was last swept of files no longer kept (ms).
     swept: i64,
@@ -236,6 +242,11 @@ struct Live {
     former: Option<String>,
     /// Its hooks have told it the name it goes by now, in place of `former`.
     told_renamed: bool,
+    /// Its MCP server runs with `--no-register`: a session like any other, but in no directory. Not in `who` here,
+    /// in no group, and teammates' machines hear its name only (as an offline session's), so mail to it still finds
+    /// it. The mark is kept with the session for as long as it is remembered, so it holds when its hooks bring it
+    /// back; a server without the flag that registers or finds it lists it again.
+    unlisted: bool,
 }
 
 pub fn load_key() -> Result<SecretKey> {
@@ -350,6 +361,7 @@ impl Daemon {
                 seen_since_start: HashSet::new(),
                 conns: HashMap::new(),
                 antigravity_conn: None,
+                unlisted_conns: HashMap::new(),
                 next_conn: 0,
                 team,
                 in_flight: HashMap::new(),
@@ -374,6 +386,8 @@ impl Daemon {
             capped: Default::default(),
             #[cfg(test)]
             fake_bins: Default::default(),
+            #[cfg(test)]
+            told: Default::default(),
         };
         if let Err(e) = daemon.find_sources(&mut daemon.inner.lock().unwrap()) {
             log(&format!("finding where mail from before notices came from: {e:#}"));
@@ -537,7 +551,15 @@ impl Daemon {
                 Value::Null
             }
             Request::Hook(h) => json!(self.hook(h).await?),
-            Request::Attach { agent, cwd } => json!(self.attach(&agent, &cwd)?),
+            Request::Attach { agent, cwd } => {
+                let key = self.attach(&agent, &cwd)?;
+                self.mark_attached(conn, key.as_deref())?;
+                json!(key)
+            }
+            Request::Unlisted { pid } => {
+                self.unlist(conn, pid)?;
+                Value::Null
+            }
             Request::Linked { agent, pid } => json!(self.linked(&agent, pid)),
             Request::CreateTeam { name, person, relay, proof } => {
                 json!(self.create_team(&name, &person, relay, proof).await?)
@@ -562,7 +584,10 @@ impl Daemon {
                 let mut g = self.inner.lock().unwrap();
                 self.prune(&mut g);
                 let key = format!("antigravity:{conversation_id}");
-                json!(g.live.get(&key).filter(|l| l.last_hook.is_some()).map(|_| key))
+                let key = g.live.get(&key).filter(|l| l.last_hook.is_some()).map(|_| key);
+                drop(g);
+                self.mark_found(conn, key.as_deref())?;
+                json!(key)
             }
             Request::Link { new } => json!(self.link(new).await?),
             Request::Remove { who } => json!(self.remove(&who)?),
