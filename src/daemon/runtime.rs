@@ -135,29 +135,27 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_restart_lets_a_slow_reply_out_first() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use std::{io::Write, os::fd::OwnedFd, os::unix::net::UnixStream};
         let (code, said) = in_a_daemon("a_restart_lets_a_slow_reply_out_first", || async {
             let d = Arc::new(super::super::test_daemon(Default::default()));
-            let (client, server) = tokio::net::UnixStream::pair().unwrap();
-            tokio::spawn(d.clone().serve(server));
-            let (rd, mut wr) = client.into_split();
+            let (mut client, server) = UnixStream::pair().unwrap();
+            server.set_nonblocking(true).unwrap();
+            tokio::spawn(d.clone().serve(tokio::net::UnixStream::from_std(server).unwrap()));
+            // Read by a process that outlives this one, which exits as soon as the reply is written.
+            Command::new("cat").stdin(OwnedFd::from(client.try_clone().unwrap())).spawn().unwrap();
             // An invite waits for the network's lock, so its reply is still owed when the restart is asked for.
             let busy = d.net_lock.lock().await;
-            wr.write_all(b"{\"id\":1,\"op\":\"invite\"}\n").await.unwrap();
+            client.write_all(b"{\"id\":1,\"op\":\"invite\"}\n").unwrap();
             while Arc::strong_count(&d.replies) == 1 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             d.restart_soon();
-            tokio::spawn(async move {
-                let reply = BufReader::new(rd).lines().next_line().await;
-                println!("got {reply:?}");
-            });
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
             drop(busy);
             tokio::time::sleep(Duration::from_secs(10)).await;
             println!("still running");
         });
         assert_eq!(code, Some(0), "{said}");
-        assert!(said.contains("got Ok(Some(") && !said.contains("still running"), "{said}");
+        assert!(said.contains("\"id\":1") && !said.contains("still running"), "{said}");
     }
 }
