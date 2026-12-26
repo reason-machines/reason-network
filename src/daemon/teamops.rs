@@ -22,8 +22,20 @@ fn is_private(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Where the store keeps the name of the team this machine was removed from, until its person is told.
+/// Where the store keeps the name of the team this machine was removed from, until it is in one again.
 const REMOVED_FROM: &str = "removed_from";
+/// …and that its person was told. (It starts with that key, so both go together.)
+const REMOVED_TOLD: &str = "removed_from:told";
+/// How the sentence that says so starts.
+pub const REMOVED: &str = "This computer was removed from ";
+
+/// Says that a teammate removed this machine from its team, if one did and it is in none since.
+fn removed_from(store: &crate::store::Store) -> Option<String> {
+    let team = store.get(REMOVED_FROM).ok().flatten()?;
+    // A teammate chose the name.
+    let team = crate::render::quoted(&team, team::SHOWN_NAME).map_or("its team".into(), |n| format!("the team {n}"));
+    Some(format!("{REMOVED}{team}."))
+}
 
 impl Daemon {
     pub fn team_state(&self) -> Option<TeamState> {
@@ -201,7 +213,8 @@ impl Daemon {
             let mut g = self.inner.lock().unwrap();
             // The person is told by the daemon that starts next: what this one starts may end with it.
             if let Some(team) = g.team.take().filter(|_| removed.contains(&me)) {
-                let _ = g.store.set(REMOVED_FROM, &team.shown_name());
+                let _ =
+                    g.store.delete_prefix(REMOVED_FROM).and_then(|()| g.store.set(REMOVED_FROM, &team.shown_name()));
             }
             let _ = self.save_team(&g);
             let _ = g.store.delete_prefix("presence:");
@@ -214,18 +227,18 @@ impl Daemon {
         }
     }
 
-    /// Tells the person, once, that a teammate removed this machine from its team (see `merge_state`), unless it is in
-    /// one again.
+    /// Tells the person, once, that a teammate removed this machine from its team (see `merge_state`). `team` says it
+    /// too, until the machine is in a team again: what is shown once can be missed.
     pub(super) fn tell_removed(&self) {
         let g = self.inner.lock().unwrap();
-        let Ok(Some(team)) = g.store.get(REMOVED_FROM) else { return };
+        if g.team.is_some() {
+            let _ = g.store.delete_prefix(REMOVED_FROM);
+            return;
+        }
+        let Some(removed) = removed_from(&g.store) else { return };
         // Not told if that can't be written down: it would be told at every start.
-        if g.store.delete_prefix(REMOVED_FROM).is_ok() && g.team.is_none() {
-            // A teammate chose the name.
-            let team = crate::render::quoted(&team, 60).map_or("its team".into(), |name| format!("the team {name}"));
-            super::notify::tell(format!(
-                "This computer was removed from {team}. Its agents can't message teammates until it joins again."
-            ));
+        if matches!(g.store.get(REMOVED_TOLD), Ok(None)) && g.store.set(REMOVED_TOLD, "").is_ok() {
+            super::notify::tell(format!("{removed} Its agents can't message teammates until it joins again."));
         }
     }
 
@@ -553,9 +566,13 @@ impl Daemon {
     }
 
     pub(super) fn team_info(&self) -> Result<TeamInfo> {
-        let team = self
-            .team_state()
-            .ok_or_else(|| anyhow!("not in a team yet: `{CLI} init <team>` or `{CLI} join <invite>`"))?;
+        let team = self.team_state().ok_or_else(|| {
+            let how = format!("`{CLI} init <team>` or `{CLI} join <invite>`");
+            match removed_from(&self.inner.lock().unwrap().store) {
+                Some(removed) => anyhow!("not in a team any more: {how}. {removed}"),
+                None => anyhow!("not in a team yet: {how}"),
+            }
+        })?;
         {
             let g = self.inner.lock().unwrap();
             let mut dims =
@@ -764,6 +781,21 @@ fn sign_in_needs_a_link(invite_text: &str, proof: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_machine_says_so_until_it_is_in_a_team_again() {
+        let d = super::super::test_daemon(crate::config::Config { person: Some("eve".into()), ..Default::default() });
+        let said = || d.team_info().err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(said().starts_with("not in a team yet"), "{}", said());
+        d.inner.lock().unwrap().store.set(REMOVED_FROM, "vi\"bes\nx").unwrap();
+        assert!(said().starts_with("not in a team any more"), "{}", said());
+        assert!(said().ends_with("This computer was removed from the team \"vi'bes x\"."), "{}", said());
+        let team = TeamState::found("acme", &d.person, &d.machine, &d.key);
+        d.inner.lock().unwrap().team = Some(team);
+        d.tell_removed();
+        d.inner.lock().unwrap().team = None;
+        assert!(said().starts_with("not in a team yet"), "{}", said());
+    }
 
     #[test]
     fn remove_a_person_keeps_another_persons_machine_of_that_name() {

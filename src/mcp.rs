@@ -498,7 +498,7 @@ impl ReasonNetworkMcp {
         notice: Option<&RequestContext<RoleServer>>,
     ) -> CallToolResult {
         let join = match self.link.call::<TeamInfo>(Request::Team).await {
-            Err(e) if e.to_string().contains("not in a team") => Some(join_hint()),
+            Err(e) if e.to_string().contains("not in a team") => Some(join_hint(&e.to_string())),
             _ => None,
         };
         match res {
@@ -615,14 +615,18 @@ fn failure(e: anyhow::Error) -> CallToolResult {
 }
 
 /// Getting this machine into a team: the Reason CLI does it, or a team link with this binary's own path.
-fn join_hint() -> String {
+/// `why`: the daemon's error, which says so if the machine was in a team and was removed.
+fn join_hint(why: &str) -> String {
+    let removed = why.contains(crate::daemon::REMOVED);
     if crate::managed() {
-        return "This machine isn't on a Reason Network yet: ask your user to run `reason network`.".into();
+        let why = if removed { "was removed from its Reason Network" } else { "isn't on a Reason Network yet" };
+        return format!("This machine {why}: ask your user to run `reason network`.");
     }
+    let why = if removed { "was removed from its team" } else { "isn't in a team yet" };
     let exe = crate::setup::exe()
         .map_or_else(|_| crate::AGENT_NAME.into(), |p| crate::setup::shell_cmd(&p, "").trim_end().to_string());
     format!(
-        "This machine isn't in a team yet. Ask your user for the team link and the name teammates should see, then run \
+        "This machine {why}. Ask your user for the team link and the name teammates should see, then run \
          `{exe} join '<link>' --as <name>`; to start a team instead, `{exe} init <team> --as <name>`."
     )
 }
@@ -634,6 +638,13 @@ fn claude_dir_of(agent: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_removed_machines_agents_hear_why_it_has_no_team() {
+        let why = format!("not in a team any more: join. {}the team \"acme\".", crate::daemon::REMOVED);
+        assert!(super::join_hint(&why).starts_with("This machine was removed from its"), "{}", super::join_hint(&why));
+        assert!(super::join_hint("not in a team yet").starts_with("This machine isn't "));
+    }
+
     #[test]
     fn the_instructions_ask_for_an_approval() {
         let rules = super::SKILL.split_whitespace().collect::<Vec<_>>().join(" ");

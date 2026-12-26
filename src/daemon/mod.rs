@@ -14,6 +14,8 @@ mod sessions;
 mod teamops;
 pub(crate) mod update;
 
+pub use teamops::REMOVED;
+
 use crate::{
     config::Config,
     git::{self, GitInfo},

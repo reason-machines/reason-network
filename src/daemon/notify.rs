@@ -41,12 +41,12 @@ impl Daemon {
 }
 
 /// Tells this machine's person `body`, from Reason Network itself, where there is a desktop: for what is said only once,
-/// so on macOS it is a window. Notifications there come from Script Editor, which shows none until the person allows
+/// so on macOS it is a window (`NOTICE`). Notifications there come from Script Editor, which shows none until the person allows
 /// them in System Settings, and macOS doesn't ask.
 pub(super) fn tell(body: String) {
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
-        let cmd = window(NOTICE, &body);
+        let cmd = window(NOTICE, &body, super::ask::icon());
         #[cfg(not(target_os = "macos"))]
         let cmd = command("Reason Network", &body);
         if let Some(cmd) = cmd {
@@ -68,6 +68,7 @@ fn show(mut cmd: Command) {
 #[cfg(target_os = "macos")]
 const NOTICE: &str = r#"ObjC.import("Cocoa")
 function run([title, body, icon]) {
+  if (!Number($.NSScreen.screens.count)) return
   const app = $.NSApplication.sharedApplication
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
   const alert = $.NSAlert.alloc.init
@@ -82,7 +83,6 @@ function run([title, body, icon]) {
   const panel = alert.window
   panel.styleMask = panel.styleMask | 128 // non-activating
   panel.level = 8
-  panel.becomesKeyOnlyIfNeeded = true
   panel.collectionBehavior = 1 | 256 // on every Space, and over full-screen apps
   panel.center
   panel.orderFrontRegardless
@@ -90,9 +90,9 @@ function run([title, body, icon]) {
 }"#;
 
 #[cfg(target_os = "macos")]
-fn window(script: &str, body: &str) -> Option<Command> {
+fn window(script: &str, body: &str, icon: Option<std::path::PathBuf>) -> Option<Command> {
     let mut cmd = crate::util::no_window(Command::new(agent::find_bin("osascript")?));
-    let icon = super::ask::icon().map(|p| p.display().to_string()).unwrap_or_default();
+    let icon = icon.map(|p| p.display().to_string()).unwrap_or_default();
     cmd.args(["-l", "JavaScript", "-e", script, "Reason Network", body, &icon]);
     Some(cmd)
 }
@@ -286,8 +286,8 @@ mod mac_tests {
         assert_eq!(NOTICE.matches("  panel.orderFrontRegardless\n").count(), 1);
         let unseen = NOTICE.replace("  panel.orderFrontRegardless\n", "  panel.alphaValue = 0\n");
         let run = |script: &str| {
-            let mut child = window(script, "Removed from the team \"acme\".").unwrap().spawn().unwrap();
-            let until = Instant::now() + Duration::from_secs(8);
+            let mut child = window(script, "Removed from the team \"acme\".", None).unwrap().spawn().unwrap();
+            let until = Instant::now() + Duration::from_secs(3);
             while Instant::now() < until {
                 if let Some(ended) = child.try_wait().unwrap() {
                     return Some(ended.success());
