@@ -123,10 +123,11 @@ pub struct ReasonNetworkMcp {
     tool_router: ToolRouter<Self>,
 }
 
-pub async fn run() -> Result<()> {
+/// With `unlisted` (`mcp --no-register`), the sessions it registers are in no directory (see [`Request::Unlisted`]).
+pub async fn run(unlisted: bool) -> Result<()> {
     let (tx, mut events) = mpsc::unbounded_channel();
     let server = ReasonNetworkMcp {
-        link: Link::new(Some(tx)),
+        link: if unlisted { Link::unlisted(tx) } else { Link::new(Some(tx)) },
         env_agent: agent::detect_env(),
         claude: Default::default(),
         client_agent: Default::default(),
@@ -146,8 +147,12 @@ pub async fn run() -> Result<()> {
     // first tool call. The pause skips health checks (`claude mcp list`) that connect and leave at once.
     let (s, peer) = (server.clone(), service.peer().clone());
     tokio::spawn(async move {
+        // `--no-register` says whom it serves at once, and though no tool is ever called: its agent's hooks, or Claude
+        // Code's registry, make its sessions known meanwhile. Again after the pause, for a process found only then.
+        s.unlist(s.agent(&peer, None)).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         let agent = s.agent(&peer, None);
+        s.unlist(agent).await;
         if agent::multiplexed(agent) || off_here() {
             return;
         }
@@ -181,7 +186,7 @@ pub async fn run() -> Result<()> {
 #[tool_router]
 impl ReasonNetworkMcp {
     #[tool(
-        description = "Check your outgoing messages without resending: queued, accepted, handed_to_agent, replied, rejected or expired. Remote agent handoff may be unobserved; accepted does not mean read. Receipts become unknown after seven days.",
+        description = "Check your outgoing messages without resending: queued, accepted, handed_to_agent, replied, rejected or expired. Remote agent handoff may be unobserved; accepted does not mean read. Any session on the sending machine can check a message; one another session sent names it as sentBy. Receipts become unknown after seven days.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn message_status(
@@ -372,8 +377,20 @@ impl ReasonNetworkMcp {
         }
     }
 
+    /// `--no-register`: tells the daemon which agent process this serves, whose sessions are then unlisted however
+    /// they become known (its hooks, Claude Code's registry), also one that never calls a tool of a server several
+    /// sessions share.
+    async fn unlist(&self, agent: &str) {
+        if self.link.unlists()
+            && let Some(pid) = if agent == agent::CLAUDE_CODE { agent::claude_pid() } else { agent::agent_process() }
+        {
+            self.link.unlist_process(pid).await;
+        }
+    }
+
     async fn session_for(&self, ctx: &RequestContext<RoleServer>, explicit: Option<&str>) -> Result<String> {
         let agent = self.agent(&ctx.peer, Some(&ctx.meta));
+        self.unlist(agent).await;
         if agent == "antigravity" {
             let id = explicit.map(str::to_string).or_else(|| agent::meta_session_id(&ctx.meta));
             let found: Option<String> = match id {
@@ -518,7 +535,7 @@ pub(crate) fn agent_files_in(paths: &[String], cwd: &str) -> Result<Vec<Attachme
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let root = crate::git::lookup(cwd).root.unwrap_or_else(|| cwd.to_string());
+    let root = crate::git::lookup(cwd).and_then(|g| g.root).unwrap_or_else(|| cwd.to_string());
     let confine =
         crate::files::Confine::new(std::path::Path::new(&root), &crate::paths::user_home(), &crate::paths::home())?
             .with_folders(crate::config::Config::load());
