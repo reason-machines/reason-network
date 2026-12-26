@@ -529,6 +529,10 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 }
             };
             print!("{}", shown(&render::send_result(&r)));
+            // Queued mail is accepted. A mixed receipt may also have delivered mail, so don't signal a total failure.
+            if !r.recipients.is_empty() && r.recipients.iter().all(|rc| rc.state == "refused") {
+                bail!("message refused");
+            }
         }
         Cmd::Status { doing, name } => {
             let Some(key) = current_session() else {
