@@ -136,6 +136,13 @@ pub async fn onboard(
                 }
                 Err(e) => {
                     sp.error(crate::shown(&format!("{e:#}")));
+                    if let Some(p) = invited_person(&e.to_string())
+                        && confirm(format!("Join as {p}?")).initial_value(true).interact()?
+                    {
+                        person = p;
+                        invite = Some(text);
+                        continue;
+                    }
                     if !confirm("Try again?").initial_value(true).interact()? {
                         return Err(anyhow!("not joined"));
                     }

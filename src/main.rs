@@ -231,7 +231,7 @@ enum Cmd {
     /// Join a team with a team link (or an invite code)
     Join {
         invite: Option<String>,
-        /// Your name in the team (default: $USER)
+        /// Your name in the team (default: the one an `invite --me` code is for, else $USER)
         #[arg(long = "as")]
         person: Option<String>,
         #[arg(long)]
@@ -628,8 +628,14 @@ async fn cli(cmd: Cmd) -> Result<()> {
         }
         Cmd::Join { invite, person, no_setup, proof, json } => {
             let Some(invite) = invite else { bail!("give the invite code: `{CLI} join <code>`") };
-            let req = Request::Join { ticket: invite, person: default_person(person), proof };
-            let t: TeamInfo = link.call(req).await?;
+            let named = person.is_some() || proof.is_some();
+            let req = |person| Request::Join { ticket: invite.clone(), person, proof: proof.clone() };
+            let mut joined = link.call::<TeamInfo>(req(default_person(person))).await;
+            // Nobody gave a name, and the invite is for one person's own machines: it says whose.
+            if !named && let Some(p) = joined.as_ref().err().and_then(|e| invited_person(&e.to_string())) {
+                joined = link.call(req(p)).await;
+            }
+            let t = joined?;
             wait_exit(daemon_pid()).await;
             let agents = if no_setup || !json { None } else { Some(setup::quietly().await?) };
             if !json {
