@@ -40,7 +40,9 @@ const REFRESH: usize = 104;
 const COPY_ADDRESS: usize = 105;
 const COPY_LINK: usize = 106;
 
-const AWAY: &str = "Local daemon unavailable. Run reason-network who to start it, then refresh.";
+fn away() -> String {
+    format!("Local daemon unavailable. Run `{} who` to start it, then refresh.", crate::CLI)
+}
 
 enum Command {
     Refresh,
@@ -70,6 +72,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             }
             (ACTION, Some(ui)) => ui.action(wp),
             (UPDATED, Some(ui)) => ui.receive(),
+            // On opening, and coming back from another window: the keyboard goes to the search.
+            (WM_SETFOCUS, Some(ui)) => {
+                SetFocus(ui.search);
+            }
             (WM_SIZE, Some(ui)) => ui.resized(wp == SIZE_MINIMIZED as usize),
             (WM_DPICHANGED, Some(ui)) => {
                 let rect = &*(lp as *const RECT);
@@ -136,7 +142,9 @@ fn open() -> Result<()> {
                 0 => return Ok(()),
                 _ => (),
             }
-            if message.message == WM_KEYDOWN && message.wParam == b'F' as usize && GetKeyState(VK_CONTROL as i32) < 0 {
+            // Not with Alt: AltGr is both, and types a character on some keyboards.
+            let ctrl = GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_MENU as i32) >= 0;
+            if message.message == WM_KEYDOWN && message.wParam == b'F' as usize && ctrl {
                 SetFocus(ui.search);
             } else if IsDialogMessageW(ui.window, &message) == 0 {
                 TranslateMessage(&message);
@@ -487,7 +495,7 @@ impl Ui {
                         .collect();
                     fill(self.machines, &mut self.machine_rows.borrow_mut(), rows);
                 } else {
-                    set_text(self.status, AWAY);
+                    set_text(self.status, &away());
                 }
                 self.render_sessions();
             }
@@ -651,7 +659,12 @@ fn copy(hwnd: HWND, text: &str) -> bool {
     // freed once.
     unsafe {
         let mut copied = false;
-        if OpenClipboard(hwnd) != 0 {
+        // Another program may have it open for a moment.
+        let opened = (0..5).any(|i| {
+            std::thread::sleep(Duration::from_millis(10 * i));
+            OpenClipboard(hwnd) != 0
+        });
+        if opened {
             copied = EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT, block).is_null();
             CloseClipboard();
         }
@@ -677,7 +690,8 @@ async fn poll(mut commands: mpsc::Receiver<Command>, updates: mpsc::Sender<Updat
         let update = match command {
             Command::Refresh => {
                 let who = Request::Who { me: None, filter: None, all: false };
-                Update::Directory(link.call_within(who, Duration::from_secs(2)).await.ok())
+                // Longer than `Who` itself waits for git in a folder that doesn't answer (2 s).
+                Update::Directory(link.call_within(who, Duration::from_secs(4)).await.ok())
             }
             Command::CopyTeamLink => {
                 match link.call_within::<LinkInfo>(Request::Link { new: false }, Duration::from_secs(7)).await {
@@ -834,7 +848,7 @@ mod tests {
     fn a_lost_daemon_is_never_shown_as_live() {
         let (ui, _received) = window();
         show(&ui, None);
-        assert_eq!(get_text(ui.status), AWAY);
+        assert_eq!(get_text(ui.status), away());
         assert!(!link_enabled(&ui));
         show(&ui, Some(directory()));
         assert!(get_text(ui.status).starts_with("Live directory"));
