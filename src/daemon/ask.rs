@@ -658,7 +658,7 @@ fn dialog(
 
 /// At most `max` characters of `text` as the person should see it (`util::printable`: what shows is what is there),
 /// marked where it is cut.
-fn clip(text: &str, max: usize) -> String {
+pub(super) fn clip(text: &str, max: usize) -> String {
     let t = util::printable(text).trim().to_string();
     if t.chars().count() <= max { t } else { format!("{}…", t.chars().take(max).collect::<String>().trim_end()) }
 }
@@ -674,7 +674,7 @@ pub(super) fn asker_bin(name: &str, system: &[&str]) -> Option<std::path::PathBu
 
 /// Reason's icon for the panel, kept beside the network's database.
 #[cfg(target_os = "macos")]
-fn icon() -> Option<std::path::PathBuf> {
+pub(super) fn icon() -> Option<std::path::PathBuf> {
     const ICON: &[u8] = include_bytes!("../../assets/reason.icns");
     let path = crate::paths::home().join("reason.icns");
     keep(&path, ICON).ok()?;
