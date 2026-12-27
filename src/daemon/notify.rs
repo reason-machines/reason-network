@@ -9,7 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// At most one notification per person sending in this time: a looping agent can't flood the screen.
+/// At most one notification per person sending in this time: a looping agent can't flood the screen. Not with
+/// `popups`, where the person asked for every message.
 const GAP: Duration = Duration::from_secs(60);
 /// Older than this (it waited in an outbox while this machine was off), it no longer pops up.
 const STALE_MS: i64 = 15 * 60 * 1000;
@@ -23,12 +24,13 @@ impl Daemon {
         }
         let person = msg.from.split('/').next().unwrap_or_default().to_string();
         let title = match msg.to.split_once('/') {
-            Some((_, session)) => format!("{} → {session}", msg.from),
+            Some((to, session)) if to == self.person => format!("{} → {session}", msg.from),
+            Some(_) => format!("{} → {}", msg.from, msg.to),
             None => msg.from.clone(),
         };
         let mut shown = self.shown.lock().unwrap();
         shown.retain(|_, at| at.elapsed() < GAP);
-        if shown.contains_key(&person) {
+        if !self.cfg.popups && shown.contains_key(&person) {
             return (false, format!("not popped up: {} had one from {person} a moment ago", self.machine));
         }
         let Some(mut cmd) = command(&title, &util::one_line(&msg.body, 200)) else {
