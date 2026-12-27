@@ -163,8 +163,7 @@ impl Link {
     /// A bounded local query for interactive views; timed-out requests leave no pending reply behind.
     #[cfg(windows)]
     pub async fn call_within<T: DeserializeOwned>(self: &Arc<Self>, req: Request, limit: Duration) -> Result<T> {
-        let conn =
-            tokio::time::timeout(limit, self.connect()).await.map_err(|_| anyhow!("daemon connection timed out"))??;
+        let conn = tokio::time::timeout(limit, self.connect()).await.context("daemon connection timed out")??;
         let value = self.raw_within(&conn, &req, limit).await?;
         Ok(serde_json::from_value(value)?)
     }
