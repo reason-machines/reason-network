@@ -7,6 +7,7 @@ mod codex;
 mod config;
 mod daemon;
 mod debuglog;
+mod desktop;
 mod doing;
 mod files;
 mod git;
@@ -352,6 +353,13 @@ enum Cmd {
     },
     /// Local JSON-lines transport for native agent adapters
     Bridge,
+    /// Open a window with the team, its machines and their sessions
+    #[cfg(windows)]
+    Desktop {
+        /// Be the window, instead of starting it on its own
+        #[arg(long, hide = true)]
+        window: bool,
+    },
     /// Run the App-managed Antigravity delivery sidecar
     #[command(hide = true)]
     AntigravitySidecar,
@@ -388,6 +396,10 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
         Some(Cmd::Mcp { no_register }) => mcp::run(no_register || paths::env_var_os("NO_REGISTER").is_some()).await,
         Some(Cmd::AntigravitySidecar) => antigravity::run().await,
         Some(Cmd::Bridge) => bridge::run().await,
+        #[cfg(windows)]
+        Some(Cmd::Desktop { window: true }) => desktop::run(),
+        #[cfg(windows)]
+        Some(Cmd::Desktop { window: false }) => desktop::start(),
         // Blocks this (the main) thread with AppKit's event loop; its daemon calls run on the runtime's workers.
         Some(Cmd::Tray) => tray::run(),
         Some(Cmd::Endpoint) => {
@@ -813,6 +825,8 @@ async fn cli(cmd: Cmd) -> Result<()> {
         | Cmd::Endpoint => {
             unreachable!("handled in main")
         }
+        #[cfg(windows)]
+        Cmd::Desktop { .. } => unreachable!("handled in main"),
     }
     Ok(())
 }
