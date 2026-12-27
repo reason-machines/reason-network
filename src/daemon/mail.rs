@@ -571,6 +571,9 @@ impl Daemon {
                 if notify && here && state != "refused" {
                     note = format!("{note}; {}", self.notify(&msg).1);
                 }
+                if self.cfg.popups && !here && state != "refused" {
+                    self.notify(&msg);
+                }
                 res.recipients.push(Recipient { address: shown, state, note });
                 let _ = g.store.send_outcome(&msg.id, &res.recipients.last().expect("just added").state);
             }
@@ -1215,7 +1218,12 @@ impl Daemon {
                 Some(key) => self.deliver(&mut g, &key, vec![msg.clone()], msg.wake),
                 None => self.deliver_offline(&mut g, remembered.as_ref(), vec![msg.clone()], msg.wake),
             };
-            if msg.notify { (state, format!("{note}; {}", self.notify(&msg).1)) } else { (state, note) }
+            // Only a sender that asked for the pop-up is told of it.
+            let popped = (msg.notify || self.cfg.popups).then(|| self.notify(&msg).1);
+            match popped.filter(|_| msg.notify) {
+                Some(popped) => (state, format!("{note}; {popped}")),
+                None => (state, note),
+            }
         };
         self.arrived.notify_waiters();
         // The sender's session can be answered right away, before its machine's next presence names it.

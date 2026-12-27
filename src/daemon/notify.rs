@@ -1,6 +1,7 @@
-//! Desktop notifications, for a message that needs the person and not only their agent (`notify`). Shown with
-//! what the system has: osascript on macOS, notify-send on Linux, a toast from Windows PowerShell. Where there is
-//! nothing to show one with, the sender is told; people turn them off in their system's notification settings.
+//! Desktop notifications, for a message that needs the person and not only their agent (`notify`), or for every one to
+//! and from teammates (`popups`). Shown with what the system has: osascript on macOS, notify-send on Linux, a toast
+//! from Windows PowerShell. Where there is nothing to show one with, the sender is told; people turn them off in their
+//! system's notification settings.
 
 use super::{Daemon, log};
 use crate::{agent, proto::Message, util};
@@ -9,7 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// At most one notification per person sending in this time: a looping agent can't flood the screen.
+/// At most one notification per person sending in this time: a looping agent can't flood the screen. With
+/// `popups` the person asked for every message between sessions, so only one to the person alone (no session) counts.
 const GAP: Duration = Duration::from_secs(60);
 /// Older than this (it waited in an outbox while this machine was off), it no longer pops up.
 const STALE_MS: i64 = 15 * 60 * 1000;
@@ -23,18 +25,22 @@ impl Daemon {
         }
         let person = msg.from.split('/').next().unwrap_or_default().to_string();
         let title = match msg.to.split_once('/') {
-            Some((_, session)) => format!("{} → {session}", msg.from),
+            Some((to, session)) if to == self.person => format!("{} → {session}", msg.from),
+            Some(_) => format!("{} → {}", msg.from, msg.to),
             None => msg.from.clone(),
         };
         let mut shown = self.shown.lock().unwrap();
         shown.retain(|_, at| at.elapsed() < GAP);
-        if shown.contains_key(&person) {
+        let limited = !self.cfg.popups || !msg.to.contains('/');
+        if limited && shown.contains_key(&person) {
             return (false, format!("not popped up: {} had one from {person} a moment ago", self.machine));
         }
         let Some(cmd) = command(&title, &util::one_line(&msg.body, 200)) else {
             return (false, format!("not popped up: {} has no desktop to show it on", self.machine));
         };
-        shown.insert(person, Instant::now());
+        if limited {
+            shown.insert(person, Instant::now());
+        }
         std::thread::spawn(move || show(cmd));
         (true, format!("popped up for {} ({})", self.person, self.machine))
     }

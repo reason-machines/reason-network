@@ -361,6 +361,13 @@ pub fn error_code(error: &str) -> Option<&'static str> {
     }
 }
 
+/// Whose own machines an invite is for, when that is why it was refused (as every build says it). It is another
+/// machine's text, so it only counts if it is a name as `slug` writes them.
+pub fn invited_person(error: &str) -> Option<String> {
+    let name = error.strip_prefix("this invite is for ")?.strip_suffix("'s own machines")?;
+    (!name.is_empty() && crate::util::slug(name) == name).then(|| name.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -680,6 +687,16 @@ mod tests {
         // Anything else, and every success, has none.
         assert_eq!(reply("this sign-in proof expired; sign in again").get("code"), None);
         assert_eq!(serde_json::to_value(Reply::ok(7, serde_json::json!(1))).unwrap().get("code"), None);
+    }
+
+    #[test]
+    fn an_invite_for_someones_own_machines_says_whose_in_a_plain_name() {
+        let said = |name: &str| invited_person(&format!("this invite is for {name}'s own machines"));
+        assert_eq!(said("alex-2").as_deref(), Some("alex-2"));
+        for bad in ["", "Alex", "alex smith", "alex-", "alex\u{1b}[2J", "a".repeat(41).as_str()] {
+            assert_eq!(said(bad), None, "{bad:?}");
+        }
+        assert_eq!(invited_person("this invite is for a different team"), None);
     }
 
     #[test]
