@@ -227,7 +227,9 @@ sign in with Reason, and their computer joins with a sign-in proof (see below). 
 (`reason-network invite --code`, ~41 bits) derive a temporary iroh key the inviting machine listens on, for joining
 without signing in. A code can't show the joiner which team answers it (whoever listens on
 the code's key knows the code, so could make up a team), so a sign-in never joins with one: only with a link, which
-names the team. Links are `rn1-…` (older builds wrote `tincan1…`, with the same payload; both are read). After `init`
+names the team. An invite made with `--me` lets in only another of that person's own machines: any other name is refused,
+with whose invite it is, which `join` without `--as` then takes as the name (the guided join asks first).
+Links are `rn1-…` (older builds wrote `tincan1…`, with the same payload; both are read). After `init`
 and `join` the CLI prints the invite line, `Join the Reason Network: <team link>`, and `link` (or `invite`) shows it
 again. Agents never get it from `list_team`, `who` or `team --json`: a reusable way in has no place in an agent's
 context, which ends up in its provider's logs; `list_team` tells them their user runs `reason-network invite`.

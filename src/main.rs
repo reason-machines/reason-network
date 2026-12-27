@@ -7,6 +7,7 @@ mod codex;
 mod config;
 mod daemon;
 mod debuglog;
+mod desktop;
 mod doing;
 mod files;
 mod git;
@@ -231,7 +232,7 @@ enum Cmd {
     /// Join a team with a team link (or an invite code)
     Join {
         invite: Option<String>,
-        /// Your name in the team (default: $USER)
+        /// Your name in the team (default: the one an `invite --me` code is for, else $USER)
         #[arg(long = "as")]
         person: Option<String>,
         #[arg(long)]
@@ -352,6 +353,13 @@ enum Cmd {
     },
     /// Local JSON-lines transport for native agent adapters
     Bridge,
+    /// Open a window with the team, its machines and their sessions
+    #[cfg(windows)]
+    Desktop {
+        /// Be the window, instead of starting it on its own
+        #[arg(long, hide = true)]
+        window: bool,
+    },
     /// Run the App-managed Antigravity delivery sidecar
     #[command(hide = true)]
     AntigravitySidecar,
@@ -363,7 +371,14 @@ enum Cmd {
 fn main() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
-    daemon::runtime::build(matches!(cmd, Some(Cmd::Daemon { .. }))).block_on(command(cmd))
+    // What it exits with if its runtime dies.
+    let code = match cmd {
+        Some(Cmd::Daemon { .. }) => daemon::runtime::DIED,
+        // A hook never fails its agent.
+        Some(Cmd::Hook { .. }) => 0,
+        _ => 1,
+    };
+    daemon::runtime::build(code).block_on(command(cmd))
 }
 
 async fn command(cmd: Option<Cmd>) -> Result<()> {
@@ -381,6 +396,10 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
         Some(Cmd::Mcp { no_register }) => mcp::run(no_register || paths::env_var_os("NO_REGISTER").is_some()).await,
         Some(Cmd::AntigravitySidecar) => antigravity::run().await,
         Some(Cmd::Bridge) => bridge::run().await,
+        #[cfg(windows)]
+        Some(Cmd::Desktop { window: true }) => desktop::run(),
+        #[cfg(windows)]
+        Some(Cmd::Desktop { window: false }) => desktop::start(),
         // Blocks this (the main) thread with AppKit's event loop; its daemon calls run on the runtime's workers.
         Some(Cmd::Tray) => tray::run(),
         Some(Cmd::Endpoint) => {
@@ -621,8 +640,14 @@ async fn cli(cmd: Cmd) -> Result<()> {
         }
         Cmd::Join { invite, person, no_setup, proof, json } => {
             let Some(invite) = invite else { bail!("give the invite code: `{CLI} join <code>`") };
-            let req = Request::Join { ticket: invite, person: default_person(person), proof };
-            let t: TeamInfo = link.call(req).await?;
+            let named = person.is_some() || proof.is_some();
+            let req = |person| Request::Join { ticket: invite.clone(), person, proof: proof.clone() };
+            let mut joined = link.call::<TeamInfo>(req(default_person(person))).await;
+            // Nobody gave a name, and the invite is for one person's own machines: it says whose.
+            if !named && let Some(p) = joined.as_ref().err().and_then(|e| invited_person(&e.to_string())) {
+                joined = link.call(req(p)).await;
+            }
+            let t = joined?;
             wait_exit(daemon_pid()).await;
             let agents = if no_setup || !json { None } else { Some(setup::quietly().await?) };
             if !json {
@@ -800,6 +825,8 @@ async fn cli(cmd: Cmd) -> Result<()> {
         | Cmd::Endpoint => {
             unreachable!("handled in main")
         }
+        #[cfg(windows)]
+        Cmd::Desktop { .. } => unreachable!("handled in main"),
     }
     Ok(())
 }
