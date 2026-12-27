@@ -130,6 +130,41 @@ if link:
     except AssertionError as e:
         check("`Reason Network` after joining shows the team", False, str(e))
 
+
+def own_invite():
+    # The long form of the code: it finds alex's machine without an address lookup.
+    r = subprocess.run([BIN, "invite", "--me"], env=env("alex"), stdin=subprocess.DEVNULL, capture_output=True,
+                       text=True, timeout=60)
+    m = re.search(r"long form instead: \S+ join (\S+)", r.stdout)
+    assert m, r.stdout + r.stderr
+    return m.group(1)
+
+
+# Two more computers of alex's, where the login name is another.
+mini, nuc = ({**env(who), "USER": "ally"} for who in ("mini", "nuc"))
+if link:
+    try:
+        code = own_invite()
+        for args, want, name in (
+            (["--as", "ally"], "this invite is for alex's own machines", "another name given with --as is still refused"),
+            ([], "Joined team the boys as alex on mini-box.", "without --as, `invite --me`'s code gives the name"),
+        ):
+            r = subprocess.run([BIN, "join", code, *args, "--no-setup"], env=mini, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=120)
+            check(name, want in r.stdout + r.stderr, r.stdout + r.stderr)
+        t = Term(["join", own_invite()], nuc)
+        t.expect(r"What should teammates call you\?")
+        t.send("ally" + ENTER)
+        t.expect(r"this invite is for alex's own machines", timeout=90)
+        t.expect(r"Join as alex\?")
+        t.send(ENTER)
+        t.expect(r"Joined team the boys as alex on nuc-box", timeout=90)
+        t.expect(r"You're in")
+        t.wait()
+        check("the guided join offers the name the code is for", True)
+    except (AssertionError, subprocess.TimeoutExpired) as e:
+        check("joining with alex's own code", False, str(e))
+
 t = Term(["join"], env("sam"))
 try:
     t.expect(r"What should teammates call you\?")
@@ -173,7 +208,7 @@ for who, extra, shown in (("pat", {}, FORGED), ("gem", {"GEMINI_CLI": "1"}, FORG
         check(f"{who} joins the oddly named team", False, str(e))
         t.wait()
 
-for who in ("alex", "alice", "bob", "sam", "mal", "pat", "gem", "una"):
+for who in ("alex", "alice", "bob", "mini", "nuc", "sam", "mal", "pat", "gem", "una"):
     stop(who)
 print(f"\n{sum(results)}/{len(results)} guided checks passed  (state in {D})")
 raise SystemExit(0 if all(results) else 1)
