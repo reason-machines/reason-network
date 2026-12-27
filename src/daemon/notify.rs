@@ -6,6 +6,8 @@
 
 use super::{Daemon, log};
 use crate::{agent, proto::Message, util};
+#[cfg(target_os = "macos")]
+use std::path::Path;
 use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -37,7 +39,7 @@ impl Daemon {
             return (false, format!("not popped up: {} had one from {person} a moment ago", self.machine));
         }
         #[cfg(target_os = "macos")]
-        if self.cfg.popups && window(&title, msg) {
+        if self.cfg.popups && window(&title, msg, &self.person) {
             if limited {
                 shown.insert(person, Instant::now());
             }
@@ -66,33 +68,48 @@ fn show(cmd: &mut Command) {
 #[cfg(target_os = "macos")]
 static WINDOWS: std::sync::Mutex<[bool; 5]> = std::sync::Mutex::new([false; 5]);
 
-/// Shows `msg` in a window of its own, if there is a place left: for an hour if its sender wanted the person
-/// (`notify`), else for half a minute.
+/// Shows `msg` in a window of its own, if there is a place left.
 #[cfg(target_os = "macos")]
-fn window(title: &str, msg: &Message) -> bool {
+fn window(title: &str, msg: &Message, person: &str) -> bool {
     let Some(bin) = super::ask::asker_bin("osascript", &["/usr/bin/osascript"]) else { return false };
     let mut open = WINDOWS.lock().unwrap();
     let Some(place) = open.iter().position(|taken| !taken) else { return false };
     open[place] = true;
-    let mut cmd = window_command(&bin, WINDOW, title, &msg.body, if msg.notify { 3600 } else { 30 }, place);
+    let (title, body, secs) = (title.to_string(), msg.body.clone(), stays(msg, person));
     std::thread::spawn(move || {
-        show(&mut cmd);
+        let icon = super::ask::icon();
+        show(&mut window_command(&bin, WINDOW, &title, &body, secs, place, icon.as_deref()));
         WINDOWS.lock().unwrap()[place] = false;
     });
     true
 }
 
+/// How many seconds the window of `msg` stays: an hour if its sender wanted this person (`notify`), else half a minute,
+/// as for a `notify` that goes out from here to someone else.
 #[cfg(target_os = "macos")]
-fn window_command(bin: &std::path::Path, script: &str, title: &str, body: &str, secs: u32, place: usize) -> Command {
+fn stays(msg: &Message, person: &str) -> u32 {
+    if msg.notify && msg.to.split('/').next() == Some(person) { 3600 } else { 30 }
+}
+
+#[cfg(target_os = "macos")]
+fn window_command(
+    bin: &Path,
+    script: &str,
+    title: &str,
+    body: &str,
+    secs: u32,
+    place: usize,
+    icon: Option<&Path>,
+) -> Command {
     let body = super::ask::clip(body, 600);
-    let icon = super::ask::icon().map(|p| p.display().to_string()).unwrap_or_default();
+    let icon = icon.map(|p| p.display().to_string()).unwrap_or_default();
     let mut cmd = util::no_window(Command::new(bin));
     cmd.args(["-l", "JavaScript", "-e", script, title, &body, &secs.to_string(), &place.to_string(), &icon]);
     cmd
 }
 
 /// A message in a floating window, top right, each a little below the one before. Like the panel of `ask_user` it
-/// shows over every app without taking the keyboard, but its one button only closes it.
+/// shows over every app without taking the keyboard, but below that panel, and its one button only closes it.
 #[cfg(target_os = "macos")]
 const WINDOW: &str = r#"ObjC.import("Cocoa")
 function run([title, body, secs, place, icon]) {
@@ -111,7 +128,7 @@ function run([title, body, secs, place, icon]) {
   // Titled and closable, non-activating: it doesn't take the keyboard from the app in front.
   const panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, 400, h + 64), 1 | 2 | 128, 2, false)
   panel.title = title
-  panel.level = 8
+  panel.level = 3
   panel.becomesKeyOnlyIfNeeded = true
   panel.collectionBehavior = 1 | 256 // on every Space, and over full-screen apps
   const put = (view, x, y, w, vh) => { view.frame = $.NSMakeRect(x, y, w, vh); panel.contentView.addSubview(view) }
@@ -314,20 +331,47 @@ mod tests {
 mod mac_tests {
     use super::*;
 
-    /// The window itself, invisible and silent, closed by its button long before its time is up.
+    /// Runs the window, invisible and silent, up for `secs` seconds, with `press` run as it opens: how long it was up.
+    fn shown_for(secs: u32, press: &str) -> Duration {
+        let mut script = WINDOW.to_string();
+        for (from, to) in [
+            ("\n  app.run\n", format!("\n{press}  app.run\n").as_str()),
+            ("  panel.orderFrontRegardless\n", "  panel.alphaValue = 0\n"),
+            ("sound.play", "sound.name"),
+        ] {
+            assert_eq!(script.matches(from).count(), 1, "{from}");
+            script = script.replace(from, to);
+        }
+        let bin = Path::new("/usr/bin/osascript");
+        let icon = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/reason.icns"));
+        let body = "long\n".repeat(200);
+        let start = Instant::now();
+        let out = window_command(bin, &script, "bob/web → api", &body, secs, 1, Some(icon)).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        start.elapsed()
+    }
+
     #[test]
     fn the_window_closes_on_ok() {
-        let run = "\n  app.run\n";
-        assert_eq!(WINDOW.matches(run).count(), 1);
-        let press = "\n  ok.performSelectorWithObjectAfterDelay(\"performClick:\", null, 0.3)\n  app.run\n";
-        let script = WINDOW
-            .replace(run, press)
-            .replace("  panel.orderFrontRegardless\n", "  panel.alphaValue = 0\n")
-            .replace("sound.play", "sound.name");
-        let bin = std::path::Path::new("/usr/bin/osascript");
-        let start = Instant::now();
-        let out = window_command(bin, &script, "bob/web → api", &"long\n".repeat(200), 60, 1).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert!(start.elapsed() < Duration::from_secs(50));
+        let press = "  ok.performSelectorWithObjectAfterDelay(\"performClick:\", null, 0.3)\n";
+        assert!(shown_for(60, press) < Duration::from_secs(50));
+    }
+
+    #[test]
+    fn the_window_closes_when_its_time_is_up() {
+        assert!(shown_for(2, "") >= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn only_a_message_that_wants_this_person_stays_an_hour() {
+        let stays = |to: &str, notify| {
+            let msg: Message = serde_json::from_value(serde_json::json!({
+                "id": "m", "from": "bob/web", "to": to, "body": "hi", "wake": true, "sent_at": 0, "notify": notify
+            }))
+            .unwrap();
+            super::stays(&msg, "ann")
+        };
+        assert_eq!((stays("ann/api", true), stays("ann", true)), (3600, 3600));
+        assert_eq!((stays("ann/api", false), stays("bob/web", true)), (30, 30));
     }
 }

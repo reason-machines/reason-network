@@ -624,7 +624,7 @@ Or paste the invite line into any agent.
 | `share_paths` | `false` | show teammates full working directories |
 | `share_unmanaged` | `false` | show teammates Claude Code sessions that don't have Reason Network loaded |
 | `tray` | `true` | macOS: show the menu bar icon while the background service runs |
-| `popups` | `false` | pop up every message between this computer's sessions and teammates, both ways, not only those sent with `notify`, and without its limit of one a minute; on macOS in a floating window that closes after 30 seconds (an hour with `notify`), up to 5 at a time and notifications beyond that (read when the daemon starts) |
+| `popups` | `false` | pop up every message between this computer's sessions and teammates, both ways, not only those sent with `notify`, and without its limit of one a minute; on macOS in a floating window that closes after 30 seconds (an hour for a `notify` to this person), up to 5 at a time and notifications beyond that (read when the daemon starts) |
 | `lan` | `true` | find teammates on the local network (mDNS) |
 | `auto_update` | `true` | install new releases when they come out (checked every few hours). A folder set by `REASON_NETWORK_HOME` (or `TINCAN_HOME`) needs a `config.toml` or team membership |
 | `reason` | `false` | list your live Reason sessions (set by `reason-network setup`) |

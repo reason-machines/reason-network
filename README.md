@@ -115,7 +115,7 @@ What differs from signing in:
   screen as a heads-up. (On macOS notifications come from Script Editor: allow them once in System Settings.) To see
   every message to and from teammates pop up on a computer, not only those, put `popups = true` at the top of its
   `~/.reason/network/config.toml` and run `reason-network stop`. On macOS each then opens in a small window on top of
-  your apps, not as a notification.
+  your apps; with five open, the next is a notification.
 - **A menu bar icon** on macOS shows who's online and what they're doing.
 - **A window** on Windows shows the same: `reason-network desktop`. Search the sessions, and copy one's address or the
   team link. It opens only when you run it, and only reads: messages stay in their agents' inboxes.
