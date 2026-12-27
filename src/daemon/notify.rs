@@ -2,6 +2,7 @@
 //! and from teammates (`popups`). Shown with what the system has: osascript on macOS, notify-send on Linux, a toast
 //! from Windows PowerShell. Where there is nothing to show one with, the sender is told; people turn them off in their
 //! system's notification settings.
+//! With `popups`, macOS shows a window instead: a notification there is a banner that is easy to miss.
 
 use super::{Daemon, log};
 use crate::{agent, proto::Message, util};
@@ -35,22 +36,100 @@ impl Daemon {
         if limited && shown.contains_key(&person) {
             return (false, format!("not popped up: {} had one from {person} a moment ago", self.machine));
         }
+        #[cfg(target_os = "macos")]
+        if self.cfg.popups && window(&title, msg) {
+            if limited {
+                shown.insert(person, Instant::now());
+            }
+            return (true, format!("popped up for {} ({})", self.person, self.machine));
+        }
         let Some(mut cmd) = command(&title, &util::one_line(&msg.body, 200)) else {
             return (false, format!("not popped up: {} has no desktop to show it on", self.machine));
         };
         if limited {
             shown.insert(person, Instant::now());
         }
-        std::thread::spawn(move || {
-            match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output() {
-                Ok(o) if o.status.success() => {}
-                Ok(o) => log(&format!("notification failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
-                Err(e) => log(&format!("notification failed: {e}")),
-            }
-        });
+        std::thread::spawn(move || show(&mut cmd));
         (true, format!("popped up for {} ({})", self.person, self.machine))
     }
 }
+
+fn show(cmd: &mut Command) {
+    match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => log(&format!("notification failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => log(&format!("notification failed: {e}")),
+    }
+}
+
+/// The windows open now, by place on the screen. When all are taken, a message shows as a notification.
+#[cfg(target_os = "macos")]
+static WINDOWS: std::sync::Mutex<[bool; 5]> = std::sync::Mutex::new([false; 5]);
+
+/// Shows `msg` in a window of its own, if there is a place left: for an hour if its sender wanted the person
+/// (`notify`), else for half a minute.
+#[cfg(target_os = "macos")]
+fn window(title: &str, msg: &Message) -> bool {
+    let Some(bin) = super::ask::asker_bin("osascript", &["/usr/bin/osascript"]) else { return false };
+    let mut open = WINDOWS.lock().unwrap();
+    let Some(place) = open.iter().position(|taken| !taken) else { return false };
+    open[place] = true;
+    let mut cmd = window_command(&bin, WINDOW, title, &msg.body, if msg.notify { 3600 } else { 30 }, place);
+    std::thread::spawn(move || {
+        show(&mut cmd);
+        WINDOWS.lock().unwrap()[place] = false;
+    });
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn window_command(bin: &std::path::Path, script: &str, title: &str, body: &str, secs: u32, place: usize) -> Command {
+    let body = super::ask::clip(body, 600);
+    let icon = super::ask::icon().map(|p| p.display().to_string()).unwrap_or_default();
+    let mut cmd = util::no_window(Command::new(bin));
+    cmd.args(["-l", "JavaScript", "-e", script, title, &body, &secs.to_string(), &place.to_string(), &icon]);
+    cmd
+}
+
+/// A message in a floating window, top right, each a little below the one before. Like the panel of `ask_user` it
+/// shows over every app without taking the keyboard, but its one button only closes it.
+#[cfg(target_os = "macos")]
+const WINDOW: &str = r#"ObjC.import("Cocoa")
+function run([title, body, secs, place, icon]) {
+  const app = $.NSApplication.sharedApplication
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+  ObjC.registerSubclass({ name: "Closer", methods: { "end:": { types: ["void", ["id"]], implementation: () => app.terminate(null) } } })
+  const target = $.Closer.alloc.init
+  const text = Array.from(body)
+  const label = $.NSTextField.wrappingLabelWithString(body)
+  const tall = () => label.cell.cellSizeForBounds($.NSMakeRect(0, 0, 290, 1e7)).height
+  for (let n = text.length; tall() > 240 && n > 0;) {
+    n = Math.max(0, n - 20)
+    label.stringValue = text.slice(0, n).join("").trimEnd() + "…"
+  }
+  const h = Math.max(tall(), 48)
+  // Titled and closable, non-activating: it doesn't take the keyboard from the app in front.
+  const panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, 400, h + 64), 1 | 2 | 128, 2, false)
+  panel.title = title
+  panel.level = 8
+  panel.becomesKeyOnlyIfNeeded = true
+  panel.collectionBehavior = 1 | 256 // on every Space, and over full-screen apps
+  const put = (view, x, y, w, vh) => { view.frame = $.NSMakeRect(x, y, w, vh); panel.contentView.addSubview(view) }
+  put(label, 86, 52, 290, h)
+  const image = icon && $.NSImage.alloc.initWithContentsOfFile(icon)
+  if (image && !image.isNil()) put($.NSImageView.imageViewWithImage(image), 20, h + 4, 48, 48)
+  const ok = $.NSButton.buttonWithTitleTargetAction("OK", target, "end:")
+  put(ok, 296, 10, 84, 30)
+  $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(target, "end:", "NSWindowWillCloseNotification", panel)
+  const area = $.NSScreen.mainScreen.visibleFrame
+  const down = 16 + 36 * Number(place)
+  panel.setFrameTopLeftPoint($.NSMakePoint(area.origin.x + area.size.width - 416, area.origin.y + area.size.height - down))
+  panel.orderFrontRegardless
+  const sound = $.NSSound.soundNamed("Glass")
+  if (!sound.isNil()) sound.play
+  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(Number(secs), target, "end:", null, false)
+  app.run
+}"#;
 
 #[cfg(target_os = "macos")]
 fn command(title: &str, body: &str) -> Option<Command> {
@@ -228,5 +307,27 @@ mod tests {
     fn a_notification_server_the_bus_starts_on_demand_is_a_desktop() {
         let Some(on) = notifications_on_bus(&["org.freedesktop.Notifications"]) else { return };
         assert!(on);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use super::*;
+
+    /// The window itself, invisible and silent, closed by its button long before its time is up.
+    #[test]
+    fn the_window_closes_on_ok() {
+        let run = "\n  app.run\n";
+        assert_eq!(WINDOW.matches(run).count(), 1);
+        let press = "\n  ok.performSelectorWithObjectAfterDelay(\"performClick:\", null, 0.3)\n  app.run\n";
+        let script = WINDOW
+            .replace(run, press)
+            .replace("  panel.orderFrontRegardless\n", "  panel.alphaValue = 0\n")
+            .replace("sound.play", "sound.name");
+        let bin = std::path::Path::new("/usr/bin/osascript");
+        let start = Instant::now();
+        let out = window_command(bin, &script, "bob/web → api", &"long\n".repeat(200), 60, 1).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(start.elapsed() < Duration::from_secs(50));
     }
 }
