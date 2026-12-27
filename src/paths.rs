@@ -1,5 +1,8 @@
 //! Where Reason Network keeps its state: `~/.reason/network`, or `REASON_NETWORK_HOME` (handy for running two
-//! "machines" side by side). On Windows, `~` is the profile folder.
+//! "machines" side by side). `REASON_NETWORK_HOME` names that state folder itself, not your home folder: a client run
+//! with it starts a daemon that keeps its key, database, socket and log right in it. A folder set by
+//! `REASON_NETWORK_HOME` (or `TINCAN_HOME`) needs a `config.toml` or team membership to allow auto-updates.
+//! On Windows, `~` is the profile folder.
 //!
 //! Builds before 0.10.1 kept it in `~/.<LEGACY_NAME>` (or `TINCAN_HOME`) as `<LEGACY_NAME>.db` and `.sock`. [`migrate`]
 //! moves it here once, with the daemon that holds it stopped. Until that has happened, every path below still names
@@ -109,8 +112,8 @@ fn short_dir(stem: &str) -> PathBuf {
     PathBuf::from(format!("/tmp/{name}-{}", unsafe { libc::getuid() }))
 }
 
-/// Moves state an earlier build left under the old names (see the module docs), once. Except for `doctor`, commands
-/// run it first; it costs a stat or two when there is nothing to move. One process moves while the others wait for it,
+/// Moves state an earlier build left under the old names (see the module docs), once. Most commands run it first;
+/// it costs a stat or two when there is nothing to move. One process moves while the others wait for it,
 /// and anything that goes wrong leaves the old state in place, where [`home`] keeps finding it.
 pub fn migrate() {
     #[cfg(unix)]

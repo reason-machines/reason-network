@@ -288,9 +288,10 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
         home = os.path.join(d, "codex-c")
         t = offline("resumed", home=home)
         out = t.send("while you were away")
-        check("offline, seen recently: the sender hears it starts a turn on resume", "starts a turn when the thread is "
-              "resumed" in out, out)
+        check("offline, seen recently: the sender hears it starts a turn now or on resume",
+              "starts a turn now if Codex can load the thread, or else when the thread is resumed" in out, out)
         check("offline, seen recently: queued into the thread", queued_within("while you were away", 5), queued())
+        check("offline, seen recently: …with Codex asked to load it", queued(f"--thread thread-{t.name} --resume ") == 1)
         check("offline, seen recently: …against its CODEX_HOME", f"{os.path.realpath(home)} thread-{t.name}" in homes(),
               homes())
         check("offline, seen recently: counts as delivered", read("while you were away"))

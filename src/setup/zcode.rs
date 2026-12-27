@@ -23,7 +23,7 @@ fn wired_in(home: &Path, exe: &Path) -> bool {
         Ok(s) if s.is_empty() => read(fallback),
         s => s,
     };
-    servers.is_ok_and(|s| s.get(AGENT_NAME).is_some_and(|e| contains(&e.to_string(), &me(exe))))
+    servers.is_ok_and(|s| s.get(AGENT_NAME).is_some_and(|server| mcp_command_is(server, exe)))
 }
 
 pub(super) fn apply(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
