@@ -648,10 +648,10 @@ impl Daemon {
             Vec::new()
         };
         let (ids, mut text) = if agent == "zcode" {
-            let prefix: HashSet<String> = crate::hook::zcode::before_oversized(g.store.unread(&address)?, limit)
-                .into_iter()
-                .map(|m| m.id)
-                .collect();
+            // FYI mail never goes out here, so one that is too long holds nothing back.
+            let waking = g.store.unread(&address)?.into_iter().filter(|m| m.wake).collect();
+            let prefix: HashSet<String> =
+                crate::hook::zcode::before_oversized(waking, limit).into_iter().map(|m| m.id).collect();
             let mut eligible = Vec::new();
             for message in msgs {
                 if prefix.contains(&message.id) && g.store.zcode_hook_available(&message.id)? {
@@ -1114,6 +1114,8 @@ mod tests {
             approval: None,
             files: vec![],
         };
+        let mut fyi = Message { id: "fyi".into(), wake: false, ..large.clone() };
+        d.inner.lock().unwrap().store.insert(&mut fyi, false).unwrap();
         d.inner.lock().unwrap().store.insert(&mut large, false).unwrap();
         mail(&d, "later", address.split_once('/').unwrap().1);
         // The full body exceeds the configured cap, which still fits the recovery notice.
@@ -1128,7 +1130,7 @@ mod tests {
             }
         }
         let inbox = d.inbox("zcode:large".into(), 0, false).await.unwrap();
-        assert_eq!(inbox.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["large", "later"]);
+        assert_eq!(inbox.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["fyi", "large", "later"]);
     }
 
     fn claude(id: &str) -> SessionReg {
