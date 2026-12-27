@@ -2,20 +2,19 @@
 
     cargo build && python tests/e2e/zcode_hooks.py
 
-Requires psutil for suspending only our own test daemon during timeout fault injection.
+On Windows it needs psutil, to suspend our own test daemon.
 """
 import json
 import os
 from pathlib import Path
 import queue
 import shutil
+import signal
 import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
-
-import psutil
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "target/debug" / ("reason-network.exe" if os.name == "nt" else "reason-network")
@@ -51,6 +50,16 @@ def hook(event="post-tool-use", session="one", data=None):
     payload = {"session_id": session, "cwd": str(DIR),
                "hook_event_name": "SessionStart" if event == "session-start" else "PostToolUse"}
     return run("hook", "zcode", event, "--network-home", str(STATE), data=json.dumps(payload) + "\n" if data is None else data)
+
+
+def suspend(pid, stop=True):
+    if os.name == "nt":
+        import psutil
+        daemon = psutil.Process(pid)
+        assert Path(daemon.exe()).resolve() == BIN.resolve(), "Only suspend our isolated test daemon"
+        daemon.suspend() if stop else daemon.resume()
+    else:
+        os.kill(pid, signal.SIGSTOP if stop else signal.SIGCONT)
 
 
 class Mcp:
@@ -186,15 +195,13 @@ try:
     check("ZCode inbox waits are bounded below 30 seconds", time.monotonic() - started < 8)
     run("send", address, "recover-after-timeout")
     daemon_pid = int((STATE / "daemon.lock").read_text().strip())
-    daemon = psutil.Process(daemon_pid)
-    assert Path(daemon.exe()).resolve() == BIN.resolve(), "Only suspend our isolated test daemon"
-    daemon.suspend()
+    suspend(daemon_pid)
     try:
         started = time.monotonic()
         check("stalled daemon times out without hook output", hook() == "")
         check("stalled hook stays below three seconds", time.monotonic() - started < 3)
     finally:
-        daemon.resume()
+        suspend(daemon_pid, stop=False)
     check("timeout never marks the pending message read", unread() == 1)
     run("stop")
     run("who")

@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        script: [hooks, codex_busy, guided]
+        script: [hooks, codex_busy, guided, zcode_hooks]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
