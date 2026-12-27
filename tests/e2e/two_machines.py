@@ -826,6 +826,28 @@ codex = Mcp("alice", "codex-mcp-client", cwd=os.path.join(D, "work"))
 out = codex.tool("check_inbox", {}, meta)
 check("outbox delivers when the machine is back", "sent while you were offline" in out, out)
 check("…and counts as sent once it got there", counts("alex")[0] == sent + 1, (sent, counts("alex")))
+
+# --- popups = true: every message to and from teammates pops up, on that machine only ---
+text = open(cfg).read()
+open(cfg, "w").write("popups = true\n" + text.replace('alex = "hold"', 'alex = "accept"'))
+cli("alice", "stop")
+time.sleep(3)
+cli("alice", "team")
+time.sleep(5)
+out = [cli("alex", "send", "alice/work-codex", f"{n} without notify (e2e test, ignore)") for n in ("first", "second")]
+log = shown("alice")
+check("popups: a teammate's messages pop up without notify, more than one a minute",
+      all(f"{n} without notify" in log for n in ("first", "second")) and "→ work-codex" in log, (out, log))
+check("…and their sender isn't told", not any("popped up" in o for o in out), out)
+out = cli("alice", "send", f"alex/{claude_name}", "answer without notify (e2e test, ignore)")
+log = shown("alice")
+check("…and so do messages to teammates, naming whose session they go to",
+      f"alice/terminal → alex/{claude_name}" in log and "answer without notify" in log, (out, log))
+out = [cli("alice", "send", "alice", "--notify", f"{n} tap (e2e test, ignore)") for n in ("first", "second")]
+log = shown("alice")
+check("…an agent's taps on its own person stay at one a minute",
+      "first tap" in log and "second tap" not in log and "a moment ago" in out[1], (out, log))
+check("…but not on a machine that didn't ask for them", "answer without notify" not in shown("alex"), shown("alex"))
 codex.close()
 
 # --- removal while away ---
