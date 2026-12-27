@@ -1,6 +1,7 @@
-//! Desktop notifications, for a message that needs the person and not only their agent (`notify`). Shown with
-//! what the system has: osascript on macOS, notify-send on Linux, a toast from Windows PowerShell. Where there is
-//! nothing to show one with, the sender is told; people turn them off in their system's notification settings.
+//! Desktop notifications, for a message that needs the person and not only their agent (`notify`), or for every one to
+//! and from teammates (`popups`). Shown with what the system has: osascript on macOS, notify-send on Linux, a toast
+//! from Windows PowerShell. Where there is nothing to show one with, the sender is told; people turn them off in their
+//! system's notification settings.
 
 use super::{Daemon, log};
 use crate::{agent, proto::Message, util};
@@ -9,8 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// At most one notification per person sending in this time: a looping agent can't flood the screen. Not with
-/// `popups`, where the person asked for every message.
+/// At most one notification per person sending in this time: a looping agent can't flood the screen. With
+/// `popups` the person asked for every message between sessions, so only one to the person alone (no session) counts.
 const GAP: Duration = Duration::from_secs(60);
 /// Older than this (it waited in an outbox while this machine was off), it no longer pops up.
 const STALE_MS: i64 = 15 * 60 * 1000;
@@ -30,13 +31,16 @@ impl Daemon {
         };
         let mut shown = self.shown.lock().unwrap();
         shown.retain(|_, at| at.elapsed() < GAP);
-        if !self.cfg.popups && shown.contains_key(&person) {
+        let limited = !self.cfg.popups || !msg.to.contains('/');
+        if limited && shown.contains_key(&person) {
             return (false, format!("not popped up: {} had one from {person} a moment ago", self.machine));
         }
         let Some(mut cmd) = command(&title, &util::one_line(&msg.body, 200)) else {
             return (false, format!("not popped up: {} has no desktop to show it on", self.machine));
         };
-        shown.insert(person, Instant::now());
+        if limited {
+            shown.insert(person, Instant::now());
+        }
         std::thread::spawn(move || {
             match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output() {
                 Ok(o) if o.status.success() => {}

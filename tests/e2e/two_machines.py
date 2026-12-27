@@ -843,6 +843,10 @@ out = cli("alice", "send", f"alex/{claude_name}", "answer without notify (e2e te
 log = shown("alice")
 check("…and so do messages to teammates, naming whose session they go to",
       f"alice/terminal → alex/{claude_name}" in log and "answer without notify" in log, (out, log))
+out = [cli("alice", "send", "alice", "--notify", f"{n} tap (e2e test, ignore)") for n in ("first", "second")]
+log = shown("alice")
+check("…an agent's taps on its own person stay at one a minute",
+      "first tap" in log and "second tap" not in log and "a moment ago" in out[1], (out, log))
 check("…but not on a machine that didn't ask for them", "answer without notify" not in shown("alex"), shown("alex"))
 codex.close()
 
