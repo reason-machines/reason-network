@@ -29,10 +29,6 @@ jobs:
       - run: cargo test --locked
       - if: runner.os == 'Windows'
         run: powershell -NoProfile -File tests/install_windows.ps1
-      - if: runner.os == 'Windows'
-        run: cargo clippy --all-targets --features desktop --locked -- -D warnings
-      - if: runner.os == 'Windows'
-        run: cargo test --features desktop --locked
 
   e2e:
     name: e2e (${{ matrix.script }})

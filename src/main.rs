@@ -1,5 +1,3 @@
-#![cfg_attr(all(windows, feature = "desktop"), windows_subsystem = "windows")]
-
 mod agent;
 mod antigravity;
 mod bridge;
@@ -355,7 +353,8 @@ enum Cmd {
     },
     /// Local JSON-lines transport for native agent adapters
     Bridge,
-    /// Open the Windows desktop directory (build with --features desktop)
+    /// Open a window with the team, its machines and their sessions
+    #[cfg(windows)]
     Desktop,
     /// Run the App-managed Antigravity delivery sidecar
     #[command(hide = true)]
@@ -368,8 +367,6 @@ enum Cmd {
 fn main() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
-    #[cfg(all(windows, feature = "desktop"))]
-    let cmd = cmd.or(Some(Cmd::Desktop));
     // What it exits with if its runtime dies.
     let code = match cmd {
         Some(Cmd::Daemon { .. }) => daemon::runtime::DIED,
@@ -395,6 +392,7 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
         Some(Cmd::Mcp { no_register }) => mcp::run(no_register || paths::env_var_os("NO_REGISTER").is_some()).await,
         Some(Cmd::AntigravitySidecar) => antigravity::run().await,
         Some(Cmd::Bridge) => bridge::run().await,
+        #[cfg(windows)]
         Some(Cmd::Desktop) => desktop::run(),
         // Blocks this (the main) thread with AppKit's event loop; its daemon calls run on the runtime's workers.
         Some(Cmd::Tray) => tray::run(),
@@ -809,13 +807,14 @@ async fn cli(cmd: Cmd) -> Result<()> {
         | Cmd::RefreshWiring { .. }
         | Cmd::Mcp { .. }
         | Cmd::Bridge
-        | Cmd::Desktop
         | Cmd::AntigravitySidecar
         | Cmd::Hook { .. }
         | Cmd::Tray
         | Cmd::Endpoint => {
             unreachable!("handled in main")
         }
+        #[cfg(windows)]
+        Cmd::Desktop => unreachable!("handled in main"),
     }
     Ok(())
 }

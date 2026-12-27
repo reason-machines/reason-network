@@ -1,38 +1,34 @@
-//! An opt-in local window over the existing daemon directory. No message consumption or agent registration.
+//! `reason-network desktop`, on Windows: a window over the local daemon's directory. It takes no messages and registers
+//! no agent.
 
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(windows)]
 mod windows;
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(windows)]
 pub use windows::run;
 
-#[cfg(not(all(windows, feature = "desktop")))]
-pub fn run() -> anyhow::Result<()> {
-    anyhow::bail!("Desktop requires Windows and a build with --features desktop")
-}
-
-#[cfg(any(test, all(windows, feature = "desktop")))]
+#[cfg(any(test, windows))]
 mod model {
     use crate::proto::{Directory, SessionInfo};
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(windows)]
     use crate::{client::Link, proto::Request, util};
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(windows)]
     use std::time::Duration;
 
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(windows)]
     pub enum Command {
         Refresh {},
         CopyAddress { address: String },
         CopyTeamLink {},
     }
 
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(windows)]
     pub struct Snapshot {
         pub directory: Option<Directory>,
         pub error: Option<&'static str>,
         pub updated_at: i64,
     }
 
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(windows)]
     pub async fn read(link: &std::sync::Arc<Link>) -> Snapshot {
         let directory =
             link.call_within(Request::Who { me: None, filter: None, all: false }, Duration::from_secs(2)).await.ok();

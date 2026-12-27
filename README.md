@@ -114,6 +114,8 @@ What differs from signing in:
   to your agent as yours, not as a message anyone could send. With `notify`, a message also pops up on the person's
   screen as a heads-up. (On macOS notifications come from Script Editor: allow them once in System Settings.)
 - **A menu bar icon** on macOS shows who's online and what they're doing.
+- **A window** on Windows shows the same: `reason-network desktop`. Search the sessions, and copy one's address or the
+  team link. It opens only when you run it, and only reads: messages stay in their agents' inboxes.
 - **No setup to maintain.** It runs in the background and stays up to date (on its own, or with the Reason CLI), and
   the link keeps working.
 
@@ -217,16 +219,6 @@ close it, and reopen it after several updates to verify that the menu still work
 
 A `v*` tag builds the macOS, Linux and Windows archives and the install scripts as a draft release, and publishing the
 draft ships it; the Reason CLI pins the macOS and Linux ones.
-
-### Windows desktop directory
-
-Build with `cargo build --features desktop`, then run `target\debug\reason-network.exe desktop`.
-The opt-in window uses Windows native controls to show the local daemon's team, machines and live sessions.
-Search, filter, refresh and copy session addresses or your team link. It does not consume
-messages or register an agent. When the daemon is offline, run `reason-network who` to start it, then refresh.
-This Windows desktop build also opens the window when launched without arguments, and creates no console window.
-It reuses the existing `windows-sys` dependency, adding no crates or runtime installation requirements.
-Run `cargo test --features desktop --locked` to check the Windows build and directory filtering/address validation.
 
 ## Contributing
 
