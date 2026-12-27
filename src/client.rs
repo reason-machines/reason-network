@@ -436,7 +436,7 @@ pub fn start_daemon(service: bool) -> Result<std::process::Child> {
 /// Nor any other handle we inherited: Windows PowerShell capturing our output hands us its own standard handles
 /// as well. Also out of the starter's job when the job allows it: an SSH session's job ends everything at logout.
 #[cfg(windows)]
-fn detach(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+pub fn detach(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     use std::os::windows::{io::AsRawHandle, process::CommandExt};
     use windows_sys::Win32::{Foundation::*, System::Threading::*};
     let ours = [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()];

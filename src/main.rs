@@ -355,7 +355,11 @@ enum Cmd {
     Bridge,
     /// Open a window with the team, its machines and their sessions
     #[cfg(windows)]
-    Desktop,
+    Desktop {
+        /// Be the window, instead of starting it on its own
+        #[arg(long, hide = true)]
+        window: bool,
+    },
     /// Run the App-managed Antigravity delivery sidecar
     #[command(hide = true)]
     AntigravitySidecar,
@@ -393,7 +397,9 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
         Some(Cmd::AntigravitySidecar) => antigravity::run().await,
         Some(Cmd::Bridge) => bridge::run().await,
         #[cfg(windows)]
-        Some(Cmd::Desktop) => desktop::run(),
+        Some(Cmd::Desktop { window: true }) => desktop::run(),
+        #[cfg(windows)]
+        Some(Cmd::Desktop { window: false }) => desktop::start(),
         // Blocks this (the main) thread with AppKit's event loop; its daemon calls run on the runtime's workers.
         Some(Cmd::Tray) => tray::run(),
         Some(Cmd::Endpoint) => {
@@ -814,7 +820,7 @@ async fn cli(cmd: Cmd) -> Result<()> {
             unreachable!("handled in main")
         }
         #[cfg(windows)]
-        Cmd::Desktop => unreachable!("handled in main"),
+        Cmd::Desktop { .. } => unreachable!("handled in main"),
     }
     Ok(())
 }
