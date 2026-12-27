@@ -110,6 +110,10 @@ try:
     other = json.loads(hook("session-start", "two"))["hookSpecificOutput"]["additionalContext"]
     other_address = other.split("you are ", 1)[1].split(".", 1)[0]
     check("two real session ids receive distinct addresses", address != other_address)
+    # Setup without an override writes `--v2` instead of a home: the hook follows REASON_NETWORK_HOME, as MCP does.
+    follows = run("hook", "zcode", "session-start", "--v2", data=json.dumps(
+        {"session_id": "one", "cwd": str(DIR), "hook_event_name": "SessionStart"}) + "\n")
+    check("a hook without a home follows the environment's network", address in follows)
     listing = run("who")
     check("state wrapper keeps the real host pid alive", all(a.split('/',1)[1] in listing for a in [address,other_address]))
     check("no-message PostToolUse is empty", hook() == "")

@@ -320,6 +320,10 @@ enum Cmd {
         /// State directory for a ZCode process hook (which has no environment-variable config field).
         #[arg(long)]
         network_home: Option<std::path::PathBuf>,
+        /// Does nothing: setup writes it into a ZCode hook that has no `--network-home`, so an engine from before ZCode
+        /// hooks rejects the hook instead of running it.
+        #[arg(long)]
+        v2: bool,
     },
     /// Run the daemon in the foreground (normally started on demand or by the service)
     Daemon {

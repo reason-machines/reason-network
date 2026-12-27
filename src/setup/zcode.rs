@@ -7,23 +7,35 @@ use super::*;
 const HOOK_MARKER: &str = "Reason Network (managed)";
 
 fn hook_entry(exe: &Path, event: &str, state: Option<&str>) -> Value {
-    // Older engines reject this flag before running a hook that would emit plain text and consume mail.
-    let state = state.map(str::to_string).unwrap_or_else(|| crate::paths::home().display().to_string());
-    let args = ["hook", "zcode", event, "--network-home", &state];
+    // The state directory only when setup was given one, as the MCP entry's `env` has it: otherwise the hook follows
+    // ZCode's environment, as MCP does. Either flag makes an engine from before these hooks reject the hook, rather
+    // than run one that would print plain text and take the mail.
+    let args = match state {
+        Some(state) => vec!["hook", "zcode", event, "--network-home", state],
+        None => vec!["hook", "zcode", event, "--v2"],
+    };
     json!({"type":"process", "command":exe.display().to_string(), "args":args, "timeoutMs":3000, "statusMessage":HOOK_MARKER})
 }
 
+/// Ours by its marker and what it runs, whatever flags it has: setup brings them up to date, and removal finds it.
 fn our_hook(entry: &Value) -> bool {
     entry["type"] == "process"
         && entry["statusMessage"] == HOOK_MARKER
         && entry["command"].is_string()
         && entry["args"].as_array().is_some_and(|a| {
-            let prefix = a.len() >= 3
+            a.len() >= 3
                 && a[0] == "hook"
                 && a[1] == "zcode"
-                && matches!(a[2].as_str(), Some("session-start" | "post-tool-use"));
-            prefix && (a.len() == 3 || (a.len() == 5 && a[3] == "--network-home" && a[4].is_string()))
+                && matches!(a[2].as_str(), Some("session-start" | "post-tool-use"))
         })
+}
+
+/// A hook given setup's state directory, as one that follows the environment (see `settle`).
+pub(super) fn settle_hook_args(args: &mut Vec<Value>) {
+    if args.len() == 5 && args[0] == "hook" && args[1] == "zcode" && args[3] == "--network-home" {
+        args.truncate(3);
+        args.push(json!("--v2"));
+    }
 }
 
 fn merge_hooks(value: &mut Value, exe: &Path, remove: bool, state: Option<&str>) -> Result<()> {
@@ -455,29 +467,46 @@ mod tests {
     }
 
     #[test]
-    fn every_hook_has_a_rollback_guard_including_default_and_existing_installs() {
+    fn every_hook_has_a_rollback_guard_and_a_home_only_when_setup_had_one() {
         let exe = Path::new("/opt/reason-network");
-        let default = crate::paths::home().display().to_string();
-        for state in [None, Some("/custom state/用户")] {
-            for event in ["session-start", "post-tool-use"] {
-                let entry = hook_entry(exe, event, state);
-                assert_eq!(entry["args"], json!(["hook", "zcode", event, "--network-home", state.unwrap_or(&default)]));
-                assert!(our_hook(&entry));
-            }
+        for event in ["session-start", "post-tool-use"] {
+            // As the MCP entry: no home of its own, so it follows the environment ZCode starts it with.
+            let entry = hook_entry(exe, event, None);
+            assert_eq!(entry["args"], json!(["hook", "zcode", event, "--v2"]));
+            assert!(our_hook(&entry));
+            let entry = hook_entry(exe, event, Some("/custom state/用户"));
+            assert_eq!(entry["args"], json!(["hook", "zcode", event, "--network-home", "/custom state/用户"]));
+            assert!(our_hook(&entry));
         }
-        let mut v = json!({"hooks":{"enabled":true,"events":{
-            "PostToolUse":[{"hooks":[{"type":"process","command":"/old/reason-network",
-                "args":["hook","zcode","post-tool-use"],"statusMessage":HOOK_MARKER,"enabled":false}]}]
-        }}});
-        merge_hooks(&mut v, exe, false, None).unwrap();
-        let upgraded = &v["hooks"]["events"]["PostToolUse"][0]["hooks"][0];
-        assert_eq!(upgraded["args"], json!(["hook", "zcode", "post-tool-use", "--network-home", default]));
-        assert_eq!(upgraded["enabled"], false);
-        let once = v.clone();
-        merge_hooks(&mut v, exe, false, None).unwrap();
-        assert_eq!(v, once);
-        merge_hooks(&mut v, exe, true, None).unwrap();
-        assert!(v.get("hooks").is_none());
+        // Without a guard, or with the default home written in: both become the current form.
+        let unguarded = json!(["hook", "zcode", "post-tool-use"]);
+        let default_home = json!(["hook", "zcode", "post-tool-use", "--network-home", "/home/me/.reason/network"]);
+        for args in [unguarded, default_home] {
+            let mut v = json!({"hooks":{"enabled":true,"events":{
+                "PostToolUse":[{"hooks":[{"type":"process","command":"/old/reason-network",
+                    "args":args,"statusMessage":HOOK_MARKER,"enabled":false}]}]
+            }}});
+            merge_hooks(&mut v, exe, false, None).unwrap();
+            let upgraded = &v["hooks"]["events"]["PostToolUse"][0]["hooks"][0];
+            assert_eq!(upgraded["args"], json!(["hook", "zcode", "post-tool-use", "--v2"]));
+            assert_eq!(upgraded["enabled"], false);
+            let once = v.clone();
+            merge_hooks(&mut v, exe, false, None).unwrap();
+            assert_eq!(v, once);
+            merge_hooks(&mut v, exe, true, None).unwrap();
+            assert!(v.get("hooks").is_none());
+        }
+    }
+
+    #[test]
+    fn another_home_in_the_hooks_is_a_difference_for_an_update_but_not_for_doctor() {
+        let settled = |state: Option<&str>, home: bool| {
+            let mut v = json!([hook_entry(Path::new("/opt/reason-network"), "post-tool-use", state)]);
+            settle(&mut v, "/opt/reason-network", home);
+            v[0]["args"].take()
+        };
+        assert_eq!(settled(Some("/custom state"), false), settled(None, false));
+        assert_ne!(settled(Some("/custom state"), true), settled(None, true));
     }
 
     #[test]

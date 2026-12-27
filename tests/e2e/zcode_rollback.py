@@ -97,9 +97,14 @@ for custom in (False, True):
         run("setup", "--no-service")
         config = json.loads((profile / ".zcode/cli/config.json").read_text(encoding="utf-8"))
         entries = {event:config["hooks"]["events"][event][0]["hooks"][0] for event in ("SessionStart", "PostToolUse")}
+        # A home only when setup had one, as the MCP entry; otherwise a bare flag guards the hook the same way.
+        flag = "--network-home" if custom else "--v2"
         for entry in entries.values():
-            assert entry["args"][3] == "--network-home", entry
-            assert Path(entry["args"][4]).resolve() == state.resolve(), entry
+            assert entry["args"][3] == flag, entry
+            if custom:
+                assert len(entry["args"]) == 5 and Path(entry["args"][4]).resolve() == state.resolve(), entry
+            else:
+                assert len(entry["args"]) == 4, entry
         start = invoke(entries["SessionStart"], "SessionStart")
         assert start.returncode == 0, start.stderr
         intro = json.loads(start.stdout)["hookSpecificOutput"]["additionalContext"]
@@ -119,7 +124,7 @@ for custom in (False, True):
         run("who")  # The downgraded daemon opens the already-migrated store.
         for event, entry in entries.items():
             rejected = invoke(entry, event)
-            assert rejected.returncode == 2 and rejected.stdout == "" and "--network-home" in rejected.stderr, rejected
+            assert rejected.returncode == 2 and rejected.stdout == "" and flag in rejected.stderr, rejected
         assert rows() == before, "Downgraded hooks consumed or changed pending mail"
         recovered = recover(engine, env, project)
         assert "offered-before-rollback" in recovered and "never-offered-before-rollback" in recovered, recovered
