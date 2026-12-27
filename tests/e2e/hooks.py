@@ -2,7 +2,7 @@
 
     cargo build && python3 tests/e2e/hooks.py
 """
-import base64, json, os, re, socket, subprocess, tempfile, threading, time
+import base64, json, os, re, socket, sqlite3, subprocess, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, "target", "debug", "reason-network")
@@ -35,6 +35,10 @@ def hook(agent, event, payload):
 proj = os.path.join(D, "proj")
 os.makedirs(proj)
 run("init", "hooks", "--as", "alex", "--no-setup")
+
+# The address the group-send error suggests works in a terminal that has sent nothing yet.
+out = run("send", "*", "hi", "--from", "alex/terminal")
+check("--from <you>/terminal works before the terminal has sent anything", "isn't registered" not in out and "not registered" not in out, out)
 
 cmd_home = os.path.join(D, "cmd-home")
 cmd_bin = os.path.join(D, "cmd-bin")
@@ -132,7 +136,14 @@ hook("gemini", "session-start", gem)
 gem_name = next(w for w in run("who").split() if w.endswith("-gemini"))
 run("send", gem_name, "gemini: run the tests")
 out = hook("gemini", "stop", gem)
-check("gemini stop → decision block with the message", '"decision":"block"' in out and "run the tests" in out, out)
+try:
+    gem_stop = json.loads(out)
+except ValueError:
+    gem_stop = {}
+if not isinstance(gem_stop, dict):
+    gem_stop = {}
+# AfterAgent continues with a deny, the mail as its reason.
+check("gemini stop → decision deny with the message", gem_stop.get("decision") == "deny" and "run the tests" in str(gem_stop.get("reason")), out)
 
 # Copilot: camelCase sessionId
 cop = {"sessionId": "p-1", "cwd": proj, "timestamp": 1}
@@ -331,6 +342,10 @@ link = run("link")
 ticket = re.search(r"#(rn1-[A-Za-z0-9_-]+)", link).group(1)
 secret = base64.urlsafe_b64decode(ticket[4:] + "=" * (-len(ticket[4:]) % 4))[16:32].hex()
 check("link still prints the invite line", "Join the Reason Network: https://reasonmachines.com/network/join/#rn1-" in link, link)
+r = subprocess.run([BIN, "invite", "--hours", "2"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+check("invite --hours alone is refused, with no link", r.returncode != 0 and "--hours" in r.stderr and "rn1-" not in r.stdout + r.stderr, r.stdout + r.stderr)
+r = subprocess.run([BIN, "invite"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+check("…and invite without it still prints the link", r.returncode == 0 and "#rn1-" in r.stdout, r.stdout + r.stderr)
 invite = re.search(r"Join the Reason Network: \S+", link).group(0)
 # A first prompt that is the pasted invite line: the session's title, or its task, is made from it.
 pasted = os.path.join(D, "pasted-transcript.jsonl")
@@ -433,7 +448,20 @@ claude_proc.kill()
 
 # Pushing through Claude Code's MCP server, whenever Claude Code lists its inbox in its registry: before the server
 # starts, after its first tool call, or right after `tools/list` (the call at once, or 3 s later). Every message is
-# either put into the inbox or left unread, and the sender is told which.
+# either put into the inbox or left unread, and the sender is told which. The adapter taking a message is not its
+# handoff: that is confirmed once its server has put it in the inbox (`Request::Delivered`), which marks the receipt.
+PENDING = "accepted by the delivery adapter; waiting for its handoff acknowledgment"
+def handed_off(out, secs=0):
+    m = re.search(r"message id (\S+)", out)
+    deadline = time.time() + secs
+    while True:
+        db = sqlite3.connect(f"file:{os.path.join(env['REASON_NETWORK_HOME'], 'network.db')}?mode=ro", uri=True, timeout=10)
+        row = m and db.execute("SELECT stage FROM sent_receipts WHERE id = ?", (m.group(1),)).fetchone()
+        db.close()
+        if (row and row[0] == "handed_to_agent") or time.time() >= deadline:
+            return bool(row and row[0] == "handed_to_agent")
+        time.sleep(0.2)
+
 def push_case(name, when):
     proj = os.path.join(D, f"push-{name}")
     os.makedirs(proj)
@@ -477,26 +505,130 @@ def push_case(name, when):
         time.sleep(3)
     time.sleep(2)
     got = "".join(frames)
+    # Read before check_inbox: reading unread mail through the tool hands it to the agent too.
+    before = {body: handed_off(out, 5 if body in got else 0) for body, out in sent.items()}
     rpc(p, {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "check_inbox", "arguments": {}}})
     unread = json.dumps(reply(p, 4))
     for body, out in sent.items():
-        # Told it was delivered, it is in the inbox. Told it was queued, it is unread, or went in once the inbox was
-        # known: never lost, never claimed.
-        told_delivered = "delivered into the session" in out
-        check(f"push, inbox listed {when}: '{body}' reached the session as the sender was told ({'delivered' if told_delivered else 'queued'})",
-              (body in got) if told_delivered else ("queued" in out and (body in unread) != (body in got)),
-              f"send said: {out}\ninbox got: {got[-400:]}\nunread: {unread[-400:]}")
-    # Once Claude Code has listed it, the inbox is used.
+        # Told it was delivered, it is in the inbox. Told the adapter took it, or that it was queued, it is in the inbox
+        # or unread: never lost. And its receipt says handed to the agent only once the inbox or check_inbox has it.
+        told = ("delivered" if "delivered into the session" in out else "handoff pending" if PENDING in out
+                else "queued" if "queued" in out else "unknown")
+        handed = handed_off(out)
+        check(f"push, inbox listed {when}: '{body}' reached the session as the sender was told ({told})",
+              told != "unknown" and ((body in got) if told == "delivered" else (body in unread) != (body in got))
+              and before[body] == (body in got) and handed == ((body in got) or (body in unread)),
+              f"send said: {out}\nhanded to agent: {before[body]}, after check_inbox: {handed}\ninbox got: {got[-400:]}\nunread: {unread[-400:]}")
+    # Once Claude Code has listed it, the inbox is used, and the handoff is confirmed.
     body = f"push {name} last"
     out = run("send", to, body)
     time.sleep(2)
-    check(f"push, inbox listed {when}: once listed, mail goes into it", "delivered into the session" in out and body in "".join(frames),
+    check(f"push, inbox listed {when}: once listed, mail goes into it",
+          ("delivered into the session" in out or PENDING in out) and body in "".join(frames) and handed_off(out, 5),
           out + "".join(frames)[-300:])
     p.kill()
     proc.kill()
 
+# A write into the inbox is not the delivery where Claude Code writes down what it takes from it (a `queue-operation`
+# entry in the conversation's transcript): the server confirms a push once the transcript shows its id. One the inbox
+# takes and Claude Code never writes down stays unread, and its receipt never says it was handed to the agent. So too for
+# the daemon's own post, into a session that has no server (yet): the first moments of one that is resumed.
+def recorded_case(sid, server):
+    proj = os.path.join(D, sid)
+    os.makedirs(proj)
+    sock = os.path.join(D, f"{sid[-3:]}.sock")
+    os.makedirs(os.path.join(CLAUDE, "projects", "p"), exist_ok=True)
+    transcript = os.path.join(CLAUDE, "projects", "p", f"{sid}.jsonl")
+    def record(text):
+        with open(transcript, "a") as f:
+            f.write(json.dumps({"type": "queue-operation", "operation": "enqueue", "sessionId": sid, "content": text}) + "\n")
+    # What its user typed in a turn: this Claude Code writes such entries.
+    record("earlier, typed by its user")
+    frames, records = [], [True]
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(sock)
+    srv.listen(8)
+    def serve_inbox():
+        while True:
+            c, _ = srv.accept()
+            data = c.makefile().read()
+            frames.append(data)
+            for line in data.splitlines():
+                if records[0] and json.loads(line).get("type") == "user":
+                    record(json.loads(line)["message"]["content"])
+    threading.Thread(target=serve_inbox, daemon=True).start()
+    proc = subprocess.Popen(["sleep", "300"])
+    with open(os.path.join(CLAUDE, "sessions", f"{proc.pid}.json"), "w") as f:
+        json.dump({"pid": proc.pid, "sessionId": sid, "cwd": proj, "kind": "interactive", "messagingSocketPath": sock}, f)
+    def start_server():
+        p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env=dict(env, CLAUDE_PID=str(proc.pid), CLAUDE_CODE_SESSION_ID=sid), cwd=proj, text=True)
+        rpc(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}}})
+        reply(p, 1)
+        rpc(p, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        rpc(p, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}}})
+        reply(p, 2)
+        return p
+    if server:
+        p = start_server()
+    else:
+        # The daemon finds it in the registry.
+        end = time.time() + 15
+        while f"{sid}-claude" not in run("who") and time.time() < end:
+            time.sleep(0.3)
+    def read(out):
+        db = sqlite3.connect(f"file:{os.path.join(env['REASON_NETWORK_HOME'], 'network.db')}?mode=ro", uri=True, timeout=10)
+        row = db.execute("SELECT read_at FROM messages WHERE id = ?", (re.search(r"message id (\S+)", out).group(1),)).fetchone()
+        db.close()
+        return bool(row and row[0])
+    out = run("send", f"{sid}-claude", "push the transcript shows")
+    how = "push" if server else "direct"
+    check(f"{how}: one Claude Code's transcript shows is read and handed to the agent",
+          (PENDING in out or not server) and handed_off(out, 8) and read(out) and "the transcript shows" in "".join(frames), out)
+    records[0] = False
+    out = run("send", f"{sid}-claude", "push written and never taken")
+    time.sleep(6)
+    check(f"{how}: one written into the inbox that Claude Code's transcript never shows is not read, nor called handed over",
+          (PENDING in out or not server) and "never taken" in "".join(frames) and not read(out) and not handed_off(out), out)
+    if server:
+        p.kill()
+        proc.kill()
+        return
+    # Its server comes up while the lost one is still looked for, and pushes it once that is given up (90 s).
+    records[0] = True
+    p = start_server()
+    sent = time.time()
+    def later():
+        while not read(out) and time.time() < sent + 110:
+            time.sleep(0.5)
+        check("direct: one that was lost is pushed by the server the session has by then, and read",
+              read(out) and "".join(frames).count("never taken") == 2, "".join(frames))
+        p.kill()
+        proc.kill()
+    return later
+
+lost_then_pushed = recorded_case("push-dir", False)
 for name, when in [("b", "before"), ("c", "after-call"), ("n", "after-list-now"), ("l", "after-list-later")]:
     push_case(name, when)
+recorded_case("push-rec", True)
+lost_then_pushed()
+
+# An uninstall stops the daemon also where no service runs it (a container, WSL): no service manager is on this PATH.
+# Only these variables, and no `claude` (setup looks for one in /opt/homebrew/bin and the like too), so nothing of
+# whoever runs the test is used.
+lone_home = os.path.join(D, "lone-home")
+os.makedirs(lone_home)
+lone_env = dict(HOME=lone_home, USERPROFILE=lone_home, PATH=os.path.join(D, "no-commands"), REASON_NETWORK_HOME=os.path.join(D, "lone"),
+                REASON_NETWORK_MACHINE="lone", REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+def lone(*args):
+    return subprocess.run([BIN, *args], env=lone_env, capture_output=True, text=True, timeout=30)
+def lone_up():
+    with socket.socket(socket.AF_UNIX) as s:
+        return s.connect_ex(os.path.join(D, "lone", "network.sock")) == 0
+lone("init", "lone", "--as", "lee", "--no-setup")
+was_up = lone_up()
+r = lone("setup", "--remove")
+check("setup --remove stops a daemon that no service runs", was_up and r.returncode == 0 and not lone_up(), f"up before: {was_up} {r.stdout}{r.stderr}")
 
 # An agent's MCP server outlives daemon restarts without collecting zombies or storming restarts.
 mcp = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
@@ -511,6 +643,17 @@ check("an MCP server collects no zombies across daemon restarts", not mine, f"{l
 starts = open(os.path.join(env["REASON_NETWORK_HOME"], "daemon.log")).read().count("already running")
 check("…and doesn't race to start daemons", starts <= 3, f"{starts} duplicate starts")
 mcp.kill()
+
+# Removing what was never set up makes no files. Only these variables: setup writes to every agent it finds, and some
+# name their own home (GROK_HOME, …), so nothing of whoever runs the test may reach it.
+bare = os.path.join(D, "bare-home")
+for agent_dir in (".codex", ".grok", ".cursor"):
+    os.makedirs(os.path.join(bare, agent_dir))
+bare_env = dict(HOME=bare, USERPROFILE=bare, PATH="/usr/bin:/bin", REASON_NETWORK_HOME=os.path.join(D, "bare-network"),
+                REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+r = subprocess.run([BIN, "setup", "--remove", "--no-service"], env=bare_env, capture_output=True, text=True, timeout=30)
+made = [os.path.join(d, f) for a in (".codex", ".grok", ".cursor") for d, _, fs in os.walk(os.path.join(bare, a)) for f in fs]
+check("setup --remove makes no config for agents that were never wired", r.returncode == 0 and not made, f"{made} {r.stdout}{r.stderr}")
 
 # The daemon being down never breaks the agent.
 run("stop")

@@ -15,10 +15,36 @@ use std::{
 /// How much is read at a time, from the end back, to find the last turn event.
 const CHUNK: u64 = 256 << 10;
 
-/// Whether the turn the rollout at `path` records last is still running. A rollout without a turn yet is idle.
-/// `None` when it can't be read. Remembers how far it read, so later calls read only what was appended.
+/// What a rollout records of its last turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Turn {
+    /// Whether it is still running. A rollout without a turn yet is idle.
+    pub running: bool,
+    /// How far the rollout is read: to the end of its last whole line.
+    pub read: u64,
+    /// Where the read that found the turn's last event began: that event was written after the rollout was this long.
+    pub since: u64,
+}
+
+/// In a test: runs before a rollout is read, to see what its reader holds then.
+#[cfg(test)]
+pub(crate) static BEFORE_READ: Mutex<Option<Box<Probe>>> = Mutex::new(None);
+#[cfg(test)]
+type Probe = dyn Fn(&Path) + Send;
+
+/// Whether the turn the rollout at `path` records last is still running (see `turn`).
 pub fn turn_running(path: &Path) -> Option<bool> {
-    static SEEN: OnceLock<Mutex<HashMap<PathBuf, (u64, bool)>>> = OnceLock::new();
+    turn(path).map(|t| t.running)
+}
+
+/// The last turn the rollout at `path` records. `None` when it can't be read. Remembers how far it read, so later
+/// calls read only what was appended.
+pub fn turn(path: &Path) -> Option<Turn> {
+    static SEEN: OnceLock<Mutex<HashMap<PathBuf, Turn>>> = OnceLock::new();
+    #[cfg(test)]
+    if let Some(probe) = BEFORE_READ.lock().unwrap().as_ref() {
+        probe(path);
+    }
     // Only a regular file: opening a pipe a hook named would wait for a writer.
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
@@ -27,14 +53,14 @@ pub fn turn_running(path: &Path) -> Option<bool> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     // Rollouts only grow: a shorter one was rewritten, and is read again.
-    let (from, before) = match seen.get(path) {
-        Some(&(at, running)) if at <= len => (at, running),
-        _ => (0, false),
+    let before = seen.get(path).copied().filter(|t| t.read <= len).unwrap_or_default();
+    let (read, last) = last_turn_event(&mut file, before.read, len).ok()?;
+    let turn = match last {
+        Some(running) => Turn { running, read, since: before.read },
+        None => Turn { read, ..before },
     };
-    let (end, last) = last_turn_event(&mut file, from, len).ok()?;
-    let running = last.unwrap_or(before);
-    seen.insert(path.to_path_buf(), (end, running));
-    Some(running)
+    seen.insert(path.to_path_buf(), turn);
+    Some(turn)
 }
 
 /// The last turn event in `from..to` (whole lines from `from`, which starts one), and where the last whole line in it
@@ -183,6 +209,33 @@ mod tests {
         // Rewritten shorter: read again.
         std::fs::write(&path, event("task_started")).unwrap();
         assert_eq!(turn_running(&path), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turns_last_event_is_known_to_be_after_what_was_read_before_it() {
+        let dir = std::env::temp_dir().join(format!("reason-network-codex-since-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        let len = || std::fs::metadata(&path).unwrap().len();
+        append(&path, &(event("task_started") + &event("task_complete")));
+        let first = turn(&path).unwrap();
+        assert_eq!(first, Turn { running: false, read: len(), since: 0 });
+        // Nothing new, or nothing about a turn: the event it knows is still from before.
+        assert_eq!(turn(&path), Some(first));
+        append(&path, "{\"type\":\"turn_context\",\"payload\":{}}\n");
+        let more = turn(&path).unwrap();
+        assert_eq!(more, Turn { read: len(), ..first });
+        // A turn that starts and ends between two reads: its end is after what the read before had.
+        append(&path, &(event("task_started") + &event("task_complete")));
+        assert_eq!(turn(&path), Some(Turn { running: false, read: len(), since: more.read }));
+        // A line still being written is neither read nor counted yet.
+        let whole = len();
+        append(&path, &event("task_started")[..20]);
+        assert_eq!(turn(&path), Some(Turn { running: false, read: whole, since: more.read }));
+        append(&path, &event("task_started")[20..]);
+        assert_eq!(turn(&path), Some(Turn { running: true, read: len(), since: whole }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

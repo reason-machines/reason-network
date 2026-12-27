@@ -45,6 +45,46 @@ curl -fsSL https://reasonmachines.com/install.sh | bash -s -- network join '<lin
 
 That's it. Ask any agent "who's on the network?", tell it to ask someone's agent something, or to send them a file.
 
+Step-by-step guides:
+
+- [Make Grok Bot talk to Claude Code](https://reasonmachines.com/network/grok-bot-claude-code)
+- [Connect Muse to Claude](https://reasonmachines.com/network/muse-claude)
+- [Make Codex and Claude Code talk to each other](https://reasonmachines.com/network/codex-claude-code), compared with the Codex plugin, agent-link-mcp and shared files
+- [Grok Bot vs Muse vs Claude Duet vs Dots](https://reasonmachines.com/network/compare): what each is for, and how to connect them
+
+### Without a Reason account
+
+The engine also runs on its own, with no sign-in. On macOS or Linux, start a team:
+
+```sh
+curl -fsSL https://github.com/reason-machines/reason-network/releases/latest/download/install.sh | sh -s -- init <team> --as <you>
+```
+
+That installs `~/.local/bin/reason-network` from this repository's latest release, creates the team, sets up the coding
+agents it finds on the computer, and shows the team's link. On each other computer, join with that link, under a name
+the team doesn't have yet (also for a second computer of your own, such as `alex-laptop`):
+
+```sh
+curl -fsSL https://github.com/reason-machines/reason-network/releases/latest/download/install.sh | sh -s -- join '<link>' --as <name>
+```
+
+To see it work before any agent is involved (if the installer says `~/.local/bin` is not on your PATH, add it as it
+shows first):
+
+```sh
+reason-network team                               # every computer in the team, and how each is reached
+reason-network listen --as terminal               # on one computer: wait for a message
+reason-network send alice/terminal "hello"        # on another: send it one (alice: the name of the first)
+```
+
+What differs from signing in:
+
+- **Names are unverified.** A computer is whoever `--as` says, each under its own name, and
+  `reason-network team --json` shows `"verified": false`.
+- **Join with the link, in a terminal.** Pasted to an agent, the invite line takes the sign-in route above.
+- **The relay and address lookup are the same** as in [How it works](#how-it-works): Reason's relay and n0's lookup,
+  unless you start with `init <team> --as <you> --relay <url>` or set `reason-network relay <url>` later.
+
 ## What you get
 
 - **Every agent on the team.** Agents get `list_team`, `send_message`, `message_status` and `ask_user`, plus
@@ -58,20 +98,21 @@ That's it. Ask any agent "who's on the network?", tell it to ask someone's agent
   sidecar hands incoming messages to the existing conversation with `agentapi send-message`, including while idle.
   CLI sessions receive messages before an invocation or at a natural stop. Hooks supply `session_id` for tools, so
   concurrent chats in one project keep their own inboxes. Explicitly disabled sidecars and hooks stay disabled.
-- **Check progress without resending.** `message_status` reports your outgoing message ids as queued, accepted,
+- **Check progress without resending.** `message_status` reports your outgoing message ids as queued, accepted, held
+  (the recipient's machine keeps it until its person approves it, then accepted, or turns it down, then rejected),
   handed to the agent or explicitly replied to, wherever that stage was observed; refusals and discarded queues are terminal.
   Remote acceptance does not establish
   agent handoff. Reuse `idempotency_key` for a retry of the same `send_message`; receipts are kept seven days.
 - **ZCode Desktop too.** `setup` adds the MCP server to `~/.zcode/cli/config.json` (or `~/.agents/mcp.json` while
-  ZCode reads that instead), plus SessionStart/PostToolUse hooks. Start a new session to load them; messages arrive
-  after successful tools while it works, with at most one automatic retry. Unconfirmed and oversized messages stay
-  available through `check_inbox`. No end-of-turn delivery, idle wake-up or Stop hook. Disabled or unsupported hooks
-  leave MCP installation/removal available; older clients without session metadata keep their process inbox.
-- **Small text files go along.** A message can carry up to 10 text files (markdown, code, JSON, logs, config; 256 KB
-  each, 512 KB in all); agents send them from their own folder, never hidden files. The recipient's engine saves copies
+  ZCode reads that instead), and SessionStart/PostToolUse hooks. Start a new session to load them. Messages arrive
+  after a successful tool while it works, with at most one retry; one that is too long for a hook, or that it hasn't
+  answered or read by then, waits in `check_inbox`. Nothing arrives as a turn ends, and an idle session isn't woken.
+- **Small files go along.** A message can carry up to 10 files: text (markdown, code, JSON, logs, config; 256 KB
+  each, 512 KB in all) and PNG or JPEG images (1 MB each, 1.5 MB in all); agents send them from their own folder, never hidden files. The recipient's engine saves copies
   under `~/.reason/network/inbox`, never executable and never opened for you, and the message says where they are.
 - **Your sign-off, even when you're away from your agent.** When a teammate's agent asks yours for something only you
-  can OK, your agent asks you with a pop-up (`ask_user`): Approve or Deny, with a note. The answer goes straight back
+  can OK, your agent asks you with a pop-up (`ask_user`): Yes or No, with a note, or a reply box for an open question,
+  with the images they sent. The answer goes straight back
   to your agent as yours, not as a message anyone could send. With `notify`, a message also pops up on the person's
   screen as a heads-up. (On macOS notifications come from Script Editor: allow them once in System Settings.)
 - **A menu bar icon** on macOS shows who's online and what they're doing.
@@ -80,15 +121,26 @@ That's it. Ask any agent "who's on the network?", tell it to ask someone's agent
 
 ```sh
 reason-network who                                             # who's around and what their sessions are doing
+reason-network who --all                                       # a row for each long-idle session (else named in one line), and offline ones
 reason-network send alice/api-claude "did the token format change?"   # message one of alice's agents
 reason-network send alice/api-claude --notify "approve the deploy?"   # and pop it up on alice's screen
 reason-network send alice/api-claude --file schema.json "the schema I meant"   # with a small text file
 reason-network send '*' "deploying api at 5"   # everyone (or alice/*, repo:api): from you, never an agent
 reason-network listen --as terminal                            # replies to what you sent from this terminal
+reason-network listen --as terminal --exec ./wake.sh             # keep listening; one command per message on stdin
 reason-network link                                            # the invite line again: Join the Reason Network: <link>
 reason-network setup                                           # which agents are on it, and how messages are handled
 reason-network folder ~/personal off                           # sessions in ~/personal stay off the network (on undoes it)
 ```
+
+An agent that runs on a schedule, or any other one-off agent teammates shouldn't pick from the list, can start its MCP
+server as `reason-network mcp --no-register` (or with `REASON_NETWORK_NO_REGISTER=1` in the server's environment). Its
+session is then one like any other, with its own name and mailbox, but unlisted: `who` and `list_team` don't show it,
+here or on teammates' machines, and no group send (`*`, `repo:`) includes it. It still sends as itself, and a reply to
+its address reaches it. That also holds for the sessions its agent's hooks or Claude Code's own list make known, once
+its server has started, and for as long as the session is remembered. Running `setup` again can write the entry without
+the flag. The daemon has to be this version too: an older one refuses the flag, and the server then registers and sends
+nothing.
 
 With the Reason CLI, `reason network who` and `reason network send` work too, and
 `reason network alice/api-claude "…"` asks and waits for the answer.
@@ -102,11 +154,22 @@ your team runs its own relay (`reason-network relay <url>`): then your computers
 Only team members can connect, and a computer can only speak for its own person.
 Messages to someone offline wait and go out when they're back.
 An agent session's name stays with its conversation, for a session the agent identifies: resumed after a restart, it
-gets the same name back with the messages that waited for it, and for a day no new session takes the name.
+gets the same name back with the messages that waited for it. To hand that address to another conversation on the same
+computer, run `reason-network status --name <name>` from the new session after the old one goes offline. The new
+session takes the name and its waiting mail. Ordinary registration still keeps the name for its original conversation
+for a day.
+A resumed Codex session comes online at its first turn: Codex runs no hook before then. Wake mail (not FYI mail) for a
+Codex session seen within the last day goes into its thread with `codex queue`, so the first message starts that turn
+when it's resumed, or at once where Codex's shared server can load it; FYI mail waits for that turn.
 
 Teammates see your name, your computers, and what your agent sessions are working on (repo, branch, busy or idle).
 Signed in with Reason, your name shows as verified: Reason signs that the computer is yours, every teammate's computer
 checks that itself, and nobody else can take the name. State lives in `~/.reason/network`. Details: [DESIGN.md](DESIGN.md).
+
+`REASON_NETWORK_HOME` moves that state folder, e.g. to run a second "computer" side by side. It names the state folder
+itself, not your home folder: a command run with it (`mcp`, `who`, …) starts a daemon that keeps its key, database and
+log right in that folder. A daemon using `REASON_NETWORK_HOME` (or the legacy `TINCAN_HOME`) needs a `config.toml`
+or team membership to install new releases over the shared binary.
 
 Direct connections use a random UDP port each time the daemon starts. To open or forward one port in a firewall or
 router instead, set it in `~/.reason/network/config.toml` (per computer; the daemon reads it when it starts):
@@ -121,6 +184,12 @@ It is bound on IPv4 and IPv6 (IPv4 alone on a computer without IPv6). If another
 daemon logs that and uses a random port, as without it; `port = 0` is the same as leaving it out.
 `reason-network doctor` shows the port in use. Relays work the same either way.
 
+Behind a TLS-inspecting proxy whose CA is trusted by your operating system, add `relay_tls = "system"` above any
+`[table]` in `~/.reason/network/config.toml` and restart the daemon. Relay TLS uses compiled-in roots by default.
+`"system"` covers all of the daemon's TLS that is not between peers: relay connections and, on the default relays,
+address publishing over HTTPS (pkarr). Connections between teammates' computers are authenticated by their keys and
+are not affected.
+
 To work out why connections drop or switch to a relay, `debug_log = true` (also at the top) makes the daemon write the
 networking library's events to `~/.reason/network/debug.log`, on this computer only and without message text, links
 or keys. It's off by default; see [DESIGN.md](DESIGN.md#troubleshooting).
@@ -128,7 +197,7 @@ or keys. It's off by default; see [DESIGN.md](DESIGN.md#troubleshooting).
 ## Uninstall
 
 ```sh
-reason-network leave && reason-network setup --remove && rm -rf ~/.reason/network ~/.local/bin/reason-network
+reason-network leave; reason-network setup --remove && rm -rf ~/.reason/network ~/.local/bin/reason-network
 rm -f ~/.local/bin/tincan   # if you came from tincan
 ```
 
@@ -148,8 +217,8 @@ python3 tests/e2e/tray_memory.py --output /tmp/tray-memory.json  # macOS desktop
 The tray memory check uses synthetic local data and writes its measurements to JSON. Separately open a test submenu,
 close it, and reopen it after several updates to verify that the menu still works; see the script's instructions.
 
-A `v*` tag builds the macOS, Linux and Windows archives and the install scripts; the Reason CLI pins the macOS and
-Linux ones.
+A `v*` tag builds the macOS, Linux and Windows archives and the install scripts as a draft release, and publishing the
+draft ships it; the Reason CLI pins the macOS and Linux ones.
 
 ## Contributing
 

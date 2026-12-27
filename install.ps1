@@ -7,7 +7,10 @@
 #
 # From cmd or another shell, wrap it: powershell -c "<the line>".
 # Environment: REASON_NETWORK_BIN_DIR (default ~\.local\bin), REASON_NETWORK_VERSION (default latest), REASON_NETWORK_REPO,
-# REASON_NETWORK_DOWNLOAD_BASE (a mirror serving the release files), REASON_NETWORK_NO_PROMPT (never ask anything: updates).
+# REASON_NETWORK_DOWNLOAD_BASE (a mirror serving the release files), REASON_NETWORK_NO_PROMPT (never ask anything: updates),
+# REASON_NETWORK_NEWER_THAN (the version that is running: install only a later one, as the daemon's own updates do),
+# REASON_NETWORK_SHA256SUMS (the archives' checksums, as lines of "<sha256>  <archive>", which the daemon's updates take
+# from the release's signed manifest: the archive is checked against these, and its .sha256 file isn't downloaded).
 & {
   $ErrorActionPreference = 'Stop'
   $ProgressPreference = 'SilentlyContinue'
@@ -31,9 +34,17 @@
     Write-Host "Downloading reason-network for $target..."
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $zip = Join-Path $tmp 'reason-network.zip'
-    try { Invoke-WebRequest -UseBasicParsing "$base/reason-network-$target.zip" -OutFile $zip } catch { die "download failed ($base/reason-network-$target.zip)" }
-    try { Invoke-WebRequest -UseBasicParsing "$base/reason-network-$target.zip.sha256" -OutFile "$zip.sha256" } catch { die 'checksum download failed; not installing' }
-    $want = ([IO.File]::ReadAllText("$zip.sha256") -split '\s+')[0].ToLower()
+    $archive = "reason-network-$target.zip"
+    try { Invoke-WebRequest -UseBasicParsing "$base/$archive" -OutFile $zip } catch { die "download failed ($base/$archive)" }
+    if ($env:REASON_NETWORK_SHA256SUMS) {
+      # The checksums the release's signed manifest gives (the daemon's updates check that): not the file next to the
+      # archive, which whoever can change the archive can change too. Lines of "<sha256>  <archive>", as such a file has.
+      $want = $env:REASON_NETWORK_SHA256SUMS -split '\r?\n' | ForEach-Object { $f = $_ -split '\s+', 2; if ($f[1] -ceq $archive) { $f[0].ToLower() } } | Select-Object -First 1
+      if (-not $want) { die "$archive isn't in the release's signed checksums; not installing" }
+    } else {
+      try { Invoke-WebRequest -UseBasicParsing "$base/$archive.sha256" -OutFile "$zip.sha256" } catch { die 'checksum download failed; not installing' }
+      $want = ([IO.File]::ReadAllText("$zip.sha256") -split '\s+')[0].ToLower()
+    }
     $file = [IO.File]::OpenRead($zip)
     try { $got = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($file) | ForEach-Object { $_.ToString('x2') }) } finally { $file.Dispose() }
     if (-not $want -or $want -ne $got) { die 'checksum mismatch; not installing' }
@@ -41,18 +52,26 @@
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp)
 
     $new = Join-Path $tmp 'reason-network.exe'
-    & $new --version | Out-Null
+    $is = ("$(& $new --version)" -split ' ')[-1]
     if ($LASTEXITCODE) { die "the downloaded binary doesn't run here; not installing" }
+    # An update takes only a later version than the one running, as in install.sh: by their first three numbers, each
+    # as far as it is digits ("0.12.18-rc1" is 0.12.18; one that is left out is 0).
+    if ($env:REASON_NETWORK_NEWER_THAN) {
+      $numbers = { param($v) [version]((("$v.0.0" -split '\.')[0..2] | ForEach-Object { if ($_ -match '^[0-9]+') { $Matches[0] } else { '0' } }) -join '.') }
+      if ((& $numbers $is) -le (& $numbers $env:REASON_NETWORK_NEWER_THAN)) { die "the release is $is, which is not newer than $($env:REASON_NETWORK_NEWER_THAN); keeping that one" }
+    }
     New-Item -ItemType Directory -Force $bin | Out-Null
     $exe = Join-Path $bin 'reason-network.exe'
     # Windows can't replace a program that is running, but it can rename it: move the old one aside, and delete
     # the ones set aside before once nothing runs them.
-    Get-ChildItem $bin -Filter 'reason-network.*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $bin -Filter 'reason-network.*.old' | ForEach-Object {
+      Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+    }
     $old = $null
-    if (Test-Path $exe) { $old = Join-Path $bin "reason-network.$(Get-Random).old"; Move-Item $exe $old }
-    try { Move-Item (Join-Path $tmp 'reason-network.exe') $exe } catch { if ($old) { Move-Item $old $exe }; throw }
+    if (Test-Path -LiteralPath $exe) { $old = Join-Path $bin "reason-network.$(Get-Random).old"; Move-Item -LiteralPath $exe -Destination $old }
+    try { Move-Item -LiteralPath (Join-Path $tmp 'reason-network.exe') -Destination $exe } catch { if ($old) { Move-Item -LiteralPath $old -Destination $exe }; throw }
   } finally {
-    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
   }
   Write-Host "Installed $exe ($(& $exe --version))"
 

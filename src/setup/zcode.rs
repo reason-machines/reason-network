@@ -161,7 +161,7 @@ fn wired_in(home: &Path, exe: &Path) -> bool {
         Ok(s) if s.is_empty() => read(fallback),
         s => s,
     };
-    servers.is_ok_and(|s| s.get(AGENT_NAME).is_some_and(|e| contains(&e.to_string(), &me(exe))))
+    servers.is_ok_and(|s| s.get(AGENT_NAME).is_some_and(|server| mcp_command_is(server, exe)))
 }
 
 pub(super) fn apply(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
@@ -183,7 +183,7 @@ fn servers(v: &mut Value, native: bool) -> Result<&mut Map<String, Value>> {
 }
 
 fn apply_in(home: &Path, exe: &Path, remove: bool, dry: bool) -> Result<Report> {
-    let mut r = Report { agent: "ZCode Desktop", lines: Vec::new(), notes: Vec::new() };
+    let mut r = Report { agent: "ZCode Desktop", ..Default::default() };
     let [native, fallback] = files(home);
     let state = crate::paths::env_var("HOME").ok();
     let mut hooks = read_json(&native.0)?;
@@ -233,8 +233,9 @@ fn apply_in(home: &Path, exe: &Path, remove: bool, dry: bool) -> Result<Report> 
             }
             hooks_written = true;
         }
-        match write_json(&path, &v, dry) {
-            Ok(written) => r.lines.push(changed(&path, written)),
+        // Through the report, so a dry run (`doctor`) sees what setup would write.
+        match r.write_json(&path, &v, dry) {
+            Ok(_) => {}
             Err(e) if hooks_only => {
                 r.notes.push(format!("MCP setup completed; could not write optional ZCode hooks: {e}"))
             }
@@ -242,8 +243,8 @@ fn apply_in(home: &Path, exe: &Path, remove: bool, dry: bool) -> Result<Report> 
         }
     }
     if !hooks_written && original != hooks {
-        match write_json(&files(home)[0].0, &hooks, dry) {
-            Ok(written) => r.lines.push(changed(&files(home)[0].0, written)),
+        match r.write_json(&files(home)[0].0, &hooks, dry) {
+            Ok(_) => {}
             Err(e) => r.notes.push(format!("MCP setup completed; could not write optional ZCode hooks: {e}")),
         }
     }
@@ -350,6 +351,59 @@ mod tests {
             assert_eq!(std::fs::read(&native).unwrap(), before);
             assert!(wired_in(&h, exe));
         }
+        std::fs::remove_dir_all(h).unwrap();
+    }
+
+    #[test]
+    fn a_dry_run_finds_a_setup_out_of_date_and_writes_nothing() {
+        let h = scratch();
+        let [(native, _), _] = files(&h);
+        let exe = Path::new("/opt/reason-network");
+        let stale = |exe: &Path| apply_in(&h, exe, false, true).unwrap().would_change(exe);
+        assert!(stale(exe), "nothing set up yet");
+        assert!(!native.exists());
+        apply_in(&h, exe, false, false).unwrap();
+        assert!(!stale(exe), "set up as it would be again");
+        // The same agent, wired to a binary that is not the one running now.
+        assert!(stale(Path::new("/elsewhere/reason-network")));
+        assert_eq!(read(&native)["mcp"]["servers"][AGENT_NAME]["command"], "/opt/reason-network");
+        std::fs::remove_dir_all(h).unwrap();
+    }
+
+    thread_local!(static SCRATCH: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) });
+
+    /// ZCode Desktop as `doctor` sees an agent, with its files in the scratch home.
+    const IN_SCRATCH: Agent = Agent {
+        id: "zcode",
+        name: "ZCode Desktop",
+        hint: "",
+        installed: || true,
+        wired: |exe| SCRATCH.with(|h| wired_in(&h.borrow(), exe)),
+        apply: |exe, remove, dry| SCRATCH.with(|h| apply_in(&h.borrow(), exe, remove, dry)).map(Some),
+    };
+
+    #[test]
+    fn doctor_says_when_a_wired_up_agent_is_out_of_date() {
+        let h = scratch();
+        SCRATCH.with(|s| *s.borrow_mut() = h.clone());
+        let [(native, _), _] = files(&h);
+        let exe = Path::new("/opt/reason-network");
+        let line = || agent_lines(&[IN_SCRATCH], exe).remove(0);
+        assert_eq!(line(), format!("- ZCode Desktop: installed, not on Reason Network (`{CLI} setup`)"));
+        apply_in(&h, exe, false, false).unwrap();
+        assert_eq!(line(), "✓ ZCode Desktop: wired up");
+        // Another tool saves the file its own way: nothing for setup to do.
+        let ours = read(&native);
+        std::fs::write(&native, ours.to_string()).unwrap();
+        assert_eq!(line(), "✓ ZCode Desktop: wired up");
+        // An earlier version wrote less: it says so, and writes nothing.
+        let mut earlier = ours;
+        earlier["mcp"]["servers"][AGENT_NAME].as_object_mut().unwrap().remove("env");
+        put(&native, &earlier.to_string());
+        assert!(line().starts_with("! ZCode Desktop: wired up, but out of date (`"), "{}", line());
+        assert_eq!(read(&native), earlier);
+        apply_in(&h, exe, false, false).unwrap();
+        assert_eq!(line(), "✓ ZCode Desktop: wired up");
         std::fs::remove_dir_all(h).unwrap();
     }
 

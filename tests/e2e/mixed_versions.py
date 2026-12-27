@@ -69,15 +69,22 @@ for name in ("open", "xdg-open", "osascript", "notify-send"):
     os.chmod(os.path.join(FAKE_BIN, name), 0o755)
 
 try:
-    print(f"this build: {cli('alex', '--version')} · older: {cli('olga', '--version')}")
+    older = cli("olga", "--version")
+    print(f"this build: {cli('alex', '--version')} · older: {older}")
+    # rn1 links came with 0.11.0: an older build before it reads only tincan1 ones.
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", older)
+    reads_rn1 = m is not None and tuple(map(int, m.groups())) >= (0, 11, 0)
     ep = {w: cli(w, "endpoint") for w in ("alex", "nina", "nina2", "nina3", "mal")}
     out = cli("alex", "init", "mixed", "--proof", proof("u_alex", "alex", ep["alex"]), "--no-setup")
     check("this build starts a team, signed in", "You are alex on laptop." in out, out)
     link = link_of(cli("alex", "link"))
     out = cli("olga", "join", link, "--as", "olga", "--no-setup")
-    check("the older build can't read an rn1 link", "Joined" not in out, out)
-    out = cli("olga", "join", link.replace("#rn1-", "#tincan1"), "--as", "olga", "--no-setup")
-    check("…but joins with the same link as tincan1", "Joined team mixed as olga on oldbox." in out, out)
+    if reads_rn1:
+        check("the older build (0.11.0 or later) joins with the rn1 link", "Joined team mixed as olga on oldbox." in out, out)
+    else:
+        check("the older build can't read an rn1 link", "Joined" not in out, out)
+        out = cli("olga", "join", link.replace("#rn1-", "#tincan1"), "--as", "olga", "--no-setup")
+        check("…but joins with the same link as tincan1", "Joined team mixed as olga on oldbox." in out, out)
     out = until("alex", ["team"], lambda o: re.search(r"olga\s+oldbox\s+(direct|relay)", o))
     check("the older machine is connected, and alex still verified after its state came back",
           re.search(r"olga\s+oldbox\s+(direct|relay)", out) is not None and "alex (verified)" in out, out)
@@ -131,6 +138,39 @@ try:
     cli("olga", "send", "alex/t", "--from", "olga/t", "hello back")
     out = cli("alex", "listen", "--as", "t", "--wait", "10")
     check("and back", "hello back" in out, out)
+
+    # Mail from the older machine that this build drops (held, then turned down): the notice goes back to it, where it
+    # is an ordinary message, and mail keeps going both ways after it.
+    cfg = os.path.join(D, "alex", "config.toml")
+    plain = open(cfg).read() if os.path.exists(cfg) else ""
+    with open(cfg, "w") as f:
+        f.write(plain.replace("[inbound.people]", '[inbound.people]\nolga = "hold"', 1) if "[inbound.people]" in plain
+                else plain + '\n[inbound.people]\nolga = "hold"\n')
+    cli("alex", "stop")
+    cli("alex", "team")  # its daemon again, with the policy
+    until("olga", ["team"], lambda o: re.search(r"alex \(verified\)\s+laptop\s+(direct|relay)", o))
+    out = cli("olga", "send", "alex/t", "--from", "olga/t", "for the hold (mixed e2e)\nnot quoted")
+    check("the older machine sends to this build, which holds it", "→ alex/t" in out, out)
+    out = until("alex", ["held"], lambda o: "for the hold (mixed e2e)" in o)
+    check("…held there", "for the hold (mixed e2e)" in out, out)
+    out = cli("alex", "reject", "--all")
+    check("…and turned down", "Dropped 1." in out, out)
+    # (A notice for another machine goes out with the outbox's next retry: within a minute.)
+    out = cli("olga", "listen", "--as", "t", "--wait", "70")
+    check("the older machine gets the notice as an ordinary message, with why",
+          'Not delivered: your message to alex/t' in out and '"for the hold (mixed e2e)". alex turned it down' in out
+          and "not quoted" not in out, out)
+    with open(cfg, "w") as f:
+        f.write(plain)
+    cli("alex", "stop")
+    cli("alex", "listen", "--as", "t", "--wait", "0")
+    sent = until("alex", ["send", "olga/t", "--from", "alex/t", "still friends"], lambda o: "→ olga/t" in o and "no session" not in o)
+    # (Just started again, this machine may queue it until it is connected.)
+    out = until("olga", ["listen", "--as", "t", "--wait", "5"], lambda o: "still friends" in o, secs=90)
+    check("…and mail still goes both ways: this build to the older one", "still friends" in out, (sent, out))
+    cli("olga", "send", "alex/t", "--from", "olga/t", "still friends back")
+    out = cli("alex", "listen", "--as", "t", "--wait", "10")
+    check("…and back", "still friends back" in out, out)
     for w in ("alex", "olga"):
         cli(w, "stop")
     cli("olga", "team")

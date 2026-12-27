@@ -136,51 +136,75 @@ pub fn meta_session_id(meta: &serde_json::Map<String, Value>) -> Option<String> 
 }
 
 /// Finds an executable on `PATH` or in the usual install places (a launchd/systemd daemon has a bare `PATH`). On
-/// Windows that is `<name>.exe`, or the `<name>.cmd` npm installs.
+/// Windows that is `<name>.exe`, the `<name>.cmd` npm installs, or a `<name>.bat` (Antigravity's `agentapi`).
 pub fn find_bin(name: &str) -> Option<PathBuf> {
     if let Some(p) = crate::paths::env_var_os(&format!("{}_BIN", name.to_uppercase())) {
         let p = PathBuf::from(p);
         return p.is_file().then_some(p);
     }
-    let home = paths::user_home();
-    #[cfg(unix)]
-    let extra = [
-        home.join(".local/bin"),
-        home.join(".bun/bin"),
-        home.join(".npm-global/bin"),
-        home.join(".cargo/bin"),
-        home.join(".opencode/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
-    ];
-    #[cfg(windows)]
-    let extra = [home.join(r".local\bin"), home.join(r"AppData\Roaming\npm"), home.join(r".bun\bin")];
-    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd"] } else { &[""] };
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .chain(extra)
+    find_in(name, &path, &paths::user_home())
+}
+
+/// [`find_bin`] with `PATH` and the home folder given: the folders on `path`, then [`install_dirs`] under `home`.
+fn find_in(name: &str, path: &std::ffi::OsStr, home: &Path) -> Option<PathBuf> {
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
+    std::env::split_paths(path)
+        .chain(install_dirs(home, cfg!(windows)))
         .flat_map(|d| exts.iter().map(move |ext| d.join(format!("{name}{ext}"))))
         .find(|p| executable(p))
 }
 
+/// Where programs usually are when a daemon's `PATH` doesn't say (launchd, systemd, or a Windows daemon started by a
+/// program with a bare `PATH`, such as the Reason app's CLI). On Windows that includes `%LOCALAPPDATA%\Reason\bin`,
+/// where the Reason CLI's installer puts `reason.exe`: without it the daemon can't start `reason network __relay`,
+/// and Reason's hosted tools see none of this computer's agents (`agent_network_offline`).
+fn install_dirs(home: &Path, windows: bool) -> Vec<PathBuf> {
+    let under = |parts: &[&str]| parts.iter().fold(home.to_path_buf(), |d, p| d.join(p));
+    if windows {
+        return [
+            &[".local", "bin"][..],
+            &["AppData", "Roaming", "npm"],
+            &[".bun", "bin"],
+            &["AppData", "Local", "Reason", "bin"],
+        ]
+        .into_iter()
+        .map(under)
+        .collect();
+    }
+    let mut dirs: Vec<PathBuf> = [".local/bin", ".bun/bin", ".npm-global/bin", ".cargo/bin", ".opencode/bin"]
+        .iter()
+        .map(|d| home.join(d))
+        .collect();
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+    dirs
+}
+
 /// How to run `name`, for the caller to add its arguments to. On Windows the `<name>.cmd` npm (or pnpm) installs runs
 /// through cmd.exe, which can't be handed an argument with a line break (Rust refuses one rather than let cmd.exe cut it
-/// short), and a message has them: its Node script is run with node instead, when the shim names one.
+/// short), and a message has them: its Node script is run with node instead, when the shim names one, and a shim that
+/// only hands its arguments to an exe (Antigravity's `agentapi.bat`) runs that exe.
 pub fn command_for(name: &str) -> Option<std::process::Command> {
     find_bin(name).map(|bin| command_at(&bin))
 }
 
 /// [`command_for`] for the program at `bin`.
-fn command_at(bin: &Path) -> std::process::Command {
+pub fn command_at(bin: &Path) -> std::process::Command {
     #[cfg(windows)]
-    if bin.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd"))
+    if bin.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
         && let Some(dir) = bin.parent()
-        && let Some((node, script)) = std::fs::read_to_string(bin).ok().and_then(|shim| node_shim(&shim, dir))
+        && let Ok(shim) = std::fs::read_to_string(bin)
     {
-        let mut command = std::process::Command::new(node);
-        command.args(script);
-        return command;
+        if let Some((node, script)) = node_shim(&shim, dir) {
+            let mut command = std::process::Command::new(node);
+            command.args(script);
+            return command;
+        }
+        if let Some((exe, args)) = exe_shim(&shim, dir) {
+            let mut command = std::process::Command::new(exe);
+            command.args(args);
+            return command;
+        }
     }
     std::process::Command::new(bin)
 }
@@ -222,6 +246,48 @@ fn node_shim(shim: &str, dir: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
     let beside = dir.join("node.exe");
     let node = if beside.is_file() { beside } else { find_bin("node")? };
     Some((node, vec![script]))
+}
+
+/// The exe and leading arguments a `.bat` or `.cmd` shim in `dir` hands its own arguments to, as Antigravity's
+/// `agentapi.bat` does (`"C:\\…\\language_server.exe" agentapi %*`). Only when that one line is all it does, after an
+/// optional `@echo off`: an exe given by its full path or `%~dp0`, plain or quoted arguments, and `%*` last.
+#[cfg(any(windows, test))]
+fn exe_shim(shim: &str, dir: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let mut lines = shim.lines().map(str::trim).filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("@echo off"));
+    let line = lines.next()?.trim_start_matches('@');
+    if lines.next().is_some() {
+        return None;
+    }
+    let mut rest = line.strip_suffix("%*").filter(|r| r.ends_with([' ', '\t']))?;
+    let mut words = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        // A shim that has cmd.exe do more than pass text on (expand a variable; unquoted, start a second command or
+        // redirect) is left to cmd.exe. `%~dp0` is read only in the exe's path.
+        let (word, after, special) = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"').map(|(word, after)| (word, after, &['%'][..]))?,
+            None => {
+                let (word, after) = rest.split_at(rest.find([' ', '\t']).unwrap_or(rest.len()));
+                (word, after, &['"', '%', '&', '|', '<', '>', '^', '(', ')'][..])
+            }
+        };
+        let text = if words.is_empty() { word.strip_prefix("%~dp0\\").unwrap_or(word) } else { word };
+        if text.contains(special) || !after.is_empty() && !after.starts_with([' ', '\t']) {
+            return None;
+        }
+        words.push(word);
+        rest = after;
+    }
+    let (exe, args) = words.split_first()?;
+    let exe = match exe.strip_prefix("%~dp0\\") {
+        Some(rel) => rel.split(['\\', '/']).fold(dir.to_path_buf(), |p, c| p.join(c)),
+        None => Some(PathBuf::from(exe)).filter(|p| p.is_absolute())?,
+    };
+    let is_exe = exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    (is_exe && exe.is_file()).then(|| (exe, args.iter().map(|a| a.to_string()).collect()))
 }
 
 #[cfg(unix)]
@@ -277,12 +343,34 @@ pub fn label(agent: &str) -> &str {
     }
 }
 
-/// `<repo-or-dir>-<agent>`, e.g. `api-claude`.
-pub fn default_name(agent: &str, cwd: &str, git: &GitInfo) -> String {
+/// The repo's or directory's name, e.g. `api`, which a session's name starts with.
+fn folder(cwd: &str, git: &GitInfo) -> String {
     let dir = git.root.as_deref().unwrap_or(cwd);
     let base = util::slug(Path::new(dir).file_name().and_then(|n| n.to_str()).unwrap_or("home"));
-    let base = if base.is_empty() { "home".into() } else { base };
-    util::joined(&base, short(agent))
+    if base.is_empty() { "home".into() } else { base }
+}
+
+/// `<repo-or-dir>-<agent>`, e.g. `api-claude`.
+pub fn default_name(agent: &str, cwd: &str, git: &GitInfo) -> String {
+    util::joined(&folder(cwd, git), short(agent))
+}
+
+/// Whether `name` is the one a session gets when it asks for none: `default_name`, or it with `-2`, `-3`, ….
+pub fn is_default_name(name: &str, agent: &str, cwd: &str, git: &GitInfo) -> bool {
+    let base = default_name(agent, cwd, git);
+    // `-2`, `-3`, … as `pick_name` adds them, which cuts a long base short to fit.
+    name == base
+        || name.rsplit_once('-').is_some_and(|(_, n)| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && name == util::joined(&base, n)
+        })
+}
+
+/// `<repo-or-dir>-<the first words of its title>`, e.g. `api-fix-the-login-bug`: the folder and what the conversation
+/// is about, so the person (and their other agents) can tell the chats in one folder apart. None for a title with no
+/// letters or digits.
+pub fn titled_name(cwd: &str, git: &GitInfo, title: &str) -> Option<String> {
+    let words = util::slug(&title.split_whitespace().take(4).collect::<Vec<_>>().join(" "));
+    (!words.is_empty()).then(|| util::joined(&folder(cwd, git), &words))
 }
 
 pub fn cwd() -> String {
@@ -598,6 +686,29 @@ mod tests {
     }
 
     #[test]
+    fn default_names_and_titled_ones() {
+        let git = GitInfo { root: Some("/Users/alex/src/API".into()), ..Default::default() };
+        let cwd = "/Users/alex/src/API/web";
+        for name in ["api-claude", "api-claude-2", "api-claude-17"] {
+            assert!(is_default_name(name, CLAUDE_CODE, cwd, &git), "{name}");
+        }
+        for name in ["api-claude-", "api-claude-x", "api-claude2", "review", "api-fix-the-login-bug"] {
+            assert!(!is_default_name(name, CLAUDE_CODE, cwd, &git), "{name}");
+        }
+        assert_eq!(titled_name(cwd, &git, "Fix the login bug on Safari").as_deref(), Some("api-fix-the-login-bug"));
+        assert_eq!(
+            titled_name("/tmp/My Thing", &GitInfo::default(), "Résumé: export PDFs!").as_deref(),
+            Some("my-thing-resume-export-pdfs")
+        );
+        assert_eq!(titled_name(cwd, &git, " … "), None);
+        // In a folder with a long name, `-2` cuts the default short, as `pick_name` does.
+        let long = format!("/tmp/{}", "a".repeat(33));
+        let second = util::joined(&default_name(CLAUDE_CODE, &long, &GitInfo::default()), "2");
+        assert!(second.ends_with("-clau-2"), "{second}");
+        assert!(is_default_name(&second, CLAUDE_CODE, &long, &GitInfo::default()));
+    }
+
+    #[test]
     fn an_npm_shim_is_run_as_node_and_its_script() {
         let d = std::env::temp_dir().join(format!("reason-network-shim-{}", ulid::Ulid::generate()));
         let script = d.join("node_modules").join("@openai").join("codex").join("bin").join("codex.js");
@@ -642,6 +753,74 @@ mod tests {
     }
 
     #[test]
+    fn a_shim_that_only_passes_its_arguments_to_an_exe_is_run_as_that_exe() {
+        let d = std::env::temp_dir().join(format!("reason-network-exe-shim-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("language_server.exe");
+        std::fs::write(&exe, "").unwrap();
+        // What Antigravity puts in ~/.gemini/antigravity/bin as agentapi.bat (#229).
+        let agentapi = format!("@echo off\r\n\"{}\" agentapi %*\r\n", exe.display());
+        assert_eq!(exe_shim(&agentapi, &d), Some((exe.clone(), vec!["agentapi".to_string()])));
+        let beside = "@\"%~dp0\\language_server.exe\" agentapi \"two words\" %*";
+        assert_eq!(exe_shim(beside, &d), Some((exe.clone(), vec!["agentapi".to_string(), "two words".to_string()])));
+        // Anything that needs cmd.exe for more than passing the arguments on is left to run as it is.
+        let quoted = format!("\"{}\"", exe.display());
+        for shim in [
+            format!("{quoted} agentapi\r\n"),
+            format!("{quoted} \"%*\"\r\n"),
+            format!("{quoted} %LOCALAPPDATA% %*\r\n"),
+            format!("{quoted} a & b %*\r\n"),
+            format!("{quoted} a\"b\" %*\r\n"),
+            format!("@echo off\r\nset X=1\r\n{quoted} agentapi %*\r\n"),
+            format!("{quoted} agentapi %*\r\n{quoted} again %*\r\n"),
+            format!("\"{}\" agentapi %*\r\n", d.join("gone.exe").display()),
+            format!("\"{}\" agentapi %*\r\n", d.display()),
+            "\"language_server.exe\" agentapi %*\r\n".to_string(),
+            "\"%~dp0\\node_modules\\x\\bin\\x.js\" %*\r\n".to_string(),
+        ] {
+            assert_eq!(exe_shim(&shim, &d), None, "{shim}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A Windows daemon the Reason app's CLI started has only System32 on its `PATH`; it still finds the Reason CLI
+    /// where the CLI's installer puts it, so it can keep `reason network __relay` (Reason's hosted tools) running.
+    #[test]
+    fn a_windows_daemon_looks_where_the_reason_cli_is_installed() {
+        let home = PathBuf::from("home");
+        let reason = ["AppData", "Local", "Reason", "bin"].iter().fold(home.clone(), |d, p| d.join(p));
+        assert!(install_dirs(&home, true).contains(&reason));
+        assert!(!install_dirs(&home, false).contains(&reason));
+    }
+
+    /// The same on Windows itself: `reason.exe` in `%LOCALAPPDATA%\Reason\bin` is found with a bare `PATH`.
+    #[cfg(windows)]
+    #[test]
+    fn the_reason_cli_is_found_with_a_bare_path_on_windows() {
+        let home = std::env::temp_dir().join(format!("reason-network-find-{}", ulid::Ulid::generate()));
+        let bin = home.join("AppData").join("Local").join("Reason").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("reason.exe"), b"").unwrap();
+        let system32 = std::ffi::OsString::from(r"C:\Windows\System32");
+        assert_eq!(find_in("reason", &system32, &home), Some(bin.join("reason.exe")));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Antigravity on Windows ships `agentapi.bat`, not an `.exe` or `.cmd`: the sidecar must still find it (#229).
+    #[cfg(windows)]
+    #[test]
+    fn a_bat_on_path_is_found_on_windows() {
+        let d = std::env::temp_dir().join(format!("reason-network-find-bat-{}", ulid::Ulid::generate()));
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("agentapi.bat"), b"").unwrap();
+        assert_eq!(find_in("agentapi", bin.as_os_str(), &d.join("home")), Some(bin.join("agentapi.bat")));
+        std::fs::write(bin.join("agentapi.exe"), b"").unwrap();
+        assert_eq!(find_in("agentapi", bin.as_os_str(), &d.join("home")), Some(bin.join("agentapi.exe")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_program_that_is_not_a_cmd_shim_runs_as_it_is() {
         let bin = std::env::temp_dir().join("codex");
         let command = command_at(&bin);
@@ -677,6 +856,35 @@ mod tests {
         assert!(status.success());
         let got: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
         assert_eq!(got, ["queue", "--message", text]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The same through a `.bat` that hands its arguments to an exe, as Antigravity's `agentapi.bat` does (#229).
+    #[cfg(windows)]
+    #[test]
+    fn a_message_with_line_breaks_reaches_the_exe_a_bat_shim_runs() {
+        let Some(node) = find_bin("node") else {
+            assert!(std::env::var_os("CI").is_none(), "CI must run this with node installed");
+            return;
+        };
+        let d = std::env::temp_dir().join(format!("reason-network-bat-run-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&d).unwrap();
+        let out = d.join("args.json");
+        let script = d.join("x.js");
+        std::fs::write(
+            &script,
+            format!("require('fs').writeFileSync({:?}, JSON.stringify(process.argv.slice(2)))", out.to_str().unwrap()),
+        )
+        .unwrap();
+        let shim = format!("@echo off\r\n\"{}\" \"{}\" %*\r\n", node.display(), script.display());
+        std::fs::write(d.join("agentapi.bat"), shim).unwrap();
+        let mut command = command_at(&d.join("agentapi.bat"));
+        assert_eq!(command.get_program(), node.as_os_str());
+        let text = "<reason-message from=\"a\">\r\nline & two %PATH% ^ | < > \"quoted\"\n</reason-message>";
+        let status = command.args(["send-message", "c1", text]).status().unwrap();
+        assert!(status.success());
+        let got: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(got, ["send-message", "c1", text]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

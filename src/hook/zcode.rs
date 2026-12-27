@@ -28,14 +28,12 @@ pub(crate) async fn at_home(event: &str, home: std::path::PathBuf) {
         return;
     }
     let Ok(exe) = crate::util::current_exe() else { return };
-    let mut child = tokio::process::Command::new(exe);
+    let mut child = crate::util::no_window(tokio::process::Command::new(exe));
     child.args(["hook", "zcode", event]).env("REASON_NETWORK_HOME", home).kill_on_drop(true);
     // The short-lived state wrapper is not the host process that keeps the session alive.
     if let Some(pid) = agent::hook_agent_pid() {
         child.env("REASON_NETWORK_HOOK_PID", pid.to_string());
     }
-    #[cfg(windows)]
-    child.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let _ = tokio::time::timeout(Duration::from_millis(2500), child.status()).await;
 }
 
@@ -90,12 +88,13 @@ fn payload(event: &str, input: &str) -> Option<HookCall> {
         name: None,
         dirs: Vec::new(),
         keep: false,
+        codex_home: None,
     })
 }
 
 async fn handle(link: &std::sync::Arc<Link>, event: &str, input: &str) -> Option<String> {
     let call = payload(event, input)?;
-    let off = crate::config::Config::load_strict().unwrap_or_default().off_in(call.cwd.as_deref()?);
+    let off = crate::config::Config::load().off_in(call.cwd.as_deref()?);
     let reply: HookReply = link.call(Request::Hook(call)).await.ok()?;
     if off {
         return None;

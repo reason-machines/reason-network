@@ -39,10 +39,15 @@ fn service_label(base: &str) -> String {
 }
 
 /// What happened to one agent.
+#[derive(Default)]
 struct Report {
     agent: &'static str,
     lines: Vec<String>,
     notes: Vec<String>,
+    /// What a dry run found it would write: each file, with its new text.
+    writes: Vec<(PathBuf, String)>,
+    /// Whether a dry run found a change that is no file's (a server added through the agent's own command).
+    other: bool,
 }
 
 pub fn exe() -> Result<PathBuf> {
@@ -70,6 +75,22 @@ pub fn shell_cmd(exe: &Path, args: &str) -> String {
     format!("{quoted} {args}")
 }
 
+/// The command line for an agent that runs hooks with `sh -c` on Unix but `cmd /c` on Windows (Antigravity). Unix is
+/// [`shell_cmd`]; on Windows the path goes in double quotes, which cmd.exe reads and PowerShell's `& '…'` form breaks.
+pub fn cmd_shell_cmd(exe: &Path, args: &str) -> String {
+    if cfg!(windows) { format!("{} {args}", cmd_quote(&exe.display().to_string())) } else { shell_cmd(exe, args) }
+}
+
+/// A Windows path for cmd.exe: as is when it needs no quotes, otherwise in double quotes. A Windows path can't hold `"`,
+/// so nothing inside needs escaping. cmd.exe still expands `%NAME%` inside the quotes.
+fn cmd_quote(p: &str) -> String {
+    if p.chars().all(|c| c.is_ascii_alphanumeric() || r"\:._-".contains(c)) {
+        p.to_string()
+    } else {
+        format!("\"{p}\"")
+    }
+}
+
 fn home() -> PathBuf {
     paths::user_home()
 }
@@ -78,8 +99,15 @@ fn codex_home() -> PathBuf {
     std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"))
 }
 
+/// Gemini CLI's settings folder. `GEMINI_CLI_HOME` stands in for the user's home folder, as Gemini CLI reads it (unset
+/// or empty, it is the user's home): the folder is `.gemini` inside it, not the variable's value itself. (`CODEX_HOME`,
+/// above, does name the folder.)
 fn gemini_home() -> PathBuf {
-    std::env::var_os("GEMINI_CLI_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".gemini"))
+    gemini_dir_in(std::env::var_os("GEMINI_CLI_HOME"), home())
+}
+
+fn gemini_dir_in(gemini_cli_home: Option<std::ffi::OsString>, user_home: PathBuf) -> PathBuf {
+    gemini_cli_home.filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or(user_home).join(".gemini")
 }
 
 fn opencode_home() -> PathBuf {
@@ -135,23 +163,11 @@ fn write_file(path: &Path, content: &str, dry: bool) -> Result<bool> {
     if path.exists() && !backup.exists() && !wired {
         std::fs::copy(path, &backup)?;
     }
-    // Write then rename, so an agent never reads a half-written file.
-    let tmp = PathBuf::from(format!("{}.tmp-reason", path.display()));
-    std::fs::write(&tmp, content)?;
-    // Keep its permissions (a config holding tokens may be 0600).
-    if let Ok(meta) = std::fs::metadata(path) {
-        std::fs::set_permissions(&tmp, meta.permissions())?;
-    }
-    std::fs::rename(&tmp, path)?;
+    // Whole or not at all, so an agent never reads a half-written file; with the permissions the file had (a config
+    // holding tokens may be 0600) from the first byte; and through a symlink (a config kept in a dotfiles repository,
+    // say), so it stays one.
+    crate::util::write_atomic(path, content)?;
     Ok(true)
-}
-
-fn write_json(path: &Path, v: &Value, dry: bool) -> Result<bool> {
-    // Removing Reason Network from a config that never existed leaves an empty shell: don't create a file for that.
-    if !path.exists() && hollow(v) {
-        return Ok(false);
-    }
-    write_file(path, &(serde_json::to_string_pretty(v)? + "\n"), dry)
 }
 
 /// Only empty objects and arrays.
@@ -231,7 +247,7 @@ fn drop_legacy_file(path: &Path, exe: &Path, dry: bool, r: &mut Report) -> Resul
         if !dry {
             std::fs::remove_file(path)?;
         }
-        r.lines.push(format!("removed {}", crate::util::tilde(&path.display().to_string())));
+        r.did(format!("removed {}", crate::util::tilde(&path.display().to_string())));
     }
     Ok(())
 }
@@ -241,11 +257,104 @@ fn changed(path: &Path, did: bool) -> String {
     if did { format!("updated {p}") } else { format!("{p} unchanged") }
 }
 
+impl Report {
+    /// Writes `content` to `path` as `write_file` does, and says whether it changed. A dry run keeps what it would
+    /// write, for `doctor`.
+    fn write(&mut self, path: &Path, content: &str, dry: bool) -> Result<bool> {
+        let did = write_file(path, content, dry)?;
+        if did && dry {
+            self.writes.push((path.to_path_buf(), content.to_string()));
+        }
+        self.lines.push(changed(path, did));
+        Ok(did)
+    }
+
+    fn write_json(&mut self, path: &Path, v: &Value, dry: bool) -> Result<bool> {
+        // Removing Reason Network from a config that never existed leaves an empty shell: don't create a file for that.
+        if !path.exists() && hollow(v) {
+            self.lines.push(changed(path, false));
+            return Ok(false);
+        }
+        self.write(path, &(serde_json::to_string_pretty(v)? + "\n"), dry)
+    }
+
+    fn write_toml(&mut self, path: &Path, content: &str, dry: bool) -> Result<bool> {
+        // As in `write_json`: removing Reason Network from a config that never existed leaves nothing to write.
+        if !path.exists() && content.trim().is_empty() {
+            self.lines.push(changed(path, false));
+            return Ok(false);
+        }
+        self.write(path, content, dry)
+    }
+
+    /// A change that is no file's.
+    fn did(&mut self, line: String) {
+        self.lines.push(line);
+        self.other = true;
+    }
+
+    /// Whether the dry run that made this found something setup would change, which is more than another tool's
+    /// formatting of what setup wrote (see `differs`).
+    fn would_change(&self, exe: &Path) -> bool {
+        self.other || self.writes.iter().any(|(path, new)| differs(path, new, exe))
+    }
+
+    /// Whether the dry run that made this found the wiring to be what setup writes, the state folder it names too.
+    fn as_written(&self, exe: &Path) -> bool {
+        !self.other && !self.writes.iter().any(|(path, new)| differs_from(path, new, exe, true))
+    }
+}
+
+/// Whether the file at `path` says something other than `new`. A config another tool rewrote says the same (its own
+/// formatting, a `660` it made `660.0`), as does a path in another case on Windows. `REASON_NETWORK_HOME` is the
+/// home `setup` was run with: `doctor` may be run with another, and isn't asking for it to change.
+fn differs(path: &Path, new: &str, exe: &Path) -> bool {
+    differs_from(path, new, exe, false)
+}
+
+/// [`differs`], with another `REASON_NETWORK_HOME` a difference if `home`.
+fn differs_from(path: &Path, new: &str, exe: &Path, home: bool) -> bool {
+    let Ok(old) = std::fs::read_to_string(path) else { return true };
+    let parse = |text: &str| -> Option<Value> {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("json") => serde_json::from_str(text).ok(),
+            Some("toml") => toml::from_str(text).ok(),
+            _ => None,
+        }
+    };
+    match (parse(&old), parse(new)) {
+        (Some(mut old), Some(mut new)) => {
+            let exe = exe.display().to_string();
+            [&mut old, &mut new].into_iter().for_each(|v| settle(v, &exe, home));
+            old != new
+        }
+        // Code and YAML are compared as written, but for line ends.
+        _ => !same_text(&old.replace("\r\n", "\n"), &new.replace("\r\n", "\n")),
+    }
+}
+
+/// `v` as agents read it: numbers are numbers, a string with our path in it is the same in any case on Windows, and
+/// there is no `REASON_NETWORK_HOME` unless `home`.
+fn settle(v: &mut Value, exe: &str, home: bool) {
+    match v {
+        Value::Object(o) => {
+            if !home {
+                o.remove("REASON_NETWORK_HOME");
+            }
+            o.values_mut().for_each(|v| settle(v, exe, home));
+        }
+        Value::Array(a) => a.iter_mut().for_each(|v| settle(v, exe, home)),
+        Value::Number(n) => *v = json!(n.as_f64()),
+        Value::String(s) if cfg!(windows) && contains(s, exe) => *s = s.to_lowercase(),
+        _ => {}
+    }
+}
+
 // ---- Claude Code ----
 
 fn claude(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     let Some(bin) = agent::find_bin("claude") else { return Ok(None) };
-    let mut r = Report { agent: "Claude Code", lines: Vec::new(), notes: Vec::new() };
+    let mut r = Report { agent: "Claude Code", ..Default::default() };
     // A settings file it can't read is left alone: the rest of the setup still goes ahead.
     if let Err(e) = claude_allow_ask(remove, dry, &mut r) {
         r.notes.push(format!("couldn't allow ask_user in Claude Code's settings ({e:#}): it asks once to allow it"));
@@ -267,7 +376,7 @@ fn claude(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     let legacy = Command::new(&bin).args(["mcp", "get", LEGACY_NAME]).stdin(std::process::Stdio::null()).output()?;
     if legacy.status.success() && ours(&String::from_utf8_lossy(&legacy.stdout), exe) {
         drop(LEGACY_NAME)?;
-        r.lines.push(format!("removed the {LEGACY_NAME} MCP server"));
+        r.did(format!("removed the {LEGACY_NAME} MCP server"));
     }
     let (existing, current) = get(AGENT_NAME)?;
     if remove || (existing && !current) {
@@ -297,7 +406,7 @@ fn claude(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
                 return Err(anyhow!("claude mcp add failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
             }
         }
-        r.lines.push(format!("added the {AGENT_NAME} MCP server (user scope)"));
+        r.did(format!("added the {AGENT_NAME} MCP server (user scope)"));
     }
     Ok(Some(r))
 }
@@ -324,7 +433,7 @@ fn claude_allow_ask(remove: bool, dry: bool, r: &mut Report) -> Result<()> {
     if perms.is_empty() {
         obj(&mut v)?.remove("permissions");
     }
-    r.lines.push(changed(&path, write_json(&path, &v, dry)?));
+    r.write_json(&path, &v, dry)?;
     Ok(())
 }
 
@@ -335,7 +444,7 @@ fn codex(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     if agent::find_bin("codex").is_none() && !dir.exists() {
         return Ok(None);
     }
-    let mut r = Report { agent: "Codex", lines: Vec::new(), notes: Vec::new() };
+    let mut r = Report { agent: "Codex", ..Default::default() };
 
     let cfg_path = dir.join("config.toml");
     let text = std::fs::read_to_string(&cfg_path).unwrap_or_default();
@@ -373,7 +482,7 @@ fn codex(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         t["default_tools_approval_mode"] = toml_edit::value("approve");
         servers[AGENT_NAME] = toml_edit::Item::Table(t);
     }
-    r.lines.push(changed(&cfg_path, write_file(&cfg_path, &doc.to_string(), dry)?));
+    r.write_toml(&cfg_path, &doc.to_string(), dry)?;
 
     let hooks_path = dir.join("hooks.json");
     let mut v = read_json(&hooks_path)?;
@@ -392,8 +501,7 @@ fn codex(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         ("SessionEnd", group("session-end", false, 3)),
     ];
     merge_hook_groups(obj(obj(&mut v)?.entry("hooks").or_insert_with(|| json!({})))?, "codex", groups, remove);
-    let did = write_json(&hooks_path, &v, dry)?;
-    r.lines.push(changed(&hooks_path, did));
+    let did = r.write_json(&hooks_path, &v, dry)?;
     if did && !remove {
         r.notes.push("Codex asks once to trust Reason Network's hooks: choose \"Trust all and continue\".".into());
     }
@@ -413,7 +521,7 @@ fn grok(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     if agent::find_bin("grok").is_none() && !dir.exists() {
         return Ok(None);
     }
-    let mut r = Report { agent: "Grok CLI", lines: Vec::new(), notes: Vec::new() };
+    let mut r = Report { agent: "Grok CLI", ..Default::default() };
 
     let cfg_path = dir.join("config.toml");
     let text = std::fs::read_to_string(&cfg_path).unwrap_or_default();
@@ -442,7 +550,7 @@ fn grok(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         servers[AGENT_NAME] = toml_edit::Item::Table(t);
     }
     grok_allow(&mut doc, remove);
-    r.lines.push(changed(&cfg_path, write_file(&cfg_path, &doc.to_string(), dry)?));
+    r.write_toml(&cfg_path, &doc.to_string(), dry)?;
 
     let hooks_path = dir.join(format!("hooks/{AGENT_NAME}.json"));
     let mut v = read_json(&hooks_path)?;
@@ -470,8 +578,7 @@ fn grok(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
             r.lines.push(format!("removed {}", crate::util::tilde(&hooks_path.display().to_string())));
         }
     } else {
-        let did = write_json(&hooks_path, &v, dry)?;
-        r.lines.push(changed(&hooks_path, did));
+        r.write_json(&hooks_path, &v, dry)?;
     }
     Ok(Some(r))
 }
@@ -509,7 +616,7 @@ fn cursor(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     if !dir.exists() && agent::find_bin("cursor-agent").is_none() {
         return Ok(None);
     }
-    let mut r = Report { agent: "Cursor", lines: Vec::new(), notes: Vec::new() };
+    let mut r = Report { agent: "Cursor", ..Default::default() };
     let mcp_path = dir.join("mcp.json");
     let mut v = read_json(&mcp_path)?;
     let servers = obj(obj(&mut v)?.entry("mcpServers").or_insert_with(|| json!({})))?;
@@ -522,11 +629,14 @@ fn cursor(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
             json!({ "type": "stdio", "command": exe.display().to_string(), "args": ["mcp"], "env": { "REASON_NETWORK_AGENT": "cursor" } }),
         );
     }
-    r.lines.push(changed(&mcp_path, write_json(&mcp_path, &v, dry)?));
+    r.write_json(&mcp_path, &v, dry)?;
 
     let hooks_path = dir.join("hooks.json");
     let mut v = read_json(&hooks_path)?;
-    obj(&mut v)?.entry("version").or_insert(json!(1));
+    // Only when wiring: on its own it would make a hooks.json that never existed look worth writing on remove.
+    if !remove {
+        obj(&mut v)?.entry("version").or_insert(json!(1));
+    }
     let hooks = obj(obj(&mut v)?.entry("hooks").or_insert_with(|| json!({})))?;
     let entry = |event: &str| json!({ "command": shell_cmd(exe, &format!("hook cursor {event}")), "timeout": 10 });
     let mut ours = vec![
@@ -538,7 +648,7 @@ fn cursor(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     ];
     ours[2].1["matcher"] = json!("*");
     merge_hook_groups(hooks, "cursor", ours, remove);
-    r.lines.push(changed(&hooks_path, write_json(&hooks_path, &v, dry)?));
+    r.write_json(&hooks_path, &v, dry)?;
     Ok(Some(r))
 }
 
@@ -549,7 +659,7 @@ fn gemini(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     if !dir.exists() && agent::find_bin("gemini").is_none() {
         return Ok(None);
     }
-    let mut r = Report { agent: "Gemini CLI", lines: Vec::new(), notes: Vec::new() };
+    let mut r = Report { agent: "Gemini CLI", ..Default::default() };
     let path = dir.join("settings.json");
     let mut v = read_json(&path)?;
     let servers = obj(obj(&mut v)?.entry("mcpServers").or_insert_with(|| json!({})))?;
@@ -571,8 +681,7 @@ fn gemini(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         ("SessionEnd", group("session-end", 5000)),
     ];
     merge_hook_groups(obj(obj(&mut v)?.entry("hooks").or_insert_with(|| json!({})))?, "gemini", groups, remove);
-    let did = write_json(&path, &v, dry)?;
-    r.lines.push(changed(&path, did));
+    let did = r.write_json(&path, &v, dry)?;
     if did && !remove {
         r.notes.push("Gemini CLI only runs Reason Network in trusted folders (`/permissions trust`).".into());
     }
@@ -586,7 +695,7 @@ fn copilot(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     if !dir.exists() && agent::find_bin("copilot").is_none() {
         return Ok(None);
     }
-    let mut r = Report { agent: "Copilot CLI", lines: Vec::new(), notes: Vec::new() };
+    let mut r = Report { agent: "Copilot CLI", ..Default::default() };
     let mcp_path = dir.join("mcp-config.json");
     let mut v = read_json(&mcp_path)?;
     let servers = obj(obj(&mut v)?.entry("mcpServers").or_insert_with(|| json!({})))?;
@@ -599,7 +708,7 @@ fn copilot(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
             json!({ "type": "local", "command": exe.display().to_string(), "args": ["mcp"], "env": { "REASON_NETWORK_AGENT": "copilot" }, "tools": ["*"], "timeout": 660000 }),
         );
     }
-    r.lines.push(changed(&mcp_path, write_json(&mcp_path, &v, dry)?));
+    r.write_json(&mcp_path, &v, dry)?;
 
     drop_legacy_file(&dir.join("hooks").join(format!("{LEGACY_NAME}.json")), exe, dry, &mut r)?;
     let hooks_path = dir.join("hooks").join(format!("{AGENT_NAME}.json"));
@@ -620,7 +729,7 @@ fn copilot(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
             "agentStop": entry("stop"),
             "sessionEnd": entry("session-end"),
         }});
-        r.lines.push(changed(&hooks_path, write_json(&hooks_path, &v, dry)?));
+        r.write_json(&hooks_path, &v, dry)?;
     }
     Ok(Some(r))
 }
@@ -630,7 +739,7 @@ fn command_code(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     if !dir.exists() && command_code_bin().is_none() {
         return Ok(None);
     }
-    let mut r = Report { agent: "Command Code", lines: Vec::new(), notes: Vec::new() };
+    let mut r = Report { agent: "Command Code", ..Default::default() };
 
     let mcp_path = dir.join("mcp.json");
     let mut v = read_json(&mcp_path)?;
@@ -644,7 +753,7 @@ fn command_code(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
             json!({ "transport": "stdio", "command": exe.display().to_string(), "args": ["mcp"], "env": { "REASON_NETWORK_AGENT": "cmd" } }),
         );
     }
-    r.lines.push(changed(&mcp_path, write_json(&mcp_path, &v, dry)?));
+    r.write_json(&mcp_path, &v, dry)?;
 
     let settings_path = dir.join("settings.json");
     let mut v = read_json(&settings_path)?;
@@ -656,24 +765,34 @@ fn command_code(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         ("Stop", group("stop")),
     ];
     merge_hook_groups(hooks, "cmd", groups, remove);
-    r.lines.push(changed(&settings_path, write_json(&settings_path, &v, dry)?));
+    r.write_json(&settings_path, &v, dry)?;
     Ok(Some(r))
 }
 
 // ---- opencode ----
+
+fn js_engine_path(exe: &Path) -> String {
+    exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")
+}
 
 fn opencode(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     let dir = opencode_home();
     if !dir.exists() && agent::find_bin("opencode").is_none() {
         return Ok(None);
     }
-    let mut r = Report { agent: "opencode", lines: Vec::new(), notes: Vec::new() };
+    let mut r = Report { agent: "opencode", ..Default::default() };
     let path = dir.join("opencode.json");
     if dir.join("opencode.jsonc").exists() && !path.exists() {
-        r.notes.push(format!(
-            "opencode: you use opencode.jsonc, which Reason Network doesn't edit. Add under \"mcp\": \"{AGENT_NAME}\": {{\"type\": \"local\", \"command\": [\"{}\", \"mcp\"], \"environment\": {{\"REASON_NETWORK_AGENT\": \"opencode\"}}}}",
-            exe.display()
-        ));
+        r.notes.push(if remove {
+            format!(
+                "opencode: you use opencode.jsonc, which Reason Network doesn't edit. Remove \"{AGENT_NAME}\" from under \"mcp\" there if you added it"
+            )
+        } else {
+            format!(
+                "opencode: you use opencode.jsonc, which Reason Network doesn't edit. Add under \"mcp\": \"{AGENT_NAME}\": {{\"type\": \"local\", \"command\": [\"{}\", \"mcp\"], \"environment\": {{\"REASON_NETWORK_AGENT\": \"opencode\"}}}}",
+                exe.display()
+            )
+        });
     } else {
         let mut v = read_json(&path)?;
         let mcp = obj(obj(&mut v)?.entry("mcp").or_insert_with(|| json!({})))?;
@@ -686,7 +805,7 @@ fn opencode(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
                 json!({ "type": "local", "command": [exe.display().to_string(), "mcp"], "environment": { "REASON_NETWORK_AGENT": "opencode" }, "enabled": true }),
             );
         }
-        r.lines.push(changed(&path, write_json(&path, &v, dry)?));
+        r.write_json(&path, &v, dry)?;
     }
     drop_legacy_file(&dir.join("plugins").join(format!("{LEGACY_NAME}.ts")), exe, dry, &mut r)?;
     let plugin = dir.join("plugins").join(format!("{AGENT_NAME}.ts"));
@@ -698,9 +817,8 @@ fn opencode(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
             r.lines.push(format!("removed {}", crate::util::tilde(&plugin.display().to_string())));
         }
     } else {
-        let code = include_str!("opencode-plugin.ts")
-            .replace("__ENGINE_EXE__", &exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
-        r.lines.push(changed(&plugin, write_file(&plugin, &code, dry)?));
+        let code = include_str!("opencode-plugin.ts").replace("__ENGINE_EXE__", &js_engine_path(exe));
+        r.write(&plugin, &code, dry)?;
     }
     Ok(Some(r))
 }
@@ -713,7 +831,7 @@ fn pi(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     if !pi_home().exists() && agent::find_bin("pi").is_none() {
         return Ok(None);
     }
-    let mut r = Report { agent: "pi", lines: Vec::new(), notes: Vec::new() };
+    let mut r = Report { agent: "pi", ..Default::default() };
     drop_legacy_file(&pi_home().join("extensions").join(format!("{LEGACY_NAME}.ts")), exe, dry, &mut r)?;
     let ext = pi_home().join("extensions").join(format!("{AGENT_NAME}.ts"));
     if remove {
@@ -724,9 +842,8 @@ fn pi(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
             r.lines.push(format!("removed {}", crate::util::tilde(&ext.display().to_string())));
         }
     } else {
-        let code = include_str!("pi-extension.ts")
-            .replace("__ENGINE_EXE__", &exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
-        r.lines.push(changed(&ext, write_file(&ext, &code, dry)?));
+        let code = include_str!("pi-extension.ts").replace("__ENGINE_EXE__", &js_engine_path(exe));
+        r.write(&ext, &code, dry)?;
     }
     Ok(Some(r))
 }
@@ -841,7 +958,7 @@ fn dsh(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     if !dsh_home().exists() && agent::find_bin("dsh").is_none() {
         return Ok(None);
     }
-    let mut r = Report { agent: "DeepSeek Harness", lines: Vec::new(), notes: Vec::new() };
+    let mut r = Report { agent: "DeepSeek Harness", ..Default::default() };
     let path = dsh_patch();
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -850,7 +967,7 @@ fn dsh(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     };
     match dsh_patch_text(&text, &dsh_block(exe), remove) {
         Ok(Some(new)) => {
-            r.lines.push(changed(&path, write_file(&path, &new, dry)?));
+            r.write(&path, &new, dry)?;
             if !remove {
                 r.notes.push(
                     "DeepSeek Harness reads Reason Network messages when it checks its inbox; start a new dsh session to load the MCP server."
@@ -873,7 +990,7 @@ fn reason(_exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     if agent::find_bin("reason").is_none() {
         return Ok(None);
     }
-    let mut r = Report { agent: "Reason", lines: Vec::new(), notes: Vec::new() };
+    let mut r = Report { agent: "Reason", ..Default::default() };
     let mut cfg = Config::load_strict()?;
     if cfg.reason != remove {
         r.lines.push("already set".into());
@@ -882,7 +999,7 @@ fn reason(_exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
             cfg.reason = !remove;
             cfg.save()?;
         }
-        r.lines.push(if remove { "stopped listing Reason sessions" } else { "lists your live Reason sessions" }.into());
+        r.did(if remove { "stopped listing Reason sessions" } else { "lists your live Reason sessions" }.into());
     }
     Ok(Some(r))
 }
@@ -1022,6 +1139,8 @@ async fn install_service(exe: &Path, remove: bool, dry: bool, stop: bool) -> Res
                 let _ =
                     Command::new("launchctl").args(["bootout", &target]).stdin(std::process::Stdio::null()).output();
                 let _ = std::fs::remove_file(&path);
+                // A daemon that no service runs would go on after everything else is gone.
+                crate::stop_daemon().await;
             }
             return Ok("removed the login service".into());
         }
@@ -1087,6 +1206,8 @@ async fn install_service(exe: &Path, remove: bool, dry: bool, stop: bool) -> Res
                     .stdin(std::process::Stdio::null())
                     .output();
                 let _ = std::fs::remove_file(&path);
+                // Containers and WSL often have no service to stop: the daemon would go on after everything else is gone.
+                crate::stop_daemon().await;
             }
             return Ok("removed the login service".into());
         }
@@ -1246,8 +1367,12 @@ fn contains(text: &str, needle: &str) -> bool {
 }
 
 fn same_path(text: &str, path: &Path) -> bool {
-    let path = path.display().to_string();
-    if cfg!(windows) { text.to_lowercase() == path.to_lowercase() } else { text == path }
+    same_text(text, &path.display().to_string())
+}
+
+/// Whether two strings are the same, ignoring case on Windows, for text that holds a path (a command line).
+fn same_text(a: &str, b: &str) -> bool {
+    if cfg!(windows) { a.to_lowercase() == b.to_lowercase() } else { a == b }
 }
 
 fn has(path: PathBuf, needle: &str) -> bool {
@@ -1432,6 +1557,97 @@ pub fn detect(exe: &Path) -> Vec<Found> {
         .collect()
 }
 
+/// Prints the agents whose wiring is exactly what this build's `setup` writes, one per line. Before an update, that is the
+/// wiring the new build may bring up to date: in any other, the person changed something (an approval taken back, a tool
+/// turned off, a hook removed), or an older build wrote it. Nothing tells those two apart, so it stays as it is.
+pub fn print_unchanged() -> Result<()> {
+    let exe = exe()?;
+    for a in AGENTS.iter().filter(|a| (a.installed)() && wired_for_refresh(a, &exe)) {
+        if matches!((a.apply)(&exe, false, true), Ok(Some(r)) if r.as_written(&exe)) {
+            println!("{}", a.id);
+        }
+    }
+    Ok(())
+}
+
+/// Refreshes the wiring of these agents (see `print_unchanged`) where it is owned by this binary, leaving the login
+/// service alone.
+pub async fn refresh_wiring(agents: &[String]) -> Result<()> {
+    let exe = exe()?;
+    let ids: Vec<_> = AGENTS
+        .iter()
+        .filter(|a| agents.iter().any(|id| id == a.id) && (a.installed)() && wired_for_refresh(a, &exe))
+        .filter(|a| match (a.apply)(&exe, false, true) {
+            Ok(Some(report)) => report.would_change(&exe),
+            Ok(None) => false,
+            Err(_) => true, // Let apply report the error alongside the other agents' results.
+        })
+        .map(|a| a.id)
+        .collect();
+    let out = apply(&exe, &ids, &[], None, false).await;
+    for line in out.lines.iter().chain(&out.notes) {
+        eprintln!("agent wiring: {line}");
+    }
+    if out.agents.len() != ids.len() {
+        anyhow::bail!("could not refresh all agent wiring");
+    }
+    Ok(())
+}
+
+/// A path mentioned by another server or in a comment is not evidence of wiring we can refresh.
+fn wired_for_refresh(a: &Agent, exe: &Path) -> bool {
+    let json_command =
+        |path: PathBuf| read_json(&path).is_ok_and(|v| mcp_command_is(&v["mcpServers"][AGENT_NAME], exe));
+    let plugin = |path: PathBuf| {
+        let command = format!("const ENGINE = \"{}\"", js_engine_path(exe));
+        std::fs::read_to_string(path).is_ok_and(|s| s.lines().any(|line| same_text(line, &command)))
+    };
+    let toml_command = |path: PathBuf| {
+        std::fs::read_to_string(path).is_ok_and(|text| {
+            toml::from_str::<toml::Value>(&text).is_ok_and(|v| {
+                v.get("mcp_servers").and_then(|v| v.get(AGENT_NAME)).is_some_and(|server| {
+                    let same_home = match server.get("env").and_then(|env| env.get("REASON_NETWORK_HOME")) {
+                        Some(home) => home.as_str().is_some_and(|home| {
+                            paths::env_var_os("HOME").as_deref() == Some(std::ffi::OsStr::new(home))
+                        }),
+                        // Setup writes the key whenever an override is set, under either name.
+                        None => paths::env_var_os("HOME").is_none(),
+                    };
+                    same_home
+                        && server.get("enabled").and_then(|v| v.as_bool()) != Some(false)
+                        && server.get("command").and_then(|v| v.as_str()).is_some_and(|command| same_path(command, exe))
+                })
+            })
+        })
+    };
+    match a.id {
+        "claude" => agent::find_bin("claude").is_some_and(|bin| {
+            Command::new(bin).args(["mcp", "get", AGENT_NAME]).stdin(std::process::Stdio::null()).output().is_ok_and(
+                |o| o.status.success() && contains(&String::from_utf8_lossy(&o.stdout), &exe.display().to_string()),
+            )
+        }),
+        "codex" => toml_command(codex_home().join("config.toml")) && (a.wired)(exe),
+        "grok" => toml_command(grok_home().join("config.toml")) && (a.wired)(exe),
+        "cmd" => json_command(command_code_home().join("mcp.json")) && (a.wired)(exe),
+        "cursor" => json_command(home().join(".cursor/mcp.json")),
+        "copilot" => json_command(home().join(".copilot/mcp-config.json")),
+        "gemini" => json_command(gemini_home().join("settings.json")),
+        "antigravity" => json_command(home().join(".gemini/config/mcp_config.json")) && (a.wired)(exe),
+        "opencode" => {
+            let dir = opencode_home();
+            plugin(dir.join(format!("plugins/{AGENT_NAME}.ts")))
+                && read_json(&dir.join("opencode.json")).is_ok_and(|v| v["mcp"][AGENT_NAME]["enabled"] != false)
+        }
+        "pi" => plugin(pi_home().join(format!("extensions/{AGENT_NAME}.ts"))),
+        "hermes" => hermes::owns_plugin(),
+        _ => (a.wired)(exe),
+    }
+}
+
+fn mcp_command_is(server: &Value, exe: &Path) -> bool {
+    server["enabled"] != false && server["command"].as_str().is_some_and(|command| same_path(command, exe))
+}
+
 /// What `apply` did: a line per agent (and the service), and things the user should know.
 #[derive(Default)]
 pub struct Applied {
@@ -1522,11 +1738,47 @@ pub async fn quietly() -> Result<Vec<&'static str>> {
     Ok(apply(&exe, &ids, &[], Some(true), false).await.agents)
 }
 
+/// Whether setting the agent up again would change something, found by a dry run, which writes nothing. One whose
+/// setup can't run (a config it can't read) isn't called out of date: `setup` says why it skips it.
+fn out_of_date(a: &Agent, exe: &Path) -> bool {
+    let report = match a.id {
+        // `wired` has asked Claude Code about the server, which starts it and takes a second: its settings are left.
+        "claude" => {
+            let mut r = Report { agent: a.name, ..Default::default() };
+            claude_allow_ask(false, true, &mut r).map(|()| Some(r))
+        }
+        // `wired` compares its plugin with what setup writes; the dry run would also run `hermes --version`.
+        "hermes" => return false,
+        _ => (a.apply)(exe, false, true),
+    };
+    matches!(report, Ok(Some(r)) if r.would_change(exe))
+}
+
+/// What `doctor` says of each of the agents on this machine.
+fn agent_lines(agents: &[Agent], exe: &Path) -> Vec<String> {
+    agents
+        .iter()
+        .filter(|a| (a.installed)())
+        .map(|a| {
+            let name = a.name;
+            if !(a.wired)(exe) {
+                format!("- {name}: installed, not on Reason Network (`{CLI} setup`)")
+            } else if out_of_date(a, exe) {
+                format!(
+                    "! {name}: wired up, but out of date (`{CLI} setup`; `{CLI} setup --dry-run` shows what it would change)"
+                )
+            } else {
+                format!("✓ {name}: wired up")
+            }
+        })
+        .collect()
+}
+
 /// Read-only checks, one line each.
 pub async fn doctor() -> Result<()> {
     let exe = exe()?;
     println!("reason-network {} at {}", env!("CARGO_PKG_VERSION"), crate::util::tilde(&exe.display().to_string()));
-    let link = Link::new(None);
+    let link = Link::existing();
     match link.call::<TeamInfo>(Request::Team).await {
         Ok(t) => {
             let online = t.machines.iter().filter(|m| !m.is_me && m.online).count();
@@ -1538,7 +1790,7 @@ pub async fn doctor() -> Result<()> {
                 println!("  {}", render::udp_port(u));
             }
             if t.relay_connected == Some(false) {
-                let relay = crate::shown(&t.relay.clone().unwrap_or_else(render::default_relays));
+                let relay = crate::shown(&render::relay(t.relay.as_deref()));
                 println!(
                     "  ! can't reach the team's relay {relay}: until it's up, teammates are only found on this network"
                 );
@@ -1558,9 +1810,13 @@ pub async fn doctor() -> Result<()> {
             println!("✓ daemon running");
             println!("- not in a team yet: run `{CLI}`");
         }
+        Err(e) if crate::client::daemon_not_running(&e) => println!("- daemon not running; runtime health unavailable"),
         Err(e) => println!("✗ daemon: {}", crate::shown(&format!("{e:#}"))),
     }
     let cfg = crate::config::Config::load();
+    if let Some(warning) = cfg.warning() {
+        println!("! {warning}");
+    }
     let (odd, off): (Vec<_>, Vec<_>) = cfg.folders.iter().partition(|e| cfg.odd_folders().contains(e));
     if !off.is_empty() {
         println!("- Reason Network is off in {}", off.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", "));
@@ -1575,12 +1831,8 @@ pub async fn doctor() -> Result<()> {
         if svc { "✓" } else { "-" },
         if svc { "installed".into() } else { format!("not installed (`{CLI} setup`)") }
     );
-    for f in detect(&exe) {
-        if f.wired {
-            println!("✓ {}: wired up", f.name);
-        } else {
-            println!("- {}: installed, not on Reason Network (`{CLI} setup`)", f.name);
-        }
+    for line in agent_lines(&AGENTS, &exe) {
+        println!("{line}");
     }
     gemini::doctor(&exe, &link).await;
     Ok(())
@@ -1605,6 +1857,127 @@ mod tests {
         assert_eq!(doc.to_string(), "");
     }
 
+    #[test]
+    fn gemini_cli_home_is_the_home_the_gemini_folder_is_in() {
+        let user = PathBuf::from("/home/alex");
+        assert_eq!(gemini_dir_in(None, user.clone()), user.join(".gemini"));
+        // Gemini CLI keeps its settings in `.gemini` inside the folder `GEMINI_CLI_HOME` names, not in that folder.
+        let set = std::ffi::OsString::from("/srv/gemini-state");
+        assert_eq!(gemini_dir_in(Some(set), user.clone()), PathBuf::from("/srv/gemini-state").join(".gemini"));
+        // An empty value counts as unset, as it does for Gemini CLI.
+        assert_eq!(gemini_dir_in(Some(std::ffi::OsString::new()), user.clone()), user.join(".gemini"));
+    }
+
+    /// Makes `link` a symlink to `target`; false where this account may not make one (Windows without developer mode).
+    fn symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        made.is_ok()
+    }
+
+    #[test]
+    fn a_config_that_is_a_symlink_is_written_through_it_and_stays_one() {
+        let dir = std::env::temp_dir().join(format!("reason-setup-{}", ulid::Ulid::generate()));
+        let (kept, home) = (dir.join("dotfiles"), dir.join("home"));
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let (real, link) = (kept.join("settings.json"), home.join("settings.json"));
+        std::fs::write(&real, "{}\n").unwrap();
+        if symlink(&real, &link) {
+            assert!(write_file(&link, "{\"a\": 1}\n", false).unwrap());
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink(), "the link is still a link");
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "{\"a\": 1}\n", "the file it points to has the change");
+            assert_eq!(std::fs::read_to_string(&link).unwrap(), "{\"a\": 1}\n");
+            // Nothing else is left beside the real file but what was there.
+            let mut names: Vec<_> = std::fs::read_dir(&kept).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            assert_eq!(names, ["settings.json"]);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file in a folder of its own.
+    fn file(name: &str, text: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("reason-setup-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+        dir.join(name)
+    }
+
+    #[test]
+    fn removing_from_a_toml_config_that_never_existed_writes_nothing() {
+        let mut r = Report::default();
+        let missing = std::env::temp_dir().join(format!("reason-setup-{}", ulid::Ulid::generate())).join("config.toml");
+        // What removing Reason Network leaves of a config that was never there.
+        assert!(!r.write_toml(&missing, "", false).unwrap());
+        assert!(!missing.exists());
+        assert_eq!(r.lines, [changed(&missing, false)]);
+        // A config that is there is still written, even when nothing is left in it.
+        let path = file("config.toml", "[mcp_servers.reason-network]\ncommand = \"rn\"\n");
+        assert!(r.write_toml(&path, "", false).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    fn codex_config(exe: &Path, home: &str) -> String {
+        format!(
+            "[mcp_servers.reason-network]\ncommand = '{}'\nargs = [\"mcp\"]\nenv = {{ REASON_NETWORK_AGENT = \"codex\", REASON_NETWORK_HOME = \"{home}\" }}\ntool_timeout_sec = 660\n\n[mcp_servers.other]\ncommand = \"/bin/echo\"\n",
+            exe.display()
+        )
+    }
+
+    #[test]
+    fn a_config_another_tool_rewrote_is_not_out_of_date() {
+        let exe =
+            Path::new(if cfg!(windows) { r"D:\Program Files\rn\reason-network.exe" } else { "/opt/rn/reason-network" });
+        let ours = codex_config(exe, "/home/a/.rn");
+        // What the Codex CLI makes of it when it adds another server: the inline table is a table, `660` is `660.0`.
+        let rewritten = format!(
+            "[mcp_servers.reason-network]\ncommand = '{}'\nargs = [\"mcp\"]\ntool_timeout_sec = 660.0\n\n[mcp_servers.reason-network.env]\nREASON_NETWORK_AGENT = \"codex\"\nREASON_NETWORK_HOME = \"/home/b/.rn\"\n\n[mcp_servers.other]\ncommand = \"/bin/echo\"\n",
+            exe.display()
+        );
+        let path = file("config.toml", &rewritten);
+        assert!(!differs(&path, &ours, exe));
+        // A different setting, or a different binary, is.
+        assert!(differs(&path, &ours.replace("[\"mcp\"]", "[\"mcp\", \"--x\"]"), exe));
+        assert!(differs(&path, &codex_config(Path::new("/elsewhere/reason-network"), "/home/a/.rn"), exe));
+        // The same in JSON, as another tool would save it: no trailing newline, another order.
+        let server = json!({ "command": exe.display().to_string(), "args": ["mcp"], "timeout": 660000 });
+        let new = serde_json::to_string_pretty(&json!({ "mcpServers": { AGENT_NAME: server } })).unwrap() + "\n";
+        let saved = format!(
+            r#"{{"mcpServers":{{"reason-network":{{"timeout":660000.0,"args":["mcp"],"command":{}}}}}}}"#,
+            json!(exe.display().to_string())
+        );
+        let path = file("mcp.json", &saved);
+        assert!(!differs(&path, &new, exe));
+        assert!(differs(&path, &new.replace("660000", "1"), exe));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_path_in_another_case_is_the_same_file_on_windows_only() {
+        let (written, asked) = if cfg!(windows) {
+            (Path::new(r"D:\program files\rn\reason-network.exe"), Path::new(r"D:\Program Files\rn\reason-network.exe"))
+        } else {
+            (Path::new("/opt/rn/reason-network"), Path::new("/opt/RN/reason-network"))
+        };
+        let hook = |exe: &Path| json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": shell_cmd(exe, "hook codex stop") }] }] } });
+        let path = file("hooks.json", &hook(written).to_string());
+        let new = serde_json::to_string_pretty(&hook(asked)).unwrap() + "\n";
+        assert_eq!(differs(&path, &new, asked), !cfg!(windows));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn code_is_compared_as_written_but_for_line_ends() {
+        let exe = Path::new("/opt/rn/reason-network");
+        let path = file("plugin.ts", "const exe = \"/opt/rn/reason-network\";\r\nrun(exe);\r\n");
+        assert!(!differs(&path, "const exe = \"/opt/rn/reason-network\";\nrun(exe);\n", exe));
+        assert!(differs(&path, "const exe = \"/opt/rn/reason-network\";\nrun(exe, 1);\n", exe));
+        assert!(differs(&path.with_file_name("gone.ts"), "x", exe), "no file yet");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
     #[test]
     fn hook_groups_merge_and_remove() {
         let mut hooks = serde_json::from_value::<Map<String, Value>>(json!({
@@ -1706,6 +2079,38 @@ mod tests {
     fn quoting() {
         assert_eq!(shell_cmd(Path::new("/usr/local/bin/reason-network"), "mcp"), "/usr/local/bin/reason-network mcp");
         assert_eq!(shell_cmd(Path::new("/Users/a b/reason-network"), "mcp"), "'/Users/a b/reason-network' mcp");
+    }
+
+    #[test]
+    fn cmd_quoting() {
+        assert_eq!(
+            cmd_quote(r"C:\Users\alex\.local\bin\reason-network.exe"),
+            r"C:\Users\alex\.local\bin\reason-network.exe"
+        );
+        assert_eq!(
+            cmd_quote(r"C:\Users\Alex Smith\.local\bin\reason-network.exe"),
+            r#""C:\Users\Alex Smith\.local\bin\reason-network.exe""#
+        );
+        assert_eq!(
+            cmd_quote(r"C:\Users\Alex O'Neil\reason-network.exe"),
+            r#""C:\Users\Alex O'Neil\reason-network.exe""#
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn cmd_shell_quoting() {
+        assert_eq!(
+            cmd_shell_cmd(Path::new(r"C:\Users\Alex Smith\reason-network.exe"), "hook antigravity stop"),
+            r#""C:\Users\Alex Smith\reason-network.exe" hook antigravity stop"#
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cmd_shell_quoting() {
+        let exe = Path::new("/Users/a b/reason-network");
+        assert_eq!(cmd_shell_cmd(exe, "hook antigravity stop"), shell_cmd(exe, "hook antigravity stop"));
     }
 
     #[test]
