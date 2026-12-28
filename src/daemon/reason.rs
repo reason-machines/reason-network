@@ -4,10 +4,10 @@
 //! Where that CLI's relay runs (below), it reads the list instead and prints it here: starting the CLI for each is
 //! thousands of starts a day.
 //! A Reason session finishes after each reply and goes on with the next message, so one that finished is idle, not
-//! gone. The relay lists the newest sessions this person started: those at work are all listed, and the `IDLE` that
-//! replied last stay listed between replies, until they are archived. The CLI's own list also holds sessions that
-//! others started and this person can open, so only the working ones are taken from it: an idle one would stay listed
-//! under everyone who can open it.
+//! gone. It stays reachable for a day after it last wrote to someone on Reason Network: of those the relay lists (the
+//! newest sessions this person started), the `FINISHED` that replied last. The others go offline when they finish. The
+//! CLI's own list also holds sessions that others started and this person can open, so only the working ones are taken
+//! from it. Teammates see the working ones only (see `Live::finished`), and `Daemon::starts` says whose mail starts one.
 //!
 //! Where the Reason CLI manages this engine, the daemon also keeps the CLI's `reason network __relay` running: it
 //! carries the workspace's cloud agents' calls (Reason's hosted tools) onto the network, for as long as the daemon runs.
@@ -28,12 +28,10 @@ const EVERY: Duration = Duration::from_secs(15);
 /// The relay lists the sessions as often. Not heard for this long (an older CLI, a relay that stopped or hangs), the
 /// daemon lists them itself.
 const RELAY_QUIET: Duration = Duration::from_secs(50);
-/// The most idle sessions listed here, those that replied last. Each is some 420 bytes of the presence that goes whole to
-/// every connected teammate at least once a minute, and a person can have hundreds.
-const IDLE: usize = 20;
-/// Mail that waits starts an idle session only while it is this new. Older mail, such as replies from before finished
-/// sessions were listed, goes in when the session next works.
-const START_MS: i64 = 24 * 3_600_000;
+/// The most finished sessions kept reachable, those that replied last.
+const FINISHED: usize = 5;
+/// How long a session's own message keeps it reachable, and how long mail for it can start it.
+pub(super) const DAY_MS: i64 = 24 * 3_600_000;
 /// What the loop reads of each session. With only these, Reason answers "unchanged" (the CLI keeps the last page)
 /// until one of them changes, instead of sending every session's prompt and usage every 15 s.
 const FIELDS: &str = "title,repo,branch,status,finished_at,is_archived";
@@ -133,14 +131,19 @@ impl Daemon {
         }
     }
 
-    /// `{"type":"sessions","items":[…]}`, each time the relay listed the sessions, or `"error"` when it couldn't. Any other
-    /// line is for a later version.
+    /// `{"type":"sessions","items":[…]}`, each time the relay listed the sessions, or `"error"` when it couldn't. With
+    /// `"workspace":true` this computer's network is the one of the workspace the CLI is signed in to; without it (an older
+    /// CLI), it counts as another. Any other line is for a later version.
     fn relay_says(self: &Arc<Self>, line: &str) -> Result<()> {
         let Ok(said) = serde_json::from_str::<Value>(line) else { return Ok(()) };
         if said["type"] != "sessions" || !self.cfg.reason {
             return Ok(());
         }
         *self.relay_listed.lock().unwrap() = Some(Instant::now());
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.workspace_team = g.team.as_ref().filter(|_| said["workspace"] == true).map(|t| t.id.clone());
+        }
         if let Some(e) = said["error"].as_str() {
             bail!("{e}");
         }
@@ -174,30 +177,30 @@ impl Daemon {
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
         }
-        // The relay may have spoken meanwhile, as at a start: its list has the idle ones, which this one would drop.
+        // The relay may have spoken meanwhile, as at a start: its list has the finished ones, which this one would drop.
         if self.relay_lists() {
             return Ok(());
         }
         self.take_list(&serde_json::from_slice(&out.stdout)?, false)
     }
 
-    /// Makes the sessions of `list` the ones listed here, and sends them the mail that waits. With `idle`, the `IDLE`
-    /// that replied last too: only for a list of the sessions this person started.
-    fn take_list(self: &Arc<Self>, list: &Value, idle: bool) -> Result<()> {
+    /// Makes the sessions of `list` the ones listed here, and sends them the mail that waits. With `finished`, those that
+    /// stay reachable after their reply too: only for a list of the sessions this person started.
+    fn take_list(self: &Arc<Self>, list: &Value, finished: bool) -> Result<()> {
+        let now = util::now_ms();
         let items = list["items"].as_array().map_or(&[][..], Vec::as_slice);
         let (mut live, mut replied): (Vec<&Value>, Vec<&Value>) =
             items.iter().filter(|s| s["is_archived"] != true).partition(|s| s["finished_at"].is_null());
-        if idle {
-            // By their last reply, not their start: one started long ago stays listed when it finishes a reply.
+        if finished {
+            let wrote = self.inner.lock().unwrap().store.wrote_since(now - DAY_MS)?;
+            replied.retain(|s| session_key(s).is_some_and(|key| wrote.contains(&key)));
             replied.sort_by_key(|s| std::cmp::Reverse(s["finished_at"].as_str().and_then(util::from_utc)));
-            live.extend(replied.into_iter().take(IDLE));
+            live.extend(replied.into_iter().take(FINISHED));
         }
 
-        let now = util::now_ms();
         let mut seen = HashSet::new();
         for s in live {
-            let Some(id) = s["session_id"].as_str().or(s["id"].as_str()) else { continue };
-            let key = format!("reason:{id}");
+            let Some(key) = session_key(s) else { continue };
             let text = |k: &str| s[k].as_str().filter(|v| !v.is_empty()).map(str::to_string);
             let title = text("title").map(|t| crate::team::without_tickets(&t));
             seen.insert(key.clone());
@@ -214,13 +217,13 @@ impl Daemon {
                     key: key.clone(),
                     agent: "reason".into(),
                     cwd: "~".into(),
-                    agent_session_id: Some(id.to_string()),
+                    agent_session_id: key.strip_prefix("reason:").map(str::to_string),
                     pid: None,
                     tier: Tier::Push,
                     name,
                     claude_dir: None,
                 };
-                // Quietly: its mail goes out below, once it is known to be idle, when a group's message starts no turn.
+                // Quietly: its mail goes out below, once it is known whether it has finished, when not all mail starts it.
                 self.register_quiet(None, reg, git)?;
             }
             let mut g = self.inner.lock().unwrap();
@@ -228,6 +231,7 @@ impl Daemon {
                 // Seen just now: keeps it from being pruned like a session whose hooks went quiet.
                 l.last_hook = Some(now);
                 l.doing = title;
+                l.finished = !s["finished_at"].is_null();
                 let status = if s["status"].as_str() == Some("running") { "busy" } else { "idle" };
                 // Idle since its last reply, not since this daemon first saw it: a restart makes no old one look new.
                 let finished = s["finished_at"].as_str().and_then(util::from_utc).filter(|_| status == "idle");
@@ -235,12 +239,10 @@ impl Daemon {
                     l.status = Some((status.to_string(), finished.unwrap_or(now)));
                 }
             }
-            // Mail a failed push left behind goes out again, but old mail starts no idle session.
-            let at =
-                g.live.get(&key).map(|l| (self.addr(&l.name), l.status.as_ref().is_some_and(|(st, _)| st == "idle")));
-            if let Some((address, idle)) = at {
-                let goes = |m: &Message| m.wake && !(idle && now - m.sent_at > START_MS);
-                let waiting: Vec<_> = g.pending(&address)?.into_iter().filter(goes).collect();
+            // Mail a failed push left behind goes out again, and what waited for it to work.
+            let address = g.live.get(&key).map(|l| self.addr(&l.name));
+            if let Some(address) = address {
+                let waiting: Vec<_> = g.pending(&address)?.into_iter().filter(|m| m.wake).collect();
                 if !waiting.is_empty() {
                     self.deliver(&mut g, &key, waiting, true);
                 }
@@ -260,6 +262,11 @@ impl Daemon {
         }
         Ok(())
     }
+}
+
+/// The key here of a session as Reason lists it.
+fn session_key(s: &Value) -> Option<String> {
+    s["session_id"].as_str().or(s["id"].as_str()).map(|id| format!("reason:{id}"))
 }
 
 async fn list_sessions(bin: &std::path::Path, narrow: bool) -> Result<std::process::Output> {
@@ -374,10 +381,34 @@ mod tests {
         d.relay_says(&serde_json::json!({"type": "sessions", "items": items}).to_string()).unwrap();
     }
 
+    /// Session `id` here wrote to `to` this long ago.
+    fn wrote(d: &Daemon, id: &str, to: &str, ago: i64) {
+        let m = Message { sent_at: util::now_ms() - ago, ..message(&ulid::Ulid::generate().to_string(), "me/it", to) };
+        d.inner.lock().unwrap().store.record_sent(&format!("reason:{id}"), &m, to, "queued").unwrap();
+    }
+
+    fn message(id: &str, from: &str, to: &str) -> Message {
+        Message {
+            id: id.into(),
+            from: from.into(),
+            from_agent: None,
+            from_repo: None,
+            to: to.into(),
+            via: None,
+            reply_to: None,
+            body: "still there?".into(),
+            wake: true,
+            notify: false,
+            sent_at: util::now_ms(),
+            approval: None,
+            files: Vec::new(),
+        }
+    }
+
     const DONE: Option<&str> = Some("2026-12-27T22:40:59.314Z");
 
     #[tokio::test]
-    async fn a_reason_session_stays_listed_between_replies_until_it_is_archived() {
+    async fn a_reason_session_that_wrote_to_someone_stays_between_replies_until_it_is_archived() {
         let d = reason_daemon();
         let sync = async |items: Value| {
             relay_lists(&d, items);
@@ -388,6 +419,7 @@ mod tests {
         let rows = sync(listed("running", None, false)).await;
         assert!(rows.len() == 1 && rows[0].0 == "r-1" && rows[0].1 == "busy" && rows[0].2 >= before, "{rows:?}");
         let name = d.inner.lock().unwrap().live["reason:r-1"].name.clone();
+        wrote(&d, "r-1", "bob/web", 60_000);
         // It replied: idle since then, however late this daemon saw it, and under the same name.
         assert_eq!(sync(listed("exit", DONE, false)).await, [("r-1".into(), "idle".into(), 1_798_411_259_314)]);
         assert_eq!(d.inner.lock().unwrap().live["reason:r-1"].name, name);
@@ -396,27 +428,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_clis_own_list_gives_no_idle_session_and_the_relays_brings_it_back_with_its_name_and_mail() {
+    async fn the_clis_own_list_gives_no_finished_session_and_the_relays_brings_it_back_with_its_name_and_mail() {
         let d = reason_daemon();
+        wrote(&d, "r-1", "bob/web", 60_000);
         relay_lists(&d, listed("exit", DONE, false));
         let name = d.inner.lock().unwrap().live["reason:r-1"].name.clone();
-        let mut m = Message {
-            id: "all".into(),
-            from: "bob/terminal".into(),
-            from_agent: None,
-            from_repo: None,
-            to: d.addr(&name),
-            via: Some("*".into()),
-            reply_to: None,
-            body: "deploying".into(),
-            wake: true,
-            notify: false,
-            sent_at: util::now_ms(),
-            approval: None,
-            files: Vec::new(),
-        };
+        let mut m = Message { via: Some("*".into()), ..message("all", &d.addr("terminal"), &d.addr(&name)) };
         d.inner.lock().unwrap().store.insert(&mut m, false).unwrap();
-        // The relay went quiet. The CLI's list may hold a colleague's session, so an idle one isn't taken from it.
+        // The relay went quiet. The CLI's list may hold a colleague's session, so a finished one isn't taken from it.
         *d.relay_listed.lock().unwrap() = None;
         let list = serde_json::json!({"items": listed("exit", DONE, false)});
         let stub = Stub::running("no", format!("echo '{list}'"));
@@ -431,37 +450,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn old_mail_starts_no_idle_session_and_goes_in_when_it_next_works() {
+    async fn old_mail_starts_no_finished_session_and_goes_in_when_it_next_works() {
         let d = reason_daemon();
         // Where pushes go: it takes each message.
         let stub = Stub::running("no", "exit 0".into());
         d.fake_bins.lock().unwrap().insert("reason", stub.bin.clone());
+        wrote(&d, "r-1", "bob/web", 60_000);
         relay_lists(&d, listed("exit", DONE, false));
         let to = d.addr(&d.inner.lock().unwrap().live["reason:r-1"].name);
         let leave = |id: &str, age: i64| {
-            let mut m = Message {
-                id: id.into(),
-                from: "bob/terminal".into(),
-                from_agent: None,
-                from_repo: None,
-                to: to.clone(),
-                via: None,
-                reply_to: None,
-                body: "still there?".into(),
-                wake: true,
-                notify: false,
-                sent_at: util::now_ms() - age,
-                approval: None,
-                files: Vec::new(),
-            };
+            let mut m = Message { sent_at: util::now_ms() - age, ..message(id, &d.addr("terminal"), &to) };
             d.inner.lock().unwrap().store.insert(&mut m, false).unwrap();
         };
         let going = || d.inner.lock().unwrap().in_flight.keys().cloned().collect::<HashSet<String>>();
-        leave("old", START_MS + 60_000);
+        leave("old", DAY_MS + 60_000);
         relay_lists(&d, listed("exit", DONE, false));
         assert!(going().is_empty());
         // A push that failed within the day still goes out again, alone.
-        leave("new", START_MS - 60_000);
+        leave("new", DAY_MS - 60_000);
         relay_lists(&d, listed("exit", DONE, false));
         assert_eq!(going(), HashSet::from(["new".to_string()]));
         relay_lists(&d, listed("running", None, false));
@@ -469,28 +475,115 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_at_work_are_listed_and_of_the_idle_ones_the_twenty_that_replied_last() {
+    async fn of_the_finished_the_five_that_replied_last_of_those_that_wrote_within_a_day_stay() {
         let d = reason_daemon();
-        // Newest first, as the relay prints them; the later in the list, the later its last reply. Every third works.
+        // The later in the list, the later its last reply; the first one works.
         let item = |i: usize| {
-            let finished = (!i.is_multiple_of(3)).then(|| format!("2026-12-27T22:{i:02}:00.000Z"));
-            let status = if finished.is_some() { "exit" } else { "running" };
+            let finished = (i > 0).then(|| format!("2026-12-27T22:{i:02}:00.000Z"));
+            let status = if i > 0 { "exit" } else { "running" };
             serde_json::json!({"session_id": format!("r-{i}"), "status": status, "finished_at": finished,
-                "is_archived": i == 59})
+                "is_archived": i == 11})
         };
-        relay_lists(&d, (0..60).map(item).collect());
-        let g = d.inner.lock().unwrap();
-        let has = |i: usize| g.live.contains_key(&format!("reason:r-{i}"));
-        assert!((0..60).step_by(3).all(has));
-        // The archived one takes no place.
-        let idle: Vec<usize> = (0..60).filter(|i| i % 3 != 0 && has(*i)).collect();
-        let last: Vec<usize> = (0..59).filter(|i| i % 3 != 0).collect();
-        assert_eq!(idle, last[last.len() - IDLE..]);
+        let here = || {
+            let g = d.inner.lock().unwrap();
+            (0..12).filter(|i| g.live.contains_key(&format!("reason:r-{i}"))).collect::<Vec<usize>>()
+        };
+        relay_lists(&d, (0..12).map(item).collect());
+        assert_eq!(here(), [0]);
+        // The last three to reply: one never wrote, one wrote longer ago, one was refused. The archived one takes no place.
+        for i in [1, 2, 3, 4, 5, 6, 7, 11] {
+            wrote(&d, &format!("r-{i}"), "bob/web", DAY_MS - 60_000);
+        }
+        wrote(&d, "r-9", "bob/web", DAY_MS + 60_000);
+        let refused = message("no", "me/it", "bob/web");
+        d.inner.lock().unwrap().store.record_sent("reason:r-10", &refused, "bob/web", "refused").unwrap();
+        relay_lists(&d, (0..12).map(item).collect());
+        assert_eq!(here(), [0, 3, 4, 5, 6, 7]);
+    }
+
+    #[tokio::test]
+    async fn a_teammate_is_not_shown_a_finished_session_and_only_their_answer_on_the_workspaces_network_starts_it() {
+        let d = reason_daemon();
+        let stub = Stub::running("no", "exit 0".into());
+        d.fake_bins.lock().unwrap().insert("reason", stub.bin.clone());
+        d.team_up(iroh::SecretKey::generate().public());
+        let says = |workspace: Value, items: Value| {
+            let line = serde_json::json!({"type": "sessions", "workspace": workspace, "items": items});
+            d.relay_says(&line.to_string()).unwrap();
+        };
+        says(true.into(), listed("running", None, false));
+        assert_eq!(d.presence().await.sessions.len(), 1);
+        wrote(&d, "r-1", "bob/web", 60_000);
+        says(true.into(), listed("exit", DONE, false));
+        // The person's own agents see it idle; teammates' machines hear its name only, so an answer reaches it.
+        assert_eq!(d.local_rows(None, false).await.unwrap()[0].status, "idle");
+        let name = d.inner.lock().unwrap().live["reason:r-1"].name.clone();
+        let presence = d.presence().await;
+        assert!(presence.sessions.is_empty() && presence.known.contains(&name) && presence.kept.contains(&name));
+
+        let mut n = 0;
+        let mut send = |from: &str| {
+            n += 1;
+            let mut m = message(&format!("m{n}"), from, &d.addr(&name));
+            let mut g = d.inner.lock().unwrap();
+            g.store.insert(&mut m, false).unwrap();
+            d.deliver(&mut g, "reason:r-1", vec![m], true)
+        };
+        assert_eq!(send("bob/web").0, "pushed");
+        // One it never wrote to, and one whose name only begins like that of someone it did.
+        for cold in ["eve/web", "bo/web"] {
+            let (state, note) = send(cold);
+            assert!(state == "queued" && note.contains("workspace network") && note.contains("next works"), "{note}");
+        }
+        // On any other network the answer waits too: the relay says it isn't the workspace's, or (an older one) nothing.
+        for other in [Value::from(false), Value::Null, "true".into()] {
+            says(other, listed("exit", DONE, false));
+            assert_eq!(send("bob/web").0, "queued");
+        }
+        // The person's own are not asked for either.
+        assert_eq!(send(&d.addr("terminal")).0, "pushed");
+        // The network was the workspace's; the person has moved to another since.
+        says(true.into(), listed("exit", DONE, false));
+        d.team_up(iroh::SecretKey::generate().public());
+        assert_eq!(send("bob/web").0, "queued");
+    }
+
+    #[tokio::test]
+    async fn the_eleventh_start_in_a_day_waits_and_a_push_that_failed_was_none() {
+        let d = reason_daemon();
+        let stub = Stub::running("no", "exit 0".into());
+        d.fake_bins.lock().unwrap().insert("reason", stub.bin.clone());
+        wrote(&d, "r-1", "bob/web", 60_000);
+        relay_lists(&d, listed("exit", DONE, false));
+        let to = d.addr(&d.inner.lock().unwrap().live["reason:r-1"].name);
+        let send = |id: &str| {
+            let mut m = message(id, &d.addr("terminal"), &to);
+            let mut g = d.inner.lock().unwrap();
+            g.store.insert(&mut m, false).unwrap();
+            d.deliver(&mut g, "reason:r-1", vec![m], true)
+        };
+        for n in 1..=10 {
+            assert_eq!(send(&format!("m{n}")).0, "pushed", "{n}");
+        }
+        let (state, note) = send("m11");
+        assert!(state == "queued" && note.contains("10 times in the last day"), "{note}");
+        // Reason didn't take the tenth, so it started nothing.
+        d.handed("reason", "reason:r-1", &["m10".into()], Err("away".into()));
+        d.inner.lock().unwrap().live.get_mut("reason:r-1").unwrap().retry = None;
+        assert_eq!(send("m12").0, "pushed");
+        assert_eq!(send("m13").0, "queued");
+        // A day after the first, there is room for one again; and a session at work takes any.
+        d.inner.lock().unwrap().starts.get_mut("reason:r-1").unwrap()[0].0 -= DAY_MS + 1;
+        assert_eq!(send("m14").0, "pushed");
+        assert_eq!(send("m15").0, "queued");
+        relay_lists(&d, listed("running", None, false));
+        assert_eq!(send("m16").0, "pushed");
     }
 
     #[tokio::test]
     async fn the_clis_own_list_is_dropped_when_the_relay_spoke_while_it_was_read() {
         let d = reason_daemon();
+        wrote(&d, "r-1", "bob/web", 60_000);
         let started = std::env::temp_dir().join(format!("reason-network-cli-list-{}", ulid::Ulid::generate()));
         let list = serde_json::json!({"items": listed("exit", DONE, false)});
         let stub = Stub::running(

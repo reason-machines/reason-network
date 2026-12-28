@@ -169,6 +169,25 @@ impl Store {
         // Mail went from it: a reply goes to the name it sent from (see `settle_name`).
         self.settle_name(key)
     }
+
+    /// The sessions here that wrote to someone since `at`, by key. What was refused went to nobody.
+    pub fn wrote_since(&self, at: i64) -> Result<HashSet<String>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT DISTINCT sender_key FROM sent_receipts WHERE sent_at >= ?1 AND stage <> 'rejected'",
+        )?;
+        let keys = st.query_map([at], |r| r.get(0))?;
+        Ok(keys.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether the session `key` wrote to one of `person`'s sessions since `at`.
+    pub fn wrote_to(&self, key: &str, person: &str, at: i64) -> Result<bool> {
+        let mut st = self.db.prepare_cached(
+            "SELECT 1 FROM sent_receipts WHERE sender_key = ?1 AND sent_at >= ?3 AND stage <> 'rejected' \
+             AND substr(recipient, 1, length(?2) + 1) = ?2 || '/'",
+        )?;
+        Ok(st.exists(params![key, person, at])?)
+    }
+
     /// The machine of a teammate's that message `id` came from, as its endpoint id. None for one sent here.
     pub fn source(&self, id: &str) -> Result<Option<String>> {
         let source: Option<Option<String>> =

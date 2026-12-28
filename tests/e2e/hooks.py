@@ -264,21 +264,28 @@ check("a Reason push that fails is retried at a later sync", first == 0 and open
       f"first={first} log={open(reason_log).read()[-300:]}")
 
 # Installed by the Reason CLI, the engine keeps the CLI's relay running, which lists the sessions this person started:
-# those stay listed between replies, idle, until they are archived.
+# one that wrote to someone here stays between its replies, idle, and the others go offline when they finish.
 managed_home = os.path.join(D, "managed")
 managed_bin = os.path.join(managed_home, ".reason", "bin", "reason-network")
 os.makedirs(os.path.dirname(managed_bin))
 shutil.copy(BIN, managed_bin)
 relay_reason, relay_log = os.path.join(D, "relay-reason.sh"), os.path.join(D, "relay-reason.log")
 finished = {"status": "exit", "finished_at": "2026-10-01T00:00:00Z"}
-relayed = {"type": "sessions", "items": [
-    {"session_id": "m-1", "status": "running", "title": "Working now", "finished_at": None, "is_archived": False},
-    dict(finished, session_id="m-2", title="Waiting there", is_archived=False),
-    dict(finished, session_id="m-3", title="Put away", is_archived=True),
-]}
+working = {"status": "running", "finished_at": None, "is_archived": False}
+relay_list = os.path.join(D, "relay-list.json")
+def relay_lists(waiting_there):
+    with open(relay_list + ".new", "w") as f:
+        json.dump({"type": "sessions", "items": [
+            dict(working, session_id="m-1", title="Working now"),
+            dict(waiting_there, session_id="m-2", title="Waiting there", is_archived=False),
+            dict(finished, session_id="m-3", title="Never wrote", is_archived=False),
+        ]}, f)
+        f.write("\n")
+    os.replace(relay_list + ".new", relay_list)
+relay_lists(working)
 with open(relay_reason, "w") as f:
     f.write(f"""#!/bin/sh
-if [ "$1 $2" = "network __relay" ]; then echo '{json.dumps(relayed)}'; exec cat; fi
+if [ "$1 $2" = "network __relay" ]; then while cat {relay_list}; do sleep 1; done; exit 0; fi
 if [ "$1 $2" = "session send" ]; then printf '%s\\n' "$*" >> {relay_log}; exit 0; fi
 exit 1
 """)
@@ -298,14 +305,21 @@ with open(managed_cfg) as f:
     text = f.read()
 with open(managed_cfg, "w") as f:
     f.write(text.replace("reason = false", "reason = true"))
+def managed_rows():
+    try:
+        return {s["reason_session"]: s["status"] for s in json.loads(managed("who", "--json"))["sessions"] if s.get("reason_session")}
+    except (ValueError, KeyError):
+        return {}
 managed("who")
 time.sleep(3)
-out = managed("who", "--json")
-try:
-    rows = {s["reason_session"]: s["status"] for s in json.loads(out)["sessions"] if s.get("reason_session")}
-except (ValueError, KeyError):
-    rows = {}
-check("a finished Reason session the relay lists is idle, an archived one isn't listed", rows == {"m-1": "busy", "m-2": "idle"}, out)
+rows = managed_rows()
+check("Reason sessions at work are listed, a finished one that never wrote to anyone isn't", rows == {"m-1": "busy", "m-2": "busy"}, rows)
+managed("listen", "--as", "terminal", "--wait", "1")
+out = managed("send", "mia/terminal", "--from", "mia/waiting-there-reason", "which branch?")
+relay_lists(finished)
+time.sleep(3)
+rows = managed_rows()
+check("one that wrote to someone stays when it finishes, idle", rows == {"m-1": "busy", "m-2": "idle"}, f"{rows} {out}")
 out = managed("send", "*", "deploying at 5", "--from", "mia/terminal")
 time.sleep(2)
 sent = relay_sent()

@@ -182,6 +182,11 @@ struct Inner {
     in_flight: HashMap<String, Instant>,
     /// Sessions waiting in `check_inbox` right now (they get new mail there instead of a push).
     polling: HashMap<String, usize>,
+    /// The pushes that started a finished Reason session in the last day, by its key: when, and a message each carried
+    /// (see `Daemon::starts`).
+    starts: HashMap<String, Vec<(i64, String)>>,
+    /// The team the CLI's relay last said is the network of the workspace it is signed in to. Only it can tell.
+    workspace_team: Option<String>,
     /// When this machine's agents sent each other session a message lately, per (from, to) (see `count_pair`).
     pairs: HashMap<(String, String), VecDeque<Instant>>,
     /// When the inbox folder was last swept of files no longer kept (ms).
@@ -212,6 +217,9 @@ struct Live {
     /// From hooks: `busy`/`idle` and when it changed.
     status: Option<(String, i64)>,
     last_hook: Option<i64>,
+    /// A Reason session that has replied and waits for its next message, each of which starts a paid turn in the cloud.
+    /// It is idle to the agents here, in no group, and teammates' machines hear its name only, as an `unlisted` one's.
+    finished: bool,
     /// The rollouts a Codex session's hooks named since they last said it is busy (its own and its subagents', whose
     /// hooks run as its own), and how far each was read at the last such hook. No Stop hook runs when a turn fails or
     /// is interrupted, nor for an internal subagent: the session is idle once each of these records a turn's end
@@ -369,6 +377,8 @@ impl Daemon {
                 in_flight: HashMap::new(),
                 polling: HashMap::new(),
                 pairs: HashMap::new(),
+                starts: HashMap::new(),
+                workspace_team: None,
                 swept: 0,
                 quota: Default::default(),
                 off: HashMap::new(),

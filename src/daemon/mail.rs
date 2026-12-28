@@ -36,6 +36,8 @@ const BURST_NOTICE: usize = 12;
 /// More than this in `LOOP_WINDOW` is no work any more but a loop, and refused.
 const LOOP_LIMIT: usize = 100;
 const LOOP_WINDOW: Duration = Duration::from_secs(600);
+/// The most times a day messages start one finished Reason session.
+const STARTS: usize = 10;
 /// What a machine answers, a second time, for a held message once its person settles it (see `Daemon::answer_held`).
 pub(crate) const RELEASED: &str = "released";
 pub(crate) const TURNED_DOWN: &str = "turned_down";
@@ -654,16 +656,23 @@ impl Daemon {
         if l.reg.agent == "reason" && l.retry.is_some_and(|(at, _)| Instant::now() < at) {
             return ("queued".into(), "queued: Reason didn't take the last delivery; it is retried shortly".into());
         }
-        // Each push into an idle Reason session starts a paid turn in the cloud. A group (`*`, `alice/*`, `repo:api`)
-        // leaves those out (see `resolve`), but one can still get its message: from an older engine, or by finishing just
-        // then. That starts no turn either, and goes in once the session works again.
-        let idle = l.status.as_ref().is_some_and(|(st, _)| st == "idle");
-        if l.reg.agent == "reason" && idle && msgs.iter().all(|m| m.via.is_some()) {
-            return (
-                "queued".into(),
-                "queued: a group message doesn't start an idle Reason session; it reads it when it next works".into(),
-            );
+        // Each push into a finished Reason session starts a paid turn in the cloud: only with mail that may.
+        let starts = l.finished;
+        if starts {
+            let now = util::now_ms();
+            let mut waits = None;
+            msgs.retain(|m| match self.starts(g, key, m, now) {
+                Ok(()) => true,
+                Err(why) => {
+                    waits = Some(why);
+                    false
+                }
+            });
+            if let Some(why) = waits.filter(|_| msgs.is_empty()) {
+                return ("queued".into(), format!("queued: {why}; it reads this when it next works"));
+            }
         }
+        let l = &g.live[key];
         let has = |bin: &str| !l.push_failed && self.agent_bin(bin).is_some();
         // A Codex turn is running (and `codex queue` is there for when it ends).
         let codex_turn = l.reg.agent == "codex"
@@ -743,6 +752,9 @@ impl Daemon {
                 for id in batches.iter().flat_map(|(ids, _)| ids) {
                     g.in_flight.insert(id.clone(), Instant::now());
                 }
+                if let Some(id) = batches[0].0.first().filter(|_| starts) {
+                    g.starts.entry(key.to_string()).or_default().push((util::now_ms(), id.clone()));
+                }
                 self.send_with(bin, args, codex_home, key.to_string(), batches);
                 (
                     "pushed".into(),
@@ -770,6 +782,38 @@ impl Daemon {
             }
             Channel::Pull => ("queued".into(), "queued: this agent only sees it when it checks its inbox".into()),
         }
+    }
+
+    /// Whether `m` may start the finished Reason session `key`, on its person's credits; if not, why. The person's own
+    /// agents and terminal may. A teammate may only answer it: on the workspace's own network, within a day of its writing
+    /// to them. No group message does (`resolve` leaves these sessions out, but an older engine's comes, or one finishes
+    /// just then), nor mail older than a day, and nothing does more than `STARTS` times a day, so two sessions can't
+    /// answer each other for ever.
+    fn starts(&self, g: &Inner, key: &str, m: &Message, now: i64) -> std::result::Result<(), String> {
+        let since = now - super::reason::DAY_MS;
+        if m.via.is_some() {
+            return Err("a group message doesn't start a finished Reason session".into());
+        }
+        if m.sent_at < since {
+            return Err("mail older than a day doesn't start a finished Reason session".into());
+        }
+        let sender = m.from.split_once('/').map_or(m.from.as_str(), |(person, _)| person);
+        if sender != self.person {
+            let ours = g.workspace_team.is_some() && g.workspace_team == g.team.as_ref().map(|t| t.id.clone());
+            if !ours || !g.store.wrote_to(key, sender, since).unwrap_or(false) {
+                return Err(format!(
+                    "this Reason session has finished, and a teammate's message starts it only on {}'s workspace network, \
+                     within a day of it writing to them",
+                    self.person
+                ));
+            }
+        }
+        if g.starts.get(key).is_some_and(|s| s.iter().filter(|(at, _)| *at >= since).count() >= STARTS) {
+            return Err(format!(
+                "messages started this Reason session {STARTS} times in the last day, the most they may"
+            ));
+        }
+        Ok(())
     }
 
     /// Mail for a session here that is offline waits for it, except wake mail for a Codex thread seen within the last
@@ -1010,7 +1054,7 @@ impl Daemon {
     }
 
     /// What came of handing `ids` to `bin` for `key`: read once it took them, else unread again for its hooks to show.
-    fn handed(&self, bin: &str, key: &str, ids: &[String], res: std::result::Result<(), String>) {
+    pub(super) fn handed(&self, bin: &str, key: &str, ids: &[String], res: std::result::Result<(), String>) {
         let mut g = self.inner.lock().unwrap();
         for id in ids {
             g.in_flight.remove(id);
@@ -1040,6 +1084,10 @@ impl Daemon {
             // Reason has no hooks to fall back on: its sync pushes again, backing off (15 s doubling to 30 min).
             Err(why) if bin == "reason" => {
                 let who = self.logged(&g, key);
+                // It started nothing.
+                if let Some(starts) = g.starts.get_mut(key) {
+                    starts.retain(|(_, id)| !ids.contains(id));
+                }
                 if let Some(l) = g.live.get_mut(key) {
                     if l.retry.is_none() {
                         log(&format!("{bin} delivery to {who} failed ({why}); retrying with backoff"));
@@ -2290,7 +2338,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_group_message_waits_for_an_idle_reason_session_and_a_direct_one_starts_it() {
+    async fn a_group_message_waits_for_a_finished_reason_session_and_a_direct_one_starts_it() {
         let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
         let log = fake_reason(&d);
         let reg = SessionReg {
@@ -2306,10 +2354,11 @@ mod tests {
             let l = g.live.get_mut("reason:r1").unwrap();
             l.last_hook = Some(util::now_ms());
             l.status = Some((status.into(), util::now_ms()));
+            l.finished = status == "idle";
         };
         let message = |id: &str, via: Option<&str>| Message {
             id: id.into(),
-            from: "bob/terminal".into(),
+            from: d.addr("terminal"),
             from_agent: None,
             from_repo: None,
             to: to.clone(),
@@ -2329,7 +2378,7 @@ mod tests {
         };
         is("idle");
         let (state, note) = deliver(message("all", Some("*")));
-        assert!(state == "queued" && note.contains("doesn't start an idle Reason session"), "{note}");
+        assert!(state == "queued" && note.contains("doesn't start a finished Reason session"), "{note}");
         assert!(reason_sent(&d, &log).await.is_empty());
         // One to it alone starts it, and the working session takes a group's at once.
         assert_eq!(deliver(message("one", None)).0, "pushed");
@@ -2341,7 +2390,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_group_leaves_out_idle_reason_sessions_as_it_does_offline_ones() {
+    async fn a_group_leaves_out_finished_reason_sessions_as_it_does_offline_ones() {
         let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
         d.register(Some(1), codex("codex:s"), crate::git::GitInfo::default()).unwrap();
         let mut names = Vec::new();
@@ -2360,6 +2409,7 @@ mod tests {
             let l = g.live.get_mut(&format!("reason:{id}")).unwrap();
             l.last_hook = Some(util::now_ms());
             l.status = Some((status.into(), util::now_ms()));
+            l.finished = status == "idle";
         };
         let matches = |to: &str| {
             let g = d.inner.lock().unwrap();
@@ -2376,7 +2426,7 @@ mod tests {
         assert_eq!(matches(&names[1]).unwrap(), [names[1].clone()]);
         is("r1", "idle");
         let none = matches("*").unwrap_err();
-        assert!(none.starts_with("only idle Reason sessions match '*'"), "{none}");
+        assert!(none.starts_with("only finished Reason sessions match '*'"), "{none}");
     }
 
     /// A fake `codex` for `d` to run: it records each command, as `CODEX_HOME|arguments`, in a file of its own in the
