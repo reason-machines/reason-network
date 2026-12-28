@@ -38,6 +38,12 @@ const FOLD_IDLE_MS: i64 = 2 * 3_600_000;
 /// So is one up for longer than this that never said whether it is busy: a chat that finished before the daemon last
 /// restarted comes back that way, and has no next turn to say so.
 const FOLD_LIVE_MS: i64 = 24 * 3_600_000;
+/// The most idle sessions of one computer that get a row, the latest ones: a person can have 100 idle Reason sessions.
+const IDLE_ROWS: usize = 10;
+/// The most sessions a fold line names, the latest ones; the rest it counts.
+const FOLD_NAMES: usize = 20;
+/// The most recipients of a message with the same outcome that get a line each.
+const SAME_NOTE: usize = 5;
 
 /// Whether a directory asked for this way folds its long-idle rows: the plain list does, and a filter or `all` gives
 /// every session its row.
@@ -47,7 +53,8 @@ pub fn folds(filter: Option<&str>, all: bool) -> bool {
 
 /// The rows `directory` leaves out for a line that names them, when a computer has more than one: sessions that can
 /// be messaged and have been idle, or up without a word on what they do, for long. Never the caller's own, one with
-/// unread mail, or a busy or offline one.
+/// unread mail, or a busy or offline one. Beyond its computer's `IDLE_ROWS` latest, an idle one is left out however
+/// short it has been idle, with unread mail too: a message to everyone waits in each idle Reason session.
 fn folded(d: &Directory, now: i64) -> Vec<bool> {
     let long_idle = |s: &SessionInfo| {
         let limit = match s.status.as_str() {
@@ -63,8 +70,15 @@ fn folded(d: &Directory, now: i64) -> Vec<bool> {
             .filter(|&i| d.sessions[i].person == m.person && d.sessions[i].machine == m.machine)
             .filter(|&i| long_idle(&d.sessions[i]))
             .collect();
-        if rows.len() > 1 {
-            rows.into_iter().for_each(|i| out[i] = true);
+        let mut idle: Vec<usize> = (0..d.sessions.len())
+            .filter(|&i| d.sessions[i].person == m.person && d.sessions[i].machine == m.machine)
+            .filter(|&i| d.sessions[i].status == "idle" && !d.sessions[i].is_me && d.sessions[i].tier != Tier::None)
+            .filter(|i| rows.len() < 2 || !rows.contains(i))
+            .collect();
+        idle.sort_by_key(|&i| std::cmp::Reverse(d.sessions[i].since));
+        let more = idle.split_off(idle.len().min(IDLE_ROWS));
+        if rows.len() + more.len() > 1 {
+            rows.into_iter().chain(more).for_each(|i| out[i] = true);
         }
     }
     out
@@ -130,16 +144,26 @@ pub fn directory(d: &Directory, agent: bool, fold: bool, paint: Paint) -> String
         } else {
             let _ = writeln!(out, "\n{}", header(m, now, paint));
         }
-        let (idle, rows): (Vec<usize>, Vec<usize>) = rows.into_iter().partition(|&i| folded[i]);
+        let (mut idle, mut rows): (Vec<usize>, Vec<usize>) = rows.into_iter().partition(|&i| folded[i]);
+        // Who is at work comes first.
+        rows.sort_by_key(|&i| d.sessions[i].status != "busy");
         for i in rows {
             layout.session(&mut out, &d.sessions[i], &cells[i]);
         }
         if !idle.is_empty() {
+            let total = idle.len();
+            let long = idle.iter().all(|&i| d.sessions[i].since.is_some_and(|t| now - t > FOLD_IDLE_MS));
+            if total > FOLD_NAMES {
+                idle.sort_by_key(|&i| std::cmp::Reverse(d.sessions[i].since));
+                idle.truncate(FOLD_NAMES);
+            }
             // Names are a teammate's text: each one line and no longer than in its row.
             let names: Vec<String> = idle.iter().map(|&i| util::one_line(&d.sessions[i].name, 64)).collect();
             let all = if agent { "all=true" } else { "--all" };
-            let count = format!("+ {} idle for over 2h (still reachable; {all} shows them):", idle.len());
-            let _ = writeln!(out, "  {} {}", paint.on(DIM, &count), names.join(", "));
+            let what = if long { "idle for over 2h" } else { "more idle" };
+            let count = format!("+ {total} {what} (still reachable; {all} shows them):");
+            let rest = if total > names.len() { format!(", and {} more", total - names.len()) } else { String::new() };
+            let _ = writeln!(out, "  {} {}{rest}", paint.on(DIM, &count), names.join(", "));
         }
         if !unreachable.is_empty() {
             let n = unreachable.len();
@@ -308,7 +332,17 @@ pub fn quoted(words: &str, max: usize) -> Option<String> {
 
 pub fn send_result(r: &SendResult) -> String {
     let mut out = String::new();
-    for rc in &r.recipients {
+    for (i, rc) in r.recipients.iter().enumerate() {
+        // A message to everyone waits in each idle Reason session, for the same reason: one line for them.
+        let same: Vec<usize> = (0..r.recipients.len()).filter(|&j| r.recipients[j].note == rc.note).collect();
+        if same.len() > SAME_NOTE {
+            if same[0] == i {
+                let names: Vec<&str> = same[..SAME_NOTE].iter().map(|&j| r.recipients[j].address.as_str()).collect();
+                let (names, more) = (names.join(", "), same.len() - SAME_NOTE);
+                let _ = writeln!(out, "→ {names} and {more} more: {}", util::one_line(&rc.note, 600));
+            }
+            continue;
+        }
         // Room for another machine's note (300 characters), its quotes and its name, and then the burst notice.
         let _ = writeln!(out, "→ {}: {}", rc.address, util::one_line(&rc.note, 600));
     }
@@ -767,6 +801,39 @@ mod tests {
         assert!(agent.contains("  + 1 session without Reason Network (can't be messaged)\n"), "{agent}");
         let person = directory(&d, false, true, Paint::PLAIN);
         assert!(person.contains("not on Reason Network") && person.contains("): api, docs\n"), "{person}");
+    }
+
+    #[test]
+    fn a_hundred_idle_sessions_take_ten_rows_and_a_line_after_those_at_work() {
+        let names: Vec<String> = (0..100).map(|i| format!("s{i:02}")).collect();
+        // s00 idle for a minute, s01 for two, …; and one at work, last by name.
+        let mut rows: Vec<(&str, &str, i64)> =
+            names.iter().zip(1..).map(|(n, age)| (n.as_str(), "idle", age)).collect();
+        rows.push(("work", "busy", 1));
+        let mut d = bobs_sessions(&rows);
+        // A message to everyone waits in each idle one.
+        d.sessions.iter_mut().filter(|s| s.status == "idle").for_each(|s| s.unread = 1);
+        for out in [directory_for_agent(&d, true), directory(&d, false, true, Paint::PLAIN)] {
+            let at = |name: &str| out.lines().position(|l| l.starts_with(&format!("  {name} ")));
+            assert!(at("work") < at("s00") && at("s09").is_some() && at("s10").is_none(), "{out}");
+            assert!(out.contains("  + 90 more idle (still reachable; "), "{out}");
+            assert!(out.contains("): s10, s11, ") && out.contains(", s29, and 70 more\n"), "{out}");
+        }
+        // `all` or a filter still gives each its row.
+        assert!(names.iter().all(|n| has_row(&directory_for_agent(&d, false), n)));
+    }
+
+    #[test]
+    fn many_recipients_with_one_outcome_share_a_line() {
+        let to = |name: String, note: &str| Recipient { address: name, state: "queued".into(), note: note.into() };
+        let mut r = SendResult { ids: Vec::new(), recipients: vec![to("bob/web".into(), "delivered")] };
+        r.recipients.extend((0..5).map(|i| to(format!("bob/s{i}"), "queued: idle")));
+        assert_eq!(send_result(&r).lines().count(), 6);
+        r.recipients.push(to("bob/s5".into(), "queued: idle"));
+        assert_eq!(
+            send_result(&r),
+            "→ bob/web: delivered\n→ bob/s0, bob/s1, bob/s2, bob/s3, bob/s4 and 1 more: queued: idle\n"
+        );
     }
 
     #[test]
