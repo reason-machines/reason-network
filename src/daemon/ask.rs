@@ -531,6 +531,13 @@ const PANEL: &str = r#"ObjC.import("Cocoa")
 function run([title, request, question, secs, icon, hint, maxImage, sent, ...paths]) {
   const app = $.NSApplication.sharedApplication
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+  // Never seen, but it's what makes ⌘V, ⌘C, ⌘X, ⌘A and ⌘Z work in the box.
+  const edit = $.NSMenu.alloc.init
+  for (const [action, key] of [["undo:", "z"], ["redo:", "Z"], ["cut:", "x"], ["copy:", "c"], ["paste:", "v"], ["selectAll:", "a"]])
+    edit.addItemWithTitleActionKeyEquivalent("", action, key)
+  const menu = $.NSMenu.alloc.init
+  menu.addItemWithTitleActionKeyEquivalent("", null, "").submenu = edit
+  app.mainMenu = menu
   let answer = null, picked = ""
   let closing = false
   // Fades out, unless the person asked their Mac for less motion. The first click counts: one while it fades doesn't.
