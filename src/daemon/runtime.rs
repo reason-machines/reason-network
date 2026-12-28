@@ -1,15 +1,15 @@
-//! The runtime the commands run on, and the daemon's exit when it dies.
+//! The runtime the commands run on, and their exit when it dies.
 //!
 //! tokio catches a panic in a task: the task ends and everything else runs on. It doesn't catch one in the runtime
 //! itself. When the I/O driver panics (a poll that fails: `epoll_wait` gave ENOSYS under PRoot on Android), the
-//! worker thread that was waiting in it is gone for good, with the tasks it held, and nothing wakes the others. The
-//! process stays up, holds the daemon's lock and answers nobody. A daemon exits instead, so the service manager or the
-//! next client starts a new one.
+//! worker thread that was waiting in it is gone for good, with the tasks it held, and nothing wakes the others. A
+//! daemon would stay up, hold its lock and answer nobody: it exits instead, so the service manager or the next client
+//! starts a new one. Any other command would wait for good: it exits too.
 
 use std::cell::Cell;
 
 /// What the daemon exits with then: what a Rust program that panicked ends with.
-const DIED: i32 = 101;
+pub const DIED: i32 = 101;
 
 thread_local! {
     /// Whether this thread is a worker waiting in the runtime's driver: no task runs on it there, and a panic there
@@ -17,25 +17,25 @@ thread_local! {
     static IDLE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The runtime `#[tokio::main]` builds. A daemon's also ends the process when it loses a worker, once the panic has
-/// been shown as any panic is. That is set up before the runtime is built: its workers wait in the driver from their
-/// first moment.
-pub fn build(daemon: bool) -> tokio::runtime::Runtime {
+/// The runtime `#[tokio::main]` builds, which also ends the process with `code` when it loses a worker, once the panic
+/// has been shown as any panic is. That is set up before the runtime is built: its workers wait in the driver from
+/// their first moment.
+pub fn build(code: i32) -> tokio::runtime::Runtime {
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();
-    if daemon {
-        let shown = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            shown(info);
-            if IDLE.get() {
-                super::log(
-                    "the runtime lost a worker thread to the panic above and can't recover: exiting, so a new daemon starts",
-                );
-                std::process::exit(DIED);
+    let shown = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        shown(info);
+        if IDLE.get() {
+            let lost = "the runtime lost a worker thread to the panic above and can't recover";
+            match code {
+                DIED => super::log(&format!("{lost}: exiting, so a new daemon starts")),
+                _ => eprintln!("Error: {lost}"),
             }
-        }));
-        runtime.on_thread_park(|| IDLE.set(true)).on_thread_unpark(|| IDLE.set(false));
-    }
+            std::process::exit(code);
+        }
+    }));
+    runtime.on_thread_park(|| IDLE.set(true)).on_thread_unpark(|| IDLE.set(false));
     runtime.build().expect("Failed building the Runtime")
 }
 
@@ -58,7 +58,7 @@ mod tests {
     /// process exited with and what it wrote; a process still there after a minute is stopped, and has no exit code.
     fn in_a_daemon<F: Future<Output = ()>>(name: &str, daemon: impl FnOnce() -> F) -> (Option<i32>, String) {
         if std::env::var_os(CHILD).is_some() {
-            build(true).block_on(daemon());
+            build(DIED).block_on(daemon());
             std::process::exit(0);
         }
         let mut child = Command::new(std::env::current_exe().unwrap())

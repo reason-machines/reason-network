@@ -34,6 +34,23 @@ struct Release<'a> {
     wrong_sum: bool,
     /// The version the update says is running (`REASON_NETWORK_NEWER_THAN`), as the daemon's updates do.
     newer_than: Option<&'a str>,
+    /// The checksums the update takes from the release's signed manifest (`REASON_NETWORK_SHA256SUMS`).
+    signed: Option<Signed>,
+    /// The release has no checksum file next to its archive.
+    no_sum_file: bool,
+}
+
+/// What the signed checksums say.
+#[derive(Clone, Copy)]
+enum Signed {
+    /// The archive's checksum.
+    Right,
+    /// Another one.
+    Wrong,
+    /// Right, among those of other archives (and none for any other of this name).
+    Among,
+    /// Those of other archives only.
+    OtherArchives,
 }
 
 /// Installs `release` over a 1.0.0 signed by `old`; returns whether it succeeded, whether the release's build was ever
@@ -70,8 +87,13 @@ echo "TeamIdentifier=${t:-not set}" >&2"#,
          {{ shasum -a 256 {archive} 2>/dev/null || sha256sum {archive}; }} > {archive}.sha256"
     );
     assert!(Command::new("sh").arg("-c").arg(pack).current_dir(&files).status().unwrap().success());
+    let sum = files.join(format!("{archive}.sha256"));
+    let right = fs::read_to_string(&sum).unwrap().split(' ').next().unwrap().to_string();
     if release.wrong_sum {
-        fs::write(files.join(format!("{archive}.sha256")), format!("{}  {archive}\n", "0".repeat(64))).unwrap();
+        fs::write(&sum, format!("{}  {archive}\n", "0".repeat(64))).unwrap();
+    }
+    if release.no_sum_file {
+        fs::remove_file(&sum).unwrap();
     }
 
     let path = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap());
@@ -82,9 +104,25 @@ echo "TeamIdentifier=${t:-not set}" >&2"#,
         .env("REASON_NETWORK_BIN_DIR", &bin)
         .env("REASON_NETWORK_DOWNLOAD_BASE", format!("file://{}", files.display()))
         .env("REASON_NETWORK_NO_PROMPT", "1")
-        .env_remove("REASON_NETWORK_NEWER_THAN");
+        .env_remove("REASON_NETWORK_NEWER_THAN")
+        .env_remove("REASON_NETWORK_SHA256SUMS");
     if let Some(running) = release.newer_than {
         cmd.env("REASON_NETWORK_NEWER_THAN", running);
+    }
+    if let Some(signed) = release.signed {
+        let other = "1".repeat(64);
+        let line = |sum: &str, name: &str| format!("{sum}  {name}\n");
+        let sums = match signed {
+            Signed::Right => line(&right, archive),
+            Signed::Wrong => line(&other, archive),
+            Signed::Among => {
+                line(&other, "reason-network-x86_64-apple-darwin.tar.gz")
+                    + &line(&right, archive)
+                    + &line(&other, "reason-network-x86_64-pc-windows-msvc.zip")
+            }
+            Signed::OtherArchives => line(&right, "reason-network-x86_64-apple-darwin.tar.gz"),
+        };
+        cmd.env("REASON_NETWORK_SHA256SUMS", sums);
     }
     let out = cmd.output().unwrap();
     let ran = ran.exists();
@@ -148,6 +186,29 @@ fn a_build_whose_checksum_is_wrong_is_never_run() {
     assert_eq!(install("wrong-sum", None, Release { wrong_sum: true, ..Default::default() }), refused());
     let signed = Release { team: Some(TEAM1), wrong_sum: true, ..Default::default() };
     assert_eq!(install("wrong-sum-signed", Some(TEAM1), signed), refused());
+}
+
+/// An update to a release with a signed manifest has the script check the archive against the manifest's checksums: the
+/// file next to the archive is not downloaded, and not looked at if it is there. Whoever can change a release's files
+/// can change that file to match.
+#[test]
+fn signed_checksums_stand_in_for_the_checksum_file() {
+    let with = |name, signed, wrong_sum, no_sum_file| {
+        let release = Release { signed: Some(signed), wrong_sum, no_sum_file, ..Default::default() };
+        install(name, None, release)
+    };
+    assert_eq!(with("signed", Signed::Right, false, false), installed());
+    assert_eq!(with("signed-among", Signed::Among, false, false), installed());
+    // There is no file to download, and it isn't asked for; a wrong one isn't minded.
+    assert_eq!(with("signed-no-file", Signed::Right, false, true), installed());
+    assert_eq!(with("signed-file-wrong", Signed::Right, true, false), installed());
+    // The signed checksums are the ones that count: a right file doesn't make them right.
+    assert_eq!(with("signed-wrong", Signed::Wrong, false, false), refused());
+    assert_eq!(with("signed-wrong-no-file", Signed::Wrong, false, true), refused());
+    // Nor does it supply one for an archive they leave out.
+    assert_eq!(with("signed-other-archives", Signed::OtherArchives, false, false), refused());
+    // As before without them: the file next to the archive, which has to be there.
+    assert_eq!(install("no-sum-file", None, Release { no_sum_file: true, ..Default::default() }), refused());
 }
 
 #[test]

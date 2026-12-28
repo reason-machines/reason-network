@@ -28,6 +28,9 @@ pub struct Config {
     pub lan: bool,
     /// Show the menu bar icon (macOS, while the background service runs).
     pub tray: bool,
+    /// Pop up every message to and from teammates on this machine's screen, not only those sent with `notify`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub popups: bool,
     /// List your live Reason sessions and deliver to them (`reason session list`/`send`).
     pub reason: bool,
     /// Install new releases when they come out (the daemon checks every few hours).
@@ -36,6 +39,9 @@ pub struct Config {
     /// random one each start. Taken by something else, a random one is used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// Which roots to trust for relay TLS on this computer.
+    #[serde(skip_serializing_if = "RelayTls::is_embedded")]
+    pub relay_tls: RelayTls,
     /// Write the networking library's events to `debug.log`, on this machine only, to work out why connections drop
     /// (read when the daemon starts). Off by default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -74,6 +80,20 @@ pub enum Policy {
     Refuse,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayTls {
+    #[default]
+    Embedded,
+    System,
+}
+
+impl RelayTls {
+    fn is_embedded(&self) -> bool {
+        *self == Self::Embedded
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -86,9 +106,11 @@ impl Default for Config {
             share_unmanaged: false,
             lan: true,
             tray: true,
+            popups: false,
             reason: false,
             auto_update: true,
             port: None,
+            relay_tls: RelayTls::default(),
             debug_log: false,
             inbound: Inbound::default(),
             folders: BTreeMap::new(),
@@ -182,9 +204,11 @@ impl Config {
         key!(share_unmanaged, false);
         key!(lan, false);
         key!(tray, false);
+        key!(popups, false);
         key!(reason, false);
         key!(auto_update, true);
         key!(port, None);
+        key!(relay_tls, RelayTls::Embedded);
         key!(debug_log, false);
         if let Some(value) = table.get("folders") {
             if let Some(folders) = value.as_table() {
@@ -570,6 +594,24 @@ mod tests {
         // `lan = false` added at the end of the file lands in `[folders]`, so the real `lan` is still on.
         assert!(!Config::read_private("[folders]\nlan = false\n").lan);
         assert!(Config::read_private("[folders]\n\"/private\" = \"off\"\n").lan);
+    }
+
+    #[test]
+    fn relay_tls_uses_system_roots_only_when_set_to_system() {
+        let cfg = Config::read_private("");
+        assert_eq!(cfg.relay_tls, RelayTls::Embedded);
+        assert!(!toml::to_string_pretty(&cfg).unwrap().contains("relay_tls"));
+
+        let cfg = Config::read_private("relay_tls = \"system\"\n");
+        assert!(cfg.warning().is_none());
+        assert_eq!(cfg.relay_tls, RelayTls::System);
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        assert_eq!(Config::read_private(&saved).relay_tls, RelayTls::System);
+        assert_eq!(Config::read_private("relay_tls = \"system\"\nport = \"41641\"\n").relay_tls, RelayTls::System);
+
+        let cfg = Config::read_private("relay_tls = \"sytem\"\n");
+        assert_eq!(cfg.relay_tls, RelayTls::Embedded);
+        assert!(cfg.warning().unwrap().contains("relay_tls"));
     }
 
     #[test]

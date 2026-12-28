@@ -28,7 +28,8 @@ pub const NOTICE_AGENT: &str = "reason-network";
 
 /// What the `files` column keeps of a message's files: their folder in the inbox folder, named by an id made here
 /// (never the sender's message id, which a teammate could pick to name another's folder, in another case, or a device
-/// name), their size, and their names as saved (and their text while the message is held).
+/// name), their size, and their names as saved (and their text while the message is held). Once they are let go, a
+/// message that had images keeps only those, in no folder: whoever is asked about it is told they can't be shown.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     dir: String,
@@ -105,6 +106,12 @@ CREATE TABLE IF NOT EXISTS outbox (
     msg TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS answers (
+    id TEXT PRIMARY KEY,
+    target TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -162,6 +169,53 @@ impl Store {
         // Mail went from it: a reply goes to the name it sent from (see `settle_name`).
         self.settle_name(key)
     }
+    /// The machine of a teammate's that message `id` came from, as its endpoint id. None for one sent here.
+    pub fn source(&self, id: &str) -> Result<Option<String>> {
+        let source: Option<Option<String>> =
+            self.db.query_row("SELECT source FROM messages WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        Ok(source.flatten().filter(|s| !s.is_empty()))
+    }
+
+    /// The machine message `id` went to took it to hold for its person: its receipt says so, not accepted.
+    pub fn held_there(&self, id: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE sent_receipts SET stage = 'held', updated_at = ?2 WHERE id = ?1 AND stage = 'accepted'",
+            params![id, crate::util::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// `person`'s machine says what came of message `id`, sent there and held for them: `stage`. Only a receipt for a
+    /// message to one of that person's sessions, and only while it says held.
+    pub fn settled_there(&self, id: &str, person: &str, stage: &str) -> Result<bool> {
+        let n = self.db.execute(
+            "UPDATE sent_receipts SET stage = ?3, updated_at = ?4 WHERE id = ?1 AND stage = 'held' \
+             AND substr(recipient, 1, length(?2) + 1) = ?2 || '/'",
+            params![id, person, stage, crate::util::now_ms()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// What the person here made of held message `id` (`state`), for the machine `target` it came from: kept until its
+    /// sender's receipt is gone (see `answers_for`).
+    pub fn answer_later(&self, target: &str, id: &str, state: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO answers (id, target, state, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, target, state, crate::util::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// The answers kept for machine `target`: (message, state). They stay for as long as a receipt is kept, and go
+    /// only then.
+    pub fn answers_for(&self, target: &str) -> Result<Vec<(String, String)>> {
+        self.db.execute("DELETE FROM answers WHERE created_at < ?1", [crate::util::now_ms() - RECEIPT_KEEP_MS])?;
+        let mut st =
+            self.db.prepare_cached("SELECT id, state FROM answers WHERE target = ?1 ORDER BY created_at, rowid")?;
+        let answers = st.query_map([target], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(answers)
+    }
+
     pub fn handoff(&self, ids: &[String], now: i64) -> Result<()> {
         for id in ids {
             self.db.execute(
@@ -323,6 +377,8 @@ impl Store {
             ("former", "TEXT"),
             // Its hooks have told it the name it goes by now, in place of `former`.
             ("told_renamed", "INTEGER NOT NULL DEFAULT 0"),
+            // In no directory (`mcp --no-register`): see `set_unlisted`.
+            ("unlisted", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name=?1")?.exists([column])? {
                 db.execute(&format!("ALTER TABLE sessions ADD COLUMN {column} {definition}"), [])?;
@@ -352,6 +408,9 @@ impl Store {
             "CREATE INDEX IF NOT EXISTS messages_sourceless ON messages (id) WHERE source IS NULL AND read_at IS NULL",
             [],
         )?;
+        if !db.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name='zcode_hook_attempts'")?.exists([])? {
+            db.execute("ALTER TABLE messages ADD COLUMN zcode_hook_attempts INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         Ok(Store { db, inbox, notices: RefCell::default() })
     }
 
@@ -496,6 +555,45 @@ impl Store {
         Ok(self.db.query_row("SELECT 1 FROM messages WHERE id = ?1", [id], |_| Ok(())).optional()?.is_some())
     }
 
+    /// Confirmation of receipt only: a ZCode reply must correlate to mail sent to this exact session by its target.
+    pub fn ack_zcode_reply(&self, reply: &Message, shown_recipient: &str) -> Result<()> {
+        if reply.from_agent.as_deref() != Some("zcode") {
+            return Ok(());
+        }
+        if let Some(id) = &reply.reply_to {
+            self.db.execute(
+                "UPDATE messages SET read_at = ?1 WHERE id = ?2 AND recipient = ?3 AND sender = ?4 AND held = 0 AND read_at IS NULL",
+                params![crate::util::now_ms(), id, reply.from, shown_recipient],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn zcode_hook_available(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT zcode_hook_attempts < 2 FROM messages WHERE id=?1 AND read_at IS NULL AND held=0",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// Count before returning hook output. A lost response may use an attempt but never consumes the message.
+    pub fn lease_zcode_hook(&self, ids: &[String]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        for id in ids {
+            anyhow::ensure!(tx.execute(
+                "UPDATE messages SET zcode_hook_attempts=zcode_hook_attempts+1 WHERE id=?1 AND zcode_hook_attempts<2 AND read_at IS NULL AND held=0",
+                [id],
+            )? == 1, "ZCode hook retry limit reached");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// A mailbox's unread messages, in the order they were sent: those sent the same millisecond in the order they came
     /// (their ids, random within a millisecond, say nothing of it).
     pub fn unread(&self, recipient: &str) -> Result<Vec<Message>> {
@@ -555,6 +653,9 @@ impl Store {
         let mut keep = HashSet::new();
         for (id, col, read_at, held) in rows {
             let kept: Option<Kept> = serde_json::from_str(&col).ok();
+            if kept.as_ref().is_some_and(|k| k.dir.is_empty()) {
+                continue; // Let go already.
+            }
             let came =
                 kept.as_ref().and_then(|k| ulid::Ulid::from_string(&k.dir).ok()).map(|u| u.timestamp_ms() as i64);
             let fresh = came.is_some_and(|t| t > now - files::KEEP_UNREAD_MS);
@@ -567,7 +668,10 @@ impl Store {
                     keep.insert(k.dir.clone());
                 }
             } else {
-                self.db.execute("UPDATE messages SET files = NULL WHERE id = ?1", [&id])?;
+                let images: Vec<Attachment> = kept.into_iter().flat_map(|k| k.files).filter(|f| f.image).collect();
+                let gone = (!images.is_empty()).then(|| Kept { dir: String::new(), bytes: 0, files: images });
+                let gone = gone.map(|k| serde_json::to_string(&k).expect("files serialize"));
+                self.db.execute("UPDATE messages SET files = ?2 WHERE id = ?1", params![id, gone])?;
             }
         }
         if let Ok(entries) = std::fs::read_dir(&self.inbox) {
@@ -907,7 +1011,8 @@ impl Store {
                  native_dirs = CASE WHEN key = ?2 THEN native_dirs ELSE '[]' END,
                  codex_home = CASE WHEN key = ?2 THEN codex_home ELSE NULL END,
                  former = CASE WHEN key = ?2 THEN former ELSE NULL END,
-                 told_renamed = CASE WHEN key = ?2 THEN told_renamed ELSE 0 END"
+                 told_renamed = CASE WHEN key = ?2 THEN told_renamed ELSE 0 END,
+                 unlisted = CASE WHEN key = ?2 THEN unlisted ELSE 0 END"
             ),
             params![
                 s.name,
@@ -1030,6 +1135,20 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a remembered session is in no directory (`mcp --no-register`): its mark, kept with it, so it stays
+    /// out while it is offline and when its hooks bring it back.
+    pub fn set_unlisted(&self, key: &str, unlisted: bool) -> Result<()> {
+        self.db.execute("UPDATE sessions SET unlisted = ?2 WHERE key = ?1", params![key, unlisted])?;
+        Ok(())
+    }
+
+    /// The keys of the remembered sessions that are in no directory (see `set_unlisted`).
+    pub fn unlisted(&self) -> Result<HashSet<String>> {
+        let mut st = self.db.prepare_cached("SELECT key FROM sessions WHERE unlisted = 1")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Each remembered session's former default name (see `set_former`), by its name now.
     pub fn formers(&self) -> Result<HashMap<String, String>> {
         let mut st = self.db.prepare_cached("SELECT name, former FROM sessions WHERE former IS NOT NULL")?;
@@ -1088,6 +1207,7 @@ impl Store {
         // A held message's files aren't saved yet: their text is here. Once released, they are in their folder.
         let files = match kept {
             Some(k) if r.get::<_, bool>(12)? => k.files,
+            Some(k) if k.dir.is_empty() => k.files,
             Some(k) => self.dir(&k).map(|dir| files::located(&dir, &k.files)).unwrap_or_default(),
             None => Vec::new(),
         };
@@ -1496,6 +1616,110 @@ mod tests {
         assert_eq!(store.codex_home("codex:t1").unwrap().as_deref(), Some("/work/.codex-b"));
         store.upsert_session(&session("codex:t2"), "lars").unwrap();
         assert_eq!(store.codex_home("codex:t2").unwrap(), None);
+    }
+
+    #[test]
+    fn only_a_correlated_zcode_reply_confirms_receipt_and_never_held_mail() {
+        let store = Store::open(Path::new(":memory:"), PathBuf::new()).unwrap();
+        let mut original = Message {
+            id: "incoming".into(),
+            from: "alice/codex".into(),
+            to: "bob/zcode".into(),
+            from_agent: Some("codex".into()),
+            from_repo: None,
+            via: None,
+            reply_to: None,
+            body: "你好".into(),
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: Vec::new(),
+        };
+        store.insert(&mut original, false).unwrap();
+        let reply = Message {
+            id: "reply".into(),
+            from: original.to.clone(),
+            to: original.from.clone(),
+            from_agent: Some("zcode".into()),
+            reply_to: Some(original.id.clone()),
+            ..original.clone()
+        };
+        for bad in [
+            Message { from: "bob/other-session".into(), ..reply.clone() },
+            Message { to: "alice/other".into(), ..reply.clone() },
+            Message { from_agent: Some("cursor".into()), ..reply.clone() },
+            Message { reply_to: None, ..reply.clone() },
+        ] {
+            store.ack_zcode_reply(&bad, &bad.to).unwrap();
+            assert_eq!(store.unread_count("bob/zcode").unwrap(), 1);
+        }
+        store.ack_zcode_reply(&reply, &reply.to).unwrap();
+        let receipt = store
+            .db
+            .query_row("SELECT read_at FROM messages WHERE id = 'incoming'", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        store.db.execute("UPDATE messages SET read_at = 1 WHERE id = 'incoming'", []).unwrap();
+        store.ack_zcode_reply(&reply, &reply.to).unwrap();
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT read_at FROM messages WHERE id = 'incoming'", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(receipt > 0);
+        assert_eq!(store.unread_count("bob/zcode").unwrap(), 0);
+        assert!(store.has("incoming").unwrap(), "confirmation does not delete the message");
+        let mut held = Message { id: "held".into(), ..original };
+        store.insert(&mut held, true).unwrap();
+        store.ack_zcode_reply(&Message { reply_to: Some("held".into()), ..reply.clone() }, &reply.to).unwrap();
+        assert_eq!(store.held().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn zcode_terminal_confirmation_matches_the_exact_machine() {
+        let store = Store::open(Path::new(":memory:"), PathBuf::new()).unwrap();
+        let mut incoming = message("terminal-message", "bob/zcode");
+        incoming.from = "alice/terminal@laptop".into();
+        store.insert(&mut incoming, false).unwrap();
+        let reply = Message {
+            from: incoming.to.clone(),
+            to: "alice/terminal".into(),
+            from_agent: Some("zcode".into()),
+            reply_to: Some(incoming.id.clone()),
+            ..incoming.clone()
+        };
+        for shown in ["alice/terminal", "alice/terminal@desktop"] {
+            store.ack_zcode_reply(&reply, shown).unwrap();
+            assert_eq!(store.unread_count("bob/zcode").unwrap(), 1);
+        }
+        store.ack_zcode_reply(&reply, "alice/terminal@laptop").unwrap();
+        assert_eq!(store.unread_count("bob/zcode").unwrap(), 0);
+    }
+
+    #[test]
+    fn zcode_retry_bound_survives_reopening_and_never_marks_read() {
+        let dir = temp_inbox();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        {
+            let store = Store::open(&path, dir.clone()).unwrap();
+            store.insert(&mut message("retry", "bob/zcode"), false).unwrap();
+            assert!(store.zcode_hook_available("retry").unwrap());
+            store.lease_zcode_hook(&["retry".into()]).unwrap();
+        }
+        {
+            let store = Store::open(&path, dir.clone()).unwrap();
+            assert!(store.zcode_hook_available("retry").unwrap());
+            store.lease_zcode_hook(&["retry".into()]).unwrap();
+            assert!(!store.zcode_hook_available("retry").unwrap());
+            assert!(store.lease_zcode_hook(&["retry".into()]).is_err());
+            assert_eq!(store.unread_count("bob/zcode").unwrap(), 1);
+            store.mark_read(&["retry".into()], 1).unwrap();
+            assert_eq!(store.unread_count("bob/zcode").unwrap(), 0);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2104,7 +2328,7 @@ mod tests {
     }
 
     fn file(name: &str, content: &str) -> Attachment {
-        Attachment { name: name.into(), content: content.into(), path: None }
+        Attachment { name: name.into(), content: content.into(), image: false, path: None }
     }
 
     fn with_files(id: &str, to: &str) -> Message {
@@ -2230,6 +2454,48 @@ mod tests {
         assert_eq!(saved(&folder(&released[0])).len(), 2);
         assert_eq!(store.unread("lars/api").unwrap()[0].files, released[0].files);
         assert!(!stored_text(&store, "01H").unwrap().contains("# notes"));
+        std::fs::remove_dir_all(&inbox).unwrap();
+    }
+
+    #[test]
+    fn an_image_is_saved_as_its_bytes_and_stays_an_image_held_or_not() {
+        let inbox = temp_inbox();
+        let store = Store::open(Path::new(":memory:"), inbox.clone()).unwrap();
+        for (id, held) in [("01A", false), ("01B", true)] {
+            let shot =
+                Attachment { name: "shot.png".into(), content: files::tests::png(9, 9), image: true, path: None };
+            let mut m = Message { files: files::check(vec![shot]).unwrap(), ..message(id, "lars/api") };
+            store.insert(&mut m, held).unwrap();
+        }
+        store.settle_held(&["01B".into()], true).unwrap();
+        for id in ["01A", "01B"] {
+            let kept = store.message(id).unwrap().unwrap().files.remove(0);
+            assert!(kept.image, "{id}");
+            assert!(files::image_hash(Path::new(&kept.path.unwrap())).is_some(), "{id}");
+        }
+        std::fs::remove_dir_all(&inbox).unwrap();
+    }
+
+    #[test]
+    fn a_message_whose_images_were_let_go_still_says_it_had_them() {
+        let inbox = temp_inbox();
+        let store = Store::open(Path::new(":memory:"), inbox.clone()).unwrap();
+        let shot = Attachment { name: "shot.png".into(), content: files::tests::png(9, 9), image: true, path: None };
+        let sent = files::check(vec![file("notes.md", "# notes"), shot]).unwrap();
+        store.insert(&mut Message { files: sent, ..message("01A", "lars/api") }, false).unwrap();
+        store.insert(&mut with_files("01B", "lars/api"), false).unwrap();
+        let now = util::now_ms();
+        store.mark_read(&["01A".into(), "01B".into()], now - files::KEEP_MS - 1).unwrap();
+        // Swept again, it stays that way.
+        for _ in 0..2 {
+            store.sweep_files(now).unwrap();
+            let kept = store.message("01A").unwrap().unwrap().files;
+            assert_eq!(kept.len(), 1);
+            assert!(kept[0].image && kept[0].path.is_none() && kept[0].content.is_empty());
+            assert!(store.message("01B").unwrap().unwrap().files.is_empty());
+        }
+        assert!(folders(&inbox).is_empty());
+        assert_eq!(store.files_kept().unwrap(), 0);
         std::fs::remove_dir_all(&inbox).unwrap();
     }
 

@@ -102,6 +102,16 @@ impl Daemon {
             bail!("the connection that registered this session has closed");
         }
         let key = reg.key.clone();
+        // In no directory (see `Live::unlisted`), as its MCP server says: with `--no-register` or without. With no
+        // server saying (its hooks, a scan, or Antigravity's sidecar, which is not its server), as it was last, or
+        // as the `--no-register` server of its agent's process says.
+        let unlisted = match conn {
+            Some(c) if reg.agent != "antigravity" => g.unlisted_conns.contains_key(&c),
+            _ => {
+                reg.pid.is_some_and(|p| g.unlisted_conns.values().any(|served| *served == Some(p)))
+                    || g.store.unlisted()?.contains(&key)
+            }
+        };
         if reg.agent == "antigravity" && conn.is_some() && reg.tier == Tier::Push {
             let allowed =
                 g.store.native_app_roots(&key)?.is_some_and(|roots| roots.iter().all(|root| !self.cfg.off_in(root)));
@@ -147,6 +157,10 @@ impl Daemon {
                 l.conn = conn;
                 l.attached = true;
                 l.mcp_push = reg.tier == Tier::Push;
+            }
+            if l.unlisted != unlisted {
+                l.unlisted = unlisted;
+                self.presence_changed();
             }
             // A hosted assistant the relay carries stays `pull`, whatever tier it is registered with again.
             if !l.relayed() {
@@ -220,12 +234,14 @@ impl Daemon {
                     introduced: false,
                     told_renamed: former.as_ref().is_some_and(|(_, told)| *told),
                     former: former.map(|(f, _)| f),
+                    unlisted,
                 },
             );
             self.presence_changed();
         }
         let l = &g.live[&key];
         g.store.upsert_session(&remembered(l, now), &self.person)?;
+        g.store.set_unlisted(&key, l.unlisted)?;
         let name = l.name.clone();
         let address = self.addr(&name);
         let pending: Vec<Message> = g.pending(&address)?;
@@ -482,6 +498,11 @@ impl Daemon {
 
     /// A hook fired in an agent: keep its session alive, track busy/idle, hand back mail to inject.
     pub(super) async fn hook(self: &Arc<Self>, h: HookCall) -> Result<HookReply> {
+        let limit = if h.agent == "zcode" { crate::hook::zcode::output_limit() } else { 0 };
+        self.hook_with_limit(h, limit).await
+    }
+
+    async fn hook_with_limit(self: &Arc<Self>, h: HookCall, limit: usize) -> Result<HookReply> {
         let HookCall {
             agent,
             event,
@@ -635,9 +656,29 @@ impl Daemon {
         } else {
             Vec::new()
         };
-        // Not marked read here: the hook confirms with `Delivered` once it has printed them. Until then they are in
-        // flight, so a hook asking at the same moment (opencode 2.x can run two plugin instances) doesn't get them too.
-        let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
+        let (ids, mut text) = if agent == "zcode" {
+            // FYI mail never goes out here, so one that is too long holds nothing back.
+            let waking = g.store.unread(&address)?.into_iter().filter(|m| m.wake).collect();
+            let prefix: HashSet<String> =
+                crate::hook::zcode::before_oversized(waking, limit).into_iter().map(|m| m.id).collect();
+            let mut eligible = Vec::new();
+            for message in msgs {
+                if prefix.contains(&message.id) && g.store.zcode_hook_available(&message.id)? {
+                    eligible.push(message);
+                }
+            }
+            let (ids, text) = crate::hook::zcode::batch(eligible, limit);
+            g.store.lease_zcode_hook(&ids)?;
+            (ids, text)
+        } else {
+            let ids = msgs.iter().map(|m| m.id.clone()).collect();
+            let text = (!msgs.is_empty()).then(|| render::for_agent(&msgs, Some(&agent_kind), false));
+            (ids, text)
+        };
+        // Not marked read here: the hook confirms with `Delivered` once it has printed them (ZCode has no such
+        // confirmation: at most one automatic retry, and unread mail stays available through the explicit inbox).
+        // Until then they are in flight, so a hook asking at the same moment (opencode 2.x can run two plugin
+        // instances) doesn't get them too.
         for id in &ids {
             g.in_flight.insert(id.clone(), Instant::now());
         }
@@ -645,7 +686,6 @@ impl Daemon {
         if !ids.is_empty() {
             self.reached(g, &key);
         }
-        let mut text = (!msgs.is_empty()).then(|| render::for_agent(&msgs, Some(&agent_kind), false));
         // Its title named it since it was told who it is: say the new name once, as it starts a turn (a stop's or a
         // tool's output may not reach the model, or would keep it going).
         if matches!(event, "start" | "prompt")
@@ -764,10 +804,65 @@ impl Daemon {
         }
     }
 
+    /// `conn` is a `mcp --no-register` server's (see [`Request::Unlisted`]), serving agent process `pid` if it says:
+    /// the sessions it registers from now on are unlisted, and so are that process's, those here already too.
+    pub(super) fn unlist(&self, conn: u64, pid: Option<u32>) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        // Gone already (as in `register`): nothing would ever take it out again.
+        if conn <= g.next_conn && !g.conns.contains_key(&conn) {
+            return Ok(());
+        }
+        let served = g.unlisted_conns.entry(conn).or_default();
+        *served = pid.or(*served);
+        let theirs = |l: &Live| pid.is_some() && l.reg.pid == pid && l.conn.is_none();
+        let keys: Vec<String> = g.live.iter().filter(|(_, l)| theirs(l)).map(|(k, _)| k.clone()).collect();
+        drop(g);
+        keys.iter().try_for_each(|key| self.mark_found(conn, Some(key)))
+    }
+
+    /// A session that the MCP server on `conn` found without registering it (`Attach`, Antigravity's conversation, one
+    /// of its agent's process): unlisted or listed from now on as that server says, like one it registers.
+    pub(super) fn mark_found(&self, conn: u64, key: Option<&str>) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let g = &mut *g;
+        // Gone already (as in `register`): its flag went with it.
+        if conn <= g.next_conn && !g.conns.contains_key(&conn) {
+            return Ok(());
+        }
+        let unlisted = g.unlisted_conns.contains_key(&conn);
+        if let Some(key) = key
+            && let Some(l) = g.live.get_mut(key)
+            && l.unlisted != unlisted
+        {
+            l.unlisted = unlisted;
+            g.store.set_unlisted(key, unlisted)?;
+            self.presence_changed();
+        }
+        Ok(())
+    }
+
+    /// As [`Self::mark_found`], for what `Attach` found: its agent's only busy session, as the client named none, so it
+    /// may be another server's. One of another agent process than a `mcp --no-register` server serves stays listed, and
+    /// one a connected `mcp --no-register` server holds (its own, or its agent's process's) stays unlisted.
+    pub(super) fn mark_attached(&self, conn: u64, key: Option<&str>) -> Result<()> {
+        let g = self.inner.lock().unwrap();
+        let held = |l: &Live| {
+            l.conn.is_some_and(|c| g.unlisted_conns.contains_key(&c))
+                || l.reg.pid.is_some_and(|p| g.unlisted_conns.values().any(|served| *served == Some(p)))
+        };
+        let others = key.and_then(|key| g.live.get(key)).is_some_and(|l| match g.unlisted_conns.get(&conn) {
+            Some(served) => served.zip(l.reg.pid).is_some_and(|(ours, its)| ours != its),
+            None => held(l),
+        });
+        drop(g);
+        if others { Ok(()) } else { self.mark_found(conn, key) }
+    }
+
     pub(super) fn drop_conn(&self, conn: u64) {
         let now = util::now_ms();
         let mut g = self.inner.lock().unwrap();
         g.conns.remove(&conn);
+        g.unlisted_conns.remove(&conn);
         if g.antigravity_conn == Some(conn) {
             g.antigravity_conn = None;
         }
@@ -984,6 +1079,68 @@ mod tests {
     use super::*;
 
     const DAY: i64 = 24 * 3_600_000;
+
+    #[tokio::test]
+    async fn zcode_mail_is_injected_at_most_twice_and_remains_recoverable() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let call = || HookCall { agent: "zcode".into(), ..gemini("bounded", "tool") };
+        let address = d.hook_with_limit(call(), 4096).await.unwrap().address.unwrap();
+        let name = address.split_once('/').unwrap().1;
+        mail(&d, "bounded-mail", name);
+        assert_eq!(d.hook_with_limit(call(), 4096).await.unwrap().ids, ["bounded-mail"]);
+        assert!(d.hook_with_limit(call(), 4096).await.unwrap().ids.is_empty());
+        for attempt in 1..5 {
+            d.inner
+                .lock()
+                .unwrap()
+                .in_flight
+                .insert("bounded-mail".into(), Instant::now() - std::time::Duration::from_secs(91));
+            let injected = d.hook_with_limit(call(), 4096).await.unwrap();
+            assert_eq!(injected.ids.len(), usize::from(attempt == 1));
+            assert_eq!(d.inner.lock().unwrap().store.unread_count(&address).unwrap(), 1);
+        }
+        assert_eq!(d.inbox("zcode:bounded".into(), 0, false).await.unwrap().messages.len(), 1);
+        assert!(d.hook_with_limit(call(), 4096).await.unwrap().text.is_none());
+    }
+
+    #[tokio::test]
+    async fn oversized_zcode_mail_holds_later_messages_for_the_explicit_inbox() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let call = || HookCall { agent: "zcode".into(), ..gemini("large", "tool") };
+        let address = d.hook_with_limit(call(), 256).await.unwrap().address.unwrap();
+        let mut large = Message {
+            id: "large".into(),
+            from: "sven/web-codex".into(),
+            to: address.clone(),
+            body: "large body ".repeat(1000),
+            from_agent: None,
+            from_repo: None,
+            via: None,
+            reply_to: None,
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: vec![],
+        };
+        let mut fyi = Message { id: "fyi".into(), wake: false, ..large.clone() };
+        d.inner.lock().unwrap().store.insert(&mut fyi, false).unwrap();
+        d.inner.lock().unwrap().store.insert(&mut large, false).unwrap();
+        mail(&d, "later", address.split_once('/').unwrap().1);
+        // The full body exceeds the configured cap, which still fits the recovery notice.
+        for n in 0..4 {
+            d.inner.lock().unwrap().in_flight.clear();
+            let r = d.hook_with_limit(call(), 256).await.unwrap();
+            if n < 2 {
+                assert_eq!(r.ids, ["large"]);
+                assert!(r.text.unwrap().contains("check_inbox"));
+            } else {
+                assert!(r.ids.is_empty());
+            }
+        }
+        let inbox = d.inbox("zcode:large".into(), 0, false).await.unwrap();
+        assert_eq!(inbox.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["fyi", "large", "later"]);
+    }
 
     fn claude(id: &str) -> SessionReg {
         SessionReg {
@@ -1223,7 +1380,7 @@ mod tests {
         let dir = d.who(None, None, true).await.unwrap();
         let presence = serde_json::to_string(&d.presence().await).unwrap();
         let stored = format!("{:?}", d.inner.lock().unwrap().store.session_by_name("api-claude").unwrap());
-        let agent = crate::render::directory_for_agent(&dir);
+        let agent = crate::render::directory_for_agent(&dir, false);
         for out in [&serde_json::to_string(&dir).unwrap(), &agent, &presence, &stored] {
             assert!(!out.contains("rn1-") && !out.contains(&l.ticket) && !out.contains(&secret), "{out}");
         }
@@ -2034,6 +2191,80 @@ mod tests {
         assert_eq!(d.inner.lock().unwrap().store.unread_count(&d.addr("api-claude")).unwrap(), 0);
     }
 
+    #[tokio::test]
+    async fn bobs_machine_hears_what_alex_made_of_his_held_mail() {
+        let (d, bob) = with_bob(memory_store(), true);
+        let d = Arc::new(d);
+        join(&d, claude("a"));
+        let (keep, drop) = (from_bob(&d, "api-claude"), from_bob(&d, "api-claude"));
+        for m in [&keep, &drop] {
+            assert_eq!(d.receive(bob.public(), m.clone()).unwrap().0, "held");
+        }
+        d.settle(std::slice::from_ref(&keep.id), true).unwrap();
+        d.settle(std::slice::from_ref(&drop.id), false).unwrap();
+        let told = d.told.lock().unwrap().clone();
+        // Kept for Bob's machine, and sent again on each new link to it: nothing says one arrived.
+        let kept: Vec<String> = d
+            .answers_for(&bob.public())
+            .into_iter()
+            .map(|w| match w {
+                crate::net::Wire::Ack { id, state, .. } => format!("{id} {state}"),
+                _ => panic!("not an ack"),
+            })
+            .collect();
+        assert_eq!(kept, [format!("{} released", keep.id), format!("{} turned_down", drop.id)]);
+        assert_eq!(d.answers_for(&bob.public()).len(), 2);
+        let bob = bob.public().to_string();
+        assert_eq!(told, [(bob.clone(), keep.id, "released".to_string()), (bob, drop.id, "turned_down".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_held_messages_receipt_moves_on_only_when_its_recipients_machine_says_so() {
+        let (d, bob) = with_bob(memory_store(), false);
+        let mallory = iroh::SecretKey::generate().public();
+        let sent = |d: &Daemon, to: &str| {
+            let m = Message { from: d.addr("api"), to: to.into(), sent_at: util::now_ms(), ..from_bob(d, "api") };
+            d.inner.lock().unwrap().store.record_sent("codex:1", &m, to, "held").unwrap();
+            m.id
+        };
+        let stage = |d: &Daemon, id: &str| {
+            d.inner.lock().unwrap().store.delivery_status("codex:1", &[id.to_string()]).unwrap()[0]["stage"].clone()
+        };
+        // Bob's machine holds a message for him: its receipt says held, not accepted.
+        let waiting =
+            Message { from: d.addr("api"), to: "bob/web".into(), sent_at: util::now_ms(), ..from_bob(&d, "api") };
+        d.inner.lock().unwrap().store.record_sent("codex:1", &waiting, "bob/web", "queued").unwrap();
+        d.inner.lock().unwrap().store.outbox_add(&bob.public().to_string(), &waiting, Some("codex:1")).unwrap();
+        d.acked(&bob.public(), &waiting.id, "held", "held until bob approves it", None, true);
+        assert_eq!(stage(&d, &waiting.id), "held");
+        let (kept, dropped, elsewhere) = (sent(&d, "bob/web"), sent(&d, "bob/web"), sent(&d, "carol/web"));
+        // Not from a machine of the team, nor from Bob's for Carol's message, nor an answer from before this.
+        d.acked(&mallory, &kept, "released", "", None, false);
+        d.acked(&bob.public(), &elsewhere, "released", "", None, false);
+        d.acked(&bob.public(), &dropped, "queued", "", None, false);
+        assert_eq!([stage(&d, &kept), stage(&d, &elsewhere), stage(&d, &dropped)], ["held", "held", "held"]);
+        d.acked(&bob.public(), &kept, "released", "", None, false);
+        d.acked(&bob.public(), &dropped, "turned_down", "", None, false);
+        assert_eq!([stage(&d, &kept), stage(&d, &dropped)], ["accepted", "rejected"]);
+        // `held` only from the machine a message went to, as it leaves the outbox: not from another member's machine,
+        // nor from Bob's once it is out.
+        let carol = iroh::SecretKey::generate();
+        let mut team = d.team_state().unwrap();
+        team.put_member(&d.key, carol.public(), "carol", "mini", true);
+        d.inner.lock().unwrap().team = Some(team);
+        let taken =
+            Message { from: d.addr("api"), to: "bob/web".into(), sent_at: util::now_ms(), ..from_bob(&d, "api") };
+        d.inner.lock().unwrap().store.record_sent("codex:1", &taken, "bob/web", "queued").unwrap();
+        d.inner.lock().unwrap().store.outbox_add(&bob.public().to_string(), &taken, Some("codex:1")).unwrap();
+        d.acked(&carol.public(), &taken.id, "held", "", None, true);
+        d.acked(&bob.public(), &taken.id, "queued", "", None, true);
+        assert_eq!(stage(&d, &taken.id), "accepted");
+        d.acked(&carol.public(), &taken.id, "held", "", None, true);
+        d.acked(&bob.public(), &taken.id, "held", "", None, true);
+        d.acked(&carol.public(), &kept, "held", "", None, true);
+        assert_eq!([stage(&d, &taken.id), stage(&d, &kept)], ["accepted", "accepted"]);
+    }
+
     /// Alex's daemon, with Bob's machine in the team and mail from teammates held when `hold`.
     fn with_bob(store: crate::store::Store, hold: bool) -> (Daemon, iroh::SecretKey) {
         let inbound = if hold {
@@ -2246,7 +2477,7 @@ mod tests {
         // Bob has sent all the files this machine takes from him in an hour.
         let hour = crate::files::QUOTA_SENDER_HOUR;
         d.inner.lock().unwrap().quota.admit("bob", 0, hour, 0, 0, std::time::Instant::now()).unwrap();
-        let file = crate::proto::Attachment { name: "log.txt".into(), content: "x".into(), path: None };
+        let file = crate::proto::Attachment { name: "log.txt".into(), content: "x".into(), image: false, path: None };
         let msg = Message { files: vec![file], ..from_bob(&d, "api-claude") };
         let (state, note, to) = d.receive_readdressed(bob.public(), msg).unwrap();
         // Tried again later, when the name may be another chat's: Bob's receipt keeps the name it was sent to.

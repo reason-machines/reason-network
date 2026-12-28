@@ -7,12 +7,14 @@ mod codex;
 mod config;
 mod daemon;
 mod debuglog;
+mod desktop;
 mod doing;
 mod files;
 mod git;
 mod hook;
 mod invite;
 mod ipc;
+mod listen;
 mod mcp;
 mod migrate;
 mod net;
@@ -20,6 +22,7 @@ mod paths;
 mod proof;
 mod proto;
 mod relays;
+mod release;
 mod render;
 mod setup;
 mod store;
@@ -149,7 +152,7 @@ enum Cmd {
     Who {
         /// Only sessions matching this text
         filter: Option<String>,
-        /// Include sessions that went offline in the last day, and offline machines
+        /// Include sessions that went offline in the last day, and offline machines; long-idle sessions get a row each
         #[arg(long)]
         all: bool,
         #[arg(long)]
@@ -229,7 +232,7 @@ enum Cmd {
     /// Join a team with a team link (or an invite code)
     Join {
         invite: Option<String>,
-        /// Your name in the team (default: $USER)
+        /// Your name in the team (default: the one an `invite --me` code is for, else $USER)
         #[arg(long = "as")]
         person: Option<String>,
         #[arg(long)]
@@ -296,6 +299,14 @@ enum Cmd {
     Doctor,
     /// Update to the latest release (with the Reason CLI, `reason update` does it)
     Upgrade,
+    /// Re-apply agent wiring after the daemon installs this release: that of these agents
+    #[command(hide = true)]
+    RefreshWiring {
+        /// Print the agents whose wiring is exactly what this build writes, and change nothing
+        #[arg(long)]
+        unchanged: bool,
+        agents: Vec<String>,
+    },
     /// Called by agents' hooks
     #[command(hide = true)]
     Hook {
@@ -307,6 +318,13 @@ enum Cmd {
         state: Option<String>,
         #[arg(long)]
         doing: Option<String>,
+        /// State directory for a ZCode process hook (which has no environment-variable config field).
+        #[arg(long)]
+        network_home: Option<std::path::PathBuf>,
+        /// Does nothing: setup writes it into a ZCode hook that has no `--network-home`, so an engine from before ZCode
+        /// hooks rejects the hook instead of running it.
+        #[arg(long)]
+        v2: bool,
     },
     /// Run the daemon in the foreground (normally started on demand or by the service)
     Daemon {
@@ -317,19 +335,38 @@ enum Cmd {
     /// Restart the daemon
     Stop,
     /// Wait for the next message to a named session, print it, and exit (for agents without Reason Network's tools, e.g.
-    /// cloud agents: run it again after replying)
+    /// cloud agents: run it again after replying). With --exec, keep listening and run a command per message.
     Listen {
         /// The session's name; reachable as <you>/<name>
         #[arg(long = "as", default_value = "agent")]
         name: String,
-        /// Give up after this many seconds (at most 600)
+        /// Give up after this many seconds (at most 600). With --exec: wait per poll, and poll again if empty (0 drains
+        /// waiting mail and exits)
         #[arg(long, default_value_t = 600)]
         wait: u64,
+        /// Keep listening, running a shell command per message with framed text on stdin; failures stay unread
+        #[arg(long)]
+        exec: Option<String>,
+        /// Command timeout in seconds; commands run one at a time, and a timeout leaves mail unread
+        #[arg(long, default_value_t = 60, requires = "exec", value_parser = clap::value_parser!(u64).range(1..))]
+        exec_timeout: u64,
     },
     /// Run the MCP server on stdio (what agents launch)
-    Mcp,
+    Mcp {
+        /// Keep this agent's session out of the team's directory (also REASON_NETWORK_NO_REGISTER=1), e.g. for
+        /// scheduled tasks: it still sends, and replies to what it sent still reach it
+        #[arg(long)]
+        no_register: bool,
+    },
     /// Local JSON-lines transport for native agent adapters
     Bridge,
+    /// Open a window with the team, its machines and their sessions
+    #[cfg(windows)]
+    Desktop {
+        /// Be the window, instead of starting it on its own
+        #[arg(long, hide = true)]
+        window: bool,
+    },
     /// Run the App-managed Antigravity delivery sidecar
     #[command(hide = true)]
     AntigravitySidecar,
@@ -341,11 +378,25 @@ enum Cmd {
 fn main() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
-    daemon::runtime::build(matches!(cmd, Some(Cmd::Daemon { .. }))).block_on(command(cmd))
+    // What it exits with if its runtime dies.
+    let code = match cmd {
+        Some(Cmd::Daemon { .. }) => daemon::runtime::DIED,
+        // A hook never fails its agent.
+        Some(Cmd::Hook { .. }) => 0,
+        _ => 1,
+    };
+    daemon::runtime::build(code).block_on(command(cmd))
 }
 
 async fn command(cmd: Option<Cmd>) -> Result<()> {
-    if !matches!(cmd, Some(Cmd::Doctor)) {
+    if let Some(Cmd::Hook { agent, event, network_home: Some(home), .. }) = &cmd
+        && agent == "zcode"
+    {
+        // Resolve the explicit hook state before touching the default profile's migration paths.
+        hook::zcode::at_home(event, home.clone()).await;
+        std::process::exit(0)
+    }
+    if !matches!(cmd, Some(Cmd::Doctor | Cmd::RefreshWiring { .. })) {
         paths::migrate();
     }
     match cmd {
@@ -354,9 +405,15 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
             debuglog::flush();
             r
         }
-        Some(Cmd::Mcp) => mcp::run().await,
+        Some(Cmd::RefreshWiring { unchanged: true, .. }) => setup::print_unchanged(),
+        Some(Cmd::RefreshWiring { agents, .. }) => setup::refresh_wiring(&agents).await,
+        Some(Cmd::Mcp { no_register }) => mcp::run(no_register || paths::env_var_os("NO_REGISTER").is_some()).await,
         Some(Cmd::AntigravitySidecar) => antigravity::run().await,
         Some(Cmd::Bridge) => bridge::run().await,
+        #[cfg(windows)]
+        Some(Cmd::Desktop { window: true }) => desktop::run(),
+        #[cfg(windows)]
+        Some(Cmd::Desktop { window: false }) => desktop::start(),
         // Blocks this (the main) thread with AppKit's event loop; its daemon calls run on the runtime's workers.
         Some(Cmd::Tray) => tray::run(),
         Some(Cmd::Endpoint) => {
@@ -364,7 +421,7 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
             println!("{}", daemon::load_key()?.public());
             Ok(())
         }
-        Some(Cmd::Hook { agent, event, session, state, doing }) => {
+        Some(Cmd::Hook { agent, event, session, state, doing, .. }) => {
             hook::run(&agent, &event, session, state, doing).await;
             // Don't wait on anything left behind (a stuck stdin read): the agent is waiting on us.
             std::process::exit(0)
@@ -401,11 +458,16 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
 /// A session driven from the command line (`reason network listen --as <id>`, or `terminal` for plain-terminal sends): kept
 /// alive like a hook-known session, so it stays reachable between commands.
 async fn cli_session(link: &std::sync::Arc<Link>, id: &str, event: &str) -> Result<HookReply> {
+    link.call(cli_hook(id, event)?).await
+}
+
+/// The hook call that introduces `<you>/<id>` to the daemon, as `event`.
+fn cli_hook(id: &str, event: &str) -> Result<Request> {
     let mut cwd = agent::cwd();
     if id == "terminal" {
         cwd = terminal_cwd(cwd, here_off(), agent_shell())?;
     }
-    let req = Request::Hook(HookCall {
+    Ok(Request::Hook(HookCall {
         through_reason: Some(false),
         agent: "cli".into(),
         event: event.into(),
@@ -419,8 +481,7 @@ async fn cli_session(link: &std::sync::Arc<Link>, id: &str, event: &str) -> Resu
         dirs: Vec::new(),
         keep: true,
         codex_home: None,
-    });
-    link.call(req).await
+    }))
 }
 
 /// The folder `<you>/terminal` goes by. Folders that are off are about agent sessions, not the person at the terminal:
@@ -459,11 +520,12 @@ async fn cli(cmd: Cmd) -> Result<()> {
     let link = Link::new(None);
     match cmd {
         Cmd::Who { filter, all, json } => {
+            let fold = render::folds(filter.as_deref(), all);
             let d: Directory = link.call(Request::Who { me: current_session(), filter, all }).await?;
             if json {
                 println!("{}", shown(&serde_json::to_string_pretty(&d)?));
             } else {
-                print!("{}", shown(&render::directory(&d, false, render::Paint::terminal())));
+                print!("{}", shown(&render::directory(&d, false, fold, render::Paint::terminal())));
             }
         }
         Cmd::Send { to, message, reply_to, fyi, notify, from, files, purpose } => {
@@ -529,6 +591,10 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 }
             };
             print!("{}", shown(&render::send_result(&r)));
+            // Queued mail is accepted. A mixed receipt may also have delivered mail, so don't signal a total failure.
+            if !r.recipients.is_empty() && r.recipients.iter().all(|rc| rc.state == "refused") {
+                bail!("message refused");
+            }
         }
         Cmd::Status { doing, name } => {
             let Some(key) = current_session() else {
@@ -588,8 +654,14 @@ async fn cli(cmd: Cmd) -> Result<()> {
         }
         Cmd::Join { invite, person, no_setup, proof, json } => {
             let Some(invite) = invite else { bail!("give the invite code: `{CLI} join <code>`") };
-            let req = Request::Join { ticket: invite, person: default_person(person), proof };
-            let t: TeamInfo = link.call(req).await?;
+            let named = person.is_some() || proof.is_some();
+            let req = |person| Request::Join { ticket: invite.clone(), person, proof: proof.clone() };
+            let mut joined = link.call::<TeamInfo>(req(default_person(person))).await;
+            // Nobody gave a name, and the invite is for one person's own machines: it says whose.
+            if !named && let Some(p) = joined.as_ref().err().and_then(|e| invited_person(&e.to_string())) {
+                joined = link.call(req(p)).await;
+            }
+            let t = joined?;
             wait_exit(daemon_pid()).await;
             let agents = if no_setup || !json { None } else { Some(setup::quietly().await?) };
             if !json {
@@ -648,12 +720,21 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 );
             }
         }
-        Cmd::Listen { name, wait } => {
+        Cmd::Listen { name, wait, exec, exec_timeout } => {
             // The daemon waits no longer than this, so say how long it really was.
             let wait = wait.min(daemon::MAX_WAIT);
             let id = util::slug(&name);
             if id.is_empty() {
                 bail!("a session name needs letters or digits");
+            }
+            if let Some(command) = exec {
+                if command.trim().is_empty() {
+                    bail!("--exec needs a command");
+                }
+                return tokio::select! {
+                    result = listen::listen(&link, &id, wait, &command, std::time::Duration::from_secs(exec_timeout)) => result,
+                    result = tokio::signal::ctrl_c() => { result?; Ok(()) }
+                };
             }
             let address = cli_session(&link, &id, "stop").await?.address.unwrap_or_default();
             let key = format!("cli:{id}");
@@ -749,7 +830,8 @@ async fn cli(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Daemon { .. }
-        | Cmd::Mcp
+        | Cmd::RefreshWiring { .. }
+        | Cmd::Mcp { .. }
         | Cmd::Bridge
         | Cmd::AntigravitySidecar
         | Cmd::Hook { .. }
@@ -757,6 +839,8 @@ async fn cli(cmd: Cmd) -> Result<()> {
         | Cmd::Endpoint => {
             unreachable!("handled in main")
         }
+        #[cfg(windows)]
+        Cmd::Desktop { .. } => unreachable!("handled in main"),
     }
     Ok(())
 }
@@ -1006,19 +1090,26 @@ Add-Type -TypeDefinition $env:RN_TEST_SOURCE -OutputAssembly $env:RN_TEST_BUILD 
         let archive = std::fs::read(&archive).unwrap();
         let sum = data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, &archive).as_ref());
 
-        // Each case: whether the checksum is right, the release's version, the version the update says is running
-        // (None: `upgrade` by hand), and whether it is installed.
-        for (name, right_sum, version, running, installs) in [
-            ("right", true, "1.0.1", None, true),
-            ("wrong", false, "1.0.1", None, false),
-            ("later", true, "1.0.1", Some("1.0.0"), true),
-            ("same", true, "1.0.1", Some("1.0.1"), false),
+        // Each case: whether the checksum file next to the archive is right, whether the update has the release's signed
+        // checksums (`REASON_NETWORK_SHA256SUMS`: None without them, else whether they are right: they count, and the
+        // file doesn't), the release's version, the version the update says is running (None: `upgrade` by hand), and
+        // whether it is installed.
+        for (name, right_sum, signed, version, running, installs) in [
+            ("right", true, None, "1.0.1", None, true),
+            ("wrong", false, None, "1.0.1", None, false),
+            ("later", true, None, "1.0.1", Some("1.0.0"), true),
+            ("same", true, None, "1.0.1", Some("1.0.1"), false),
             // By number, not by letter.
-            ("older", true, "1.0.9", Some("1.0.10"), false),
+            ("older", true, None, "1.0.9", Some("1.0.10"), false),
             // By the numbers alone: what follows them makes a version neither later nor earlier.
-            ("later-rc", true, "1.0.2-rc1", Some("1.0.1"), true),
-            ("same-rc", true, "1.0.1-rc1", Some("1.0.1"), false),
+            ("later-rc", true, None, "1.0.2-rc1", Some("1.0.1"), true),
+            ("same-rc", true, None, "1.0.1-rc1", Some("1.0.1"), false),
+            ("signed", true, Some(true), "1.0.1", Some("1.0.0"), true),
+            ("signed-file-wrong", false, Some(true), "1.0.1", Some("1.0.0"), true),
+            ("signed-wrong", true, Some(false), "1.0.1", Some("1.0.0"), false),
         ] {
+            let right_sum_counts = signed.unwrap_or(right_sum);
+            let real_sum = sum.clone();
             let sum = if right_sum { sum.clone() } else { "0".repeat(64) };
             // The release's download address: the archive and its checksum, to whatever asks, one at a time.
             let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1058,9 +1149,15 @@ Add-Type -TypeDefinition $env:RN_TEST_SOURCE -OutputAssembly $env:RN_TEST_BUILD 
                 .env("TMP", &temp)
                 .env_remove("REASON_NETWORK_VERSION")
                 .env_remove("REASON_NETWORK_NEWER_THAN")
+                .env_remove("REASON_NETWORK_SHA256SUMS")
                 .stdin(std::process::Stdio::null());
             if let Some(running) = running {
                 cmd.env("REASON_NETWORK_NEWER_THAN", running);
+            }
+            if let Some(right) = signed {
+                let arch = if std::env::consts::ARCH == "aarch64" { "aarch64" } else { "x86_64" };
+                let sum = if right { real_sum } else { "1".repeat(64) };
+                cmd.env("REASON_NETWORK_SHA256SUMS", format!("{sum}  reason-network-{arch}-pc-windows-msvc.zip\n"));
             }
             // On its own thread, so that an install that never ends fails the test.
             let (done, ended) = std::sync::mpsc::channel();
@@ -1076,7 +1173,7 @@ Add-Type -TypeDefinition $env:RN_TEST_SOURCE -OutputAssembly $env:RN_TEST_BUILD 
                 let left = Command::new(&exe).env("RN_TEST_VERSION", version).output().unwrap();
                 assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), format!("reason-network {version}"), "{name}");
                 assert!(ran.exists(), "{name}: the installer asks the build for its version");
-            } else if right_sum {
+            } else if right_sum_counts {
                 // It is run to ask its version, and not installed.
                 let running = running.unwrap_or_default();
                 assert!(!out.status.success(), "{name}");
@@ -1100,6 +1197,15 @@ Add-Type -TypeDefinition $env:RN_TEST_SOURCE -OutputAssembly $env:RN_TEST_BUILD 
         // own path may take 260 of them.
         let line = 260 + powershell_args().iter().map(|a| a.len() + 1).sum::<usize>();
         assert!(line < 32_767, "install.ps1 makes a command line of {line} characters");
+    }
+
+    #[test]
+    fn listen_exec_options() {
+        assert!(Cli::try_parse_from(["reason-network", "listen"]).is_ok());
+        assert!(Cli::try_parse_from(["reason-network", "listen", "--exec-timeout", "1"]).is_err());
+        let cli = Cli::try_parse_from(["reason-network", "listen", "--exec", "cat"]).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::Listen { exec: Some(_), exec_timeout: 60, wait: 600, .. })));
+        assert!(Cli::try_parse_from(["reason-network", "listen", "--exec", "cat", "--exec-timeout", "0"]).is_err());
     }
 
     #[test]
