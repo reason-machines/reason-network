@@ -854,7 +854,8 @@ if sys.platform == "darwin":  # only its window has a reply box
     out = cli("alex", "listen", "--as", "terminal", "--wait", "10")
     check("…and a reply written in the window goes to the sender", "alice replied" in out and "No, that won't work" in out, out)
     time.sleep(1)  # it is told once the sender's machine has answered
-    out = codex.tool("check_inbox", {}, meta)
+    # (In its inbox, or by `codex queue` when it takes that.)
+    out = codex.tool("check_inbox", {}, meta) + (open(QUEUE_LOG).read() if os.path.exists(QUEUE_LOG) else "")
     check("…and to the session the message was for", "alice replied in a pop-up to message" in out and "No, that won't work" in out, out)
     check("…with how much of it the window showed", "only the first 20 of its 42 characters" in out, out)
     check("…and isn't shown back to the person who wrote it", "replied in their pop-up" not in shown("alice"), shown("alice"))
