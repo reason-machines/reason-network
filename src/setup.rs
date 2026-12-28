@@ -1611,14 +1611,8 @@ fn wired_for_refresh(a: &Agent, exe: &Path) -> bool {
         std::fs::read_to_string(path).is_ok_and(|text| {
             toml::from_str::<toml::Value>(&text).is_ok_and(|v| {
                 v.get("mcp_servers").and_then(|v| v.get(AGENT_NAME)).is_some_and(|server| {
-                    let same_home = match server.get("env").and_then(|env| env.get("REASON_NETWORK_HOME")) {
-                        Some(home) => home.as_str().is_some_and(|home| {
-                            paths::env_var_os("HOME").as_deref() == Some(std::ffi::OsStr::new(home))
-                        }),
-                        // Setup writes the key whenever an override is set, under either name.
-                        None => paths::env_var_os("HOME").is_none(),
-                    };
-                    same_home
+                    let home = server.get("env").and_then(|env| env.get("REASON_NETWORK_HOME"));
+                    same_home(home.map(|home| home.as_str()))
                         && server.get("enabled").and_then(|v| v.as_bool()) != Some(false)
                         && server.get("command").and_then(|v| v.as_str()).is_some_and(|command| same_path(command, exe))
                 })
@@ -1644,8 +1638,19 @@ fn wired_for_refresh(a: &Agent, exe: &Path) -> bool {
                 && read_json(&dir.join("opencode.json")).is_ok_and(|v| v["mcp"][AGENT_NAME]["enabled"] != false)
         }
         "pi" => plugin(pi_home().join(format!("extensions/{AGENT_NAME}.ts"))),
+        "zcode" => zcode::same_state_folder() && (a.wired)(exe),
         "hermes" => hermes::owns_plugin(),
         _ => (a.wired)(exe),
+    }
+}
+
+/// Whether an entry with this `REASON_NETWORK_HOME` (`Some(None)`: not text) is for the state folder we run with.
+fn same_home(entry: Option<Option<&str>>) -> bool {
+    let ours = paths::env_var_os("HOME");
+    match entry {
+        Some(home) => home.is_some_and(|home| ours.as_deref() == Some(std::ffi::OsStr::new(home))),
+        // Setup writes the key whenever an override is set, under either name.
+        None => ours.is_none(),
     }
 }
 

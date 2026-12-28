@@ -163,8 +163,14 @@ fn hooks_wired(home: &Path, exe: &Path) -> bool {
     })
 }
 
-/// Whether ours is in the file ZCode reads: its own while that has any server, else the `.agents` one.
-fn wired_in(home: &Path, exe: &Path) -> bool {
+/// Whether our entry is for the state folder we run with. Builds from before ZCode's hooks wrote none, whatever they ran
+/// with: those entries follow ZCode's environment, so an update by an engine with a folder of its own must leave them.
+pub(super) fn same_state_folder() -> bool {
+    entry(&home()).is_some_and(|server| same_home(server["env"].get("REASON_NETWORK_HOME").map(Value::as_str)))
+}
+
+/// Ours, from the file ZCode reads: its own while that has any server, else the `.agents` one.
+fn entry(home: &Path) -> Option<Value> {
     let read = |(path, native): (PathBuf, bool)| -> Result<Map<String, Value>> {
         Ok(servers(&mut read_json(&path)?, native)?.clone())
     };
@@ -173,7 +179,11 @@ fn wired_in(home: &Path, exe: &Path) -> bool {
         Ok(s) if s.is_empty() => read(fallback),
         s => s,
     };
-    servers.is_ok_and(|s| s.get(AGENT_NAME).is_some_and(|server| mcp_command_is(server, exe)))
+    servers.ok()?.remove(AGENT_NAME)
+}
+
+fn wired_in(home: &Path, exe: &Path) -> bool {
+    entry(home).is_some_and(|server| mcp_command_is(&server, exe))
 }
 
 pub(super) fn apply(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
