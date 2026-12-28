@@ -38,7 +38,7 @@ const FOLD_IDLE_MS: i64 = 2 * 3_600_000;
 /// So is one up for longer than this that never said whether it is busy: a chat that finished before the daemon last
 /// restarted comes back that way, and has no next turn to say so.
 const FOLD_LIVE_MS: i64 = 24 * 3_600_000;
-/// The most idle sessions of one computer that get a row, the latest ones: a person can have 100 idle Reason sessions.
+/// The most idle sessions of one computer that get a row, the latest ones: a person can have many idle Reason sessions.
 const IDLE_ROWS: usize = 10;
 /// The most sessions a fold line names, the latest ones; the rest it counts.
 const FOLD_NAMES: usize = 20;
@@ -53,7 +53,7 @@ pub fn folds(filter: Option<&str>, all: bool) -> bool {
 /// be messaged and have been idle, or up without a word on what they do, for long. Never the caller's own, one with
 /// unread mail, or a busy or offline one. Beyond its computer's `IDLE_ROWS` latest, an idle one is left out however
 /// short it has been idle, with unread mail too: an older engine's message to everyone waits in each idle Reason one.
-fn folded(d: &Directory, now: i64) -> Vec<bool> {
+pub fn folded(d: &Directory, now: i64) -> Vec<bool> {
     let long_idle = |s: &SessionInfo| {
         let limit = match s.status.as_str() {
             "idle" => FOLD_IDLE_MS,

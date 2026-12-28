@@ -4,9 +4,10 @@
 //! Where that CLI's relay runs (below), it reads the list instead and prints it here: starting the CLI for each is
 //! thousands of starts a day.
 //! A Reason session finishes after each reply and goes on with the next message, so one that finished is idle, not
-//! gone. The relay lists the newest sessions this person started, and those stay listed until they are archived or no
-//! longer among them. The CLI's own list also holds sessions that others started and this person can open, so only the
-//! working ones are taken from it: an idle one would stay listed under everyone who can open it.
+//! gone. The relay lists the newest sessions this person started: those at work are all listed, and the `IDLE` that
+//! replied last stay listed between replies, until they are archived. The CLI's own list also holds sessions that
+//! others started and this person can open, so only the working ones are taken from it: an idle one would stay listed
+//! under everyone who can open it.
 //!
 //! Where the Reason CLI manages this engine, the daemon also keeps the CLI's `reason network __relay` running: it
 //! carries the workspace's cloud agents' calls (Reason's hosted tools) onto the network, for as long as the daemon runs.
@@ -27,9 +28,9 @@ const EVERY: Duration = Duration::from_secs(15);
 /// The relay lists the sessions as often. Not heard for this long (an older CLI, a relay that stopped or hangs), the
 /// daemon lists them itself.
 const RELAY_QUIET: Duration = Duration::from_secs(50);
-/// The most sessions listed here, the newest: as many as the relay reads, however many a later one prints. Presence takes
-/// 200 of a computer, its other agents included.
-const LISTED: usize = 100;
+/// The most idle sessions listed here, those that replied last. Each is some 420 bytes of the presence that goes whole to
+/// every connected teammate at least once a minute, and a person can have hundreds.
+const IDLE: usize = 20;
 /// Mail that waits starts an idle session only while it is this new. Older mail, such as replies from before finished
 /// sessions were listed, goes in when the session next works.
 const START_MS: i64 = 24 * 3_600_000;
@@ -173,19 +174,24 @@ impl Daemon {
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
         }
+        // The relay may have spoken meanwhile, as at a start: its list has the idle ones, which this one would drop.
+        if self.relay_lists() {
+            return Ok(());
+        }
         self.take_list(&serde_json::from_slice(&out.stdout)?, false)
     }
 
-    /// Makes the sessions of `list` the ones listed here, and sends them the mail that waits. With `idle`, those between
-    /// replies too: only for a list of the sessions this person started. The newest come first, and only `LISTED` count.
+    /// Makes the sessions of `list` the ones listed here, and sends them the mail that waits. With `idle`, the `IDLE`
+    /// that replied last too: only for a list of the sessions this person started.
     fn take_list(self: &Arc<Self>, list: &Value, idle: bool) -> Result<()> {
-        let live: Vec<&Value> = list["items"]
-            .as_array()
-            .map(|a| {
-                let listed = |s: &&Value| s["is_archived"] != true && (idle || s["finished_at"].is_null());
-                a.iter().filter(listed).take(LISTED).collect()
-            })
-            .unwrap_or_default();
+        let items = list["items"].as_array().map_or(&[][..], Vec::as_slice);
+        let (mut live, mut replied): (Vec<&Value>, Vec<&Value>) =
+            items.iter().filter(|s| s["is_archived"] != true).partition(|s| s["finished_at"].is_null());
+        if idle {
+            // By their last reply, not their start: one started long ago stays listed when it finishes a reply.
+            replied.sort_by_key(|s| std::cmp::Reverse(s["finished_at"].as_str().and_then(util::from_utc)));
+            live.extend(replied.into_iter().take(IDLE));
+        }
 
         let now = util::now_ms();
         let mut seen = HashSet::new();
@@ -463,15 +469,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn however_many_the_relay_prints_the_newest_hundred_are_listed() {
+    async fn all_at_work_are_listed_and_of_the_idle_ones_the_twenty_that_replied_last() {
         let d = reason_daemon();
-        let item = |i: usize| serde_json::json!({"session_id": format!("r-{i}"), "status": "exit", "finished_at": DONE, "is_archived": i == 0});
-        relay_lists(&d, (0..150).map(item).collect());
+        // Newest first, as the relay prints them; the later in the list, the later its last reply. Every third works.
+        let item = |i: usize| {
+            let finished = (!i.is_multiple_of(3)).then(|| format!("2026-12-27T22:{i:02}:00.000Z"));
+            let status = if finished.is_some() { "exit" } else { "running" };
+            serde_json::json!({"session_id": format!("r-{i}"), "status": status, "finished_at": finished,
+                "is_archived": i == 59})
+        };
+        relay_lists(&d, (0..60).map(item).collect());
         let g = d.inner.lock().unwrap();
-        assert_eq!(g.live.len(), LISTED);
+        let has = |i: usize| g.live.contains_key(&format!("reason:r-{i}"));
+        assert!((0..60).step_by(3).all(has));
         // The archived one takes no place.
-        assert!(!g.live.contains_key("reason:r-0") && g.live.contains_key("reason:r-100"));
-        assert!(!g.live.contains_key("reason:r-101"));
+        let idle: Vec<usize> = (0..60).filter(|i| i % 3 != 0 && has(*i)).collect();
+        let last: Vec<usize> = (0..59).filter(|i| i % 3 != 0).collect();
+        assert_eq!(idle, last[last.len() - IDLE..]);
+    }
+
+    #[tokio::test]
+    async fn the_clis_own_list_is_dropped_when_the_relay_spoke_while_it_was_read() {
+        let d = reason_daemon();
+        let started = std::env::temp_dir().join(format!("reason-network-cli-list-{}", ulid::Ulid::generate()));
+        let list = serde_json::json!({"items": listed("exit", DONE, false)});
+        let stub = Stub::running(
+            "no",
+            format!("touch '{0}'; while [ -e '{0}' ]; do sleep 0.05; done; echo '{list}'", started.display()),
+        );
+        let relay = async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            relay_lists(&d, listed("exit", DONE, false));
+            std::fs::remove_file(&started).unwrap();
+        };
+        let (synced, ()) = tokio::join!(d.sync_from(&stub.bin), relay);
+        synced.unwrap();
+        assert!(d.inner.lock().unwrap().live.contains_key("reason:r-1"));
     }
 
     #[tokio::test]

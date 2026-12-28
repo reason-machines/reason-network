@@ -11,7 +11,7 @@ pub use mac::run;
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use crate::{CLI, client::Link, config::Config, proto::*, util, wizard};
+    use crate::{CLI, client::Link, config::Config, proto::*, render, util, wizard};
     use anyhow::{Result, anyhow};
     use objc2::{MainThreadMarker, rc::autoreleasepool};
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSEventMask, NSImage};
@@ -32,7 +32,18 @@ mod mac {
         key: String,
         team: Option<String>,
         me: String,
-        machines: Vec<(MachineInfo, Vec<SessionInfo>, usize)>,
+        machines: Vec<Machine>,
+    }
+
+    /// One computer in the menu: a line for each session that has a row in `who`, and the rest counted.
+    #[derive(serde::Serialize)]
+    struct Machine {
+        info: MachineInfo,
+        sessions: Vec<SessionInfo>,
+        /// The idle ones `who` folds.
+        folded: usize,
+        /// Those without Reason Network.
+        without: usize,
     }
 
     enum Update {
@@ -122,7 +133,7 @@ mod mac {
                 }
                 if changed {
                     let v = shown.as_deref();
-                    let online = v.is_some_and(|v| v.machines.iter().any(|(m, ..)| m.online && !m.is_me));
+                    let online = v.is_some_and(|v| v.machines.iter().any(|m| m.info.online && !m.info.is_me));
                     let title = flash.map(|(t, _)| t.to_string());
                     set_icon(&tray, online, title.as_deref(), mtm);
                 }
@@ -162,10 +173,10 @@ mod mac {
             }
         }
         items.push(Box::new(sep()));
-        for (m, sessions, without) in &v.machines {
+        for Machine { info: m, sessions, folded, without } in &v.machines {
             let dot = if m.online || m.is_me { "●" } else { "○" };
             let label = format!("{dot} {} · {} · {}", m.person, m.machine, how(m));
-            if sessions.is_empty() && *without == 0 {
+            if sessions.is_empty() && *folded == 0 && *without == 0 {
                 // Enabled (it does nothing): a greyed-out line would read as offline.
                 items.push(Box::new(MenuItem::with_id("none", label, true, None)));
                 continue;
@@ -187,6 +198,9 @@ mod mac {
                     let doing: String = doing.chars().take(70).collect();
                     let _ = sub.append(&info(&format!("    {doing}")));
                 }
+            }
+            if *folded > 0 {
+                let _ = sub.append(&info(&format!("+ {folded} more idle (`{CLI} who --all` lists them)")));
             }
             if *without > 0 {
                 let _ = sub.append(&info(&format!("+ {without} without Reason Network")));
@@ -259,17 +273,22 @@ mod mac {
 
     async fn view(link: &std::sync::Arc<Link>) -> Result<View> {
         let d: Directory = link.call(Request::Who { me: None, filter: None, all: false }).await?;
+        let folds = render::folded(&d, util::now_ms());
         let machines = d
             .machines
             .iter()
             .map(|m| {
                 let mine = |s: &&SessionInfo| s.person == m.person && s.machine == m.machine;
-                let on: Vec<SessionInfo> =
-                    d.sessions.iter().filter(mine).filter(|s| s.tier != Tier::None).cloned().collect();
                 let without = d.sessions.iter().filter(mine).filter(|s| s.tier == Tier::None).count();
-                (m.clone(), on, without)
+                let (idle, rows): (Vec<_>, Vec<_>) = (d.sessions.iter().zip(&folds))
+                    .filter(|(s, _)| mine(s) && s.tier != Tier::None)
+                    .partition(|(_, folded)| **folded);
+                let mut sessions: Vec<SessionInfo> = rows.into_iter().map(|(s, _)| s.clone()).collect();
+                // Who is at work comes first, as in `who`.
+                sessions.sort_by_key(|s| s.status != "busy");
+                Machine { info: m.clone(), sessions, folded: idle.len(), without }
             })
-            .collect();
+            .collect::<Vec<_>>();
         let me = format!("{} on {}", d.person, d.machine);
         let key = serde_json::to_string(&(&d.team, &me, &machines))?;
         Ok(View { key, team: d.team, me, machines })
