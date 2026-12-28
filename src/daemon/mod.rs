@@ -159,6 +159,8 @@ pub struct Daemon {
     capped: std::sync::atomic::AtomicBool,
     /// Until when Reason sessions are listed without `--fields`, which the installed `reason` refused.
     plain_until: Mutex<Option<Instant>>,
+    /// When the CLI's relay last said what it found when it listed the Reason sessions.
+    relay_listed: Mutex<Option<Instant>>,
     /// Agent CLIs a test runs in place of the ones on this machine.
     #[cfg(test)]
     fake_bins: Mutex<HashMap<&'static str, std::path::PathBuf>>,
@@ -386,6 +388,7 @@ impl Daemon {
             asks: Mutex::new(HashMap::new()),
             startup_grace_ends: Instant::now() + sessions::startup_grace(),
             plain_until: Mutex::new(None),
+            relay_listed: Mutex::new(None),
             capped: Default::default(),
             #[cfg(test)]
             fake_bins: Default::default(),
