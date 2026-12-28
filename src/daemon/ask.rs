@@ -561,6 +561,7 @@ function run([title, request, question, secs, icon, hint, maxImage, sent, ...pat
     "send:": on(() => { if (picked || note.stringValue.js.trim()) done("reply") }),
     "later:": on(() => { if (!closing) close() }),
     "open:": on((sender) => { $.NSWorkspace.sharedWorkspace.openURL($.NSURL.fileURLWithPath(paths[Number(sender.tag)])) }),
+    "mouse:": on(() => { panel.ignoresMouseEvents = false }),
     "pick:": on((sender) => {
       const open = $.NSOpenPanel.openPanel
       open.allowedFileTypes = $(["png", "jpg", "jpeg"])
@@ -641,6 +642,10 @@ function run([title, request, question, secs, icon, hint, maxImage, sent, ...pat
     button("Yes", 320, 96, "approve:")
   }
   panel.center
+  // Opening under the mouse pointer, a panel with a text box takes the keyboard after all, and what the person is typing
+  // elsewhere is lost. Not if it gets the mouse only once it is up.
+  panel.ignoresMouseEvents = true
+  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.5, target, "mouse:", null, false)
   panel.orderFrontRegardless
   $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(Number(secs), target, "end:", null, false)
   app.run
@@ -1072,17 +1077,20 @@ mod tests {
     /// The panel itself, invisible, with its buttons pressed from inside: what it prints is what `parse` reads.
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn the_mac_panel_says_when_images_are_missing() {
+    async fn the_mac_panel_says_when_images_are_missing_and_opens_without_the_mouse() {
         let icon = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/reason.icns");
         let press = r#"
   ObjC.registerSubclass({ name: "Press", methods: { "press:": on(() => {
     const said = ObjC.deepUnwrap(panel.contentView.subviews.valueForKey("className"))
       .map((_, i) => panel.contentView.subviews.objectAtIndex(i))
       .filter((v) => v.isKindOfClass($.NSTextField.class)).map((v) => v.stringValue.js)
-    note.stringValue = said.find((t) => t.includes("images shown")) || "none"
+    const mouse = opened && !panel.ignoresMouseEvents ? "" : " (the mouse)"
+    note.stringValue = (said.find((t) => t.includes("images shown")) || "none") + mouse
     target.performSelectorWithObject("send:", null)
   }) } })
-  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.3, $.Press.alloc.init, "press:", null, false)
+  // It opens without the mouse, and has it by the time the button is pressed.
+  const opened = panel.ignoresMouseEvents
+  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(1, $.Press.alloc.init, "press:", null, false)
   app.run
 "#;
         let run = "\n  app.run\n";
