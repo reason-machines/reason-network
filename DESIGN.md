@@ -113,7 +113,7 @@ isn't kept, and it doesn't push later sessions to `-2`, `-3`.
   terminal named `terminal` while none was takes the next free name the next time it is used, once one is.
 - Names are kept per machine: the same conversation turning up on another machine is a new session there, and mail
   queued for it stays where it was.
-- A session whose agent gives it no id (`proc:<pid>`, one per MCP process: DeepSeek Harness, ZCode, and MCP clients
+- A session whose agent gives it no id (`proc:<pid>`, one per MCP process: DeepSeek Harness, and MCP clients
   such as Claude Desktop, Zed or Amp) can't come back, so its name isn't kept: a new session in the same place with the
   same agent takes the stale name and its unread mail, so "tell the api agent X" survives restarts (idea from
   agentbus).
@@ -321,7 +321,8 @@ also holds mail for offline machines and keeps searchable team history. Same bin
 session connection also receives pushed `deliver` events for its sessions.
 
 **Session registration**, by priority:
-1. Per-call `_meta`: Codex `sessionId` (the root thread, same id its hooks see), opencode V2 `ai.opencode/sessionID`.
+1. Per-call `_meta`: Codex `sessionId` (the root thread, same id its hooks see), opencode V2 `ai.opencode/sessionID`,
+   ZCode `com.zcode/request-context` (with the workspace; an older ZCode sends none and gets the fallback).
 2. Env: `REASON_NETWORK_SESSION` (set by our pi extension), else the agent's own: `CLAUDE_CODE_SESSION_ID` (Claude),
    `CODEX_THREAD_ID` (Codex), `OPENCODE_SESSION_ID` (opencode), `COPILOT_AGENT_SESSION_ID` (Copilot),
    `GROK_SESSION_ID` (Grok).
@@ -345,9 +346,10 @@ The key is `<agent>:<id>`, and it is what a name is kept for (above). Where each
 | Command Code | session id | hooks' `session_id` (its user-scoped MCP server takes the session its process's hooks registered) |
 | Copilot CLI | session id | `COPILOT_AGENT_SESSION_ID`, hooks' `sessionId` |
 | Grok CLI | session id | `GROK_SESSION_ID`, hooks' `session_id` |
+| ZCode | session id | `_meta["com.zcode/request-context"]`, hooks' `session_id` |
 | Reason | session id | `reason session list` |
 | `listen --as <name>`, `terminal` | the name | `cli:<name>` |
-| DeepSeek Harness, ZCode, other MCP clients | none | `proc:<pid>` (`REASON_NETWORK_SESSION`, when set, gives one) |
+| DeepSeek Harness, other MCP clients | none | `proc:<pid>` (`REASON_NETWORK_SESSION`, when set, gives one) |
 
 `mcp --no-register` (`REASON_NETWORK_NO_REGISTER`) changes none of this: the session gets the key, name and mailbox it
 would have, and is marked unlisted. The server says so on its connection before it registers anything (`Unlisted`,
@@ -429,6 +431,7 @@ The hard part. Each session advertises a **delivery tier** so senders know when 
 | Command Code | turn | `SessionStart` context; `PostToolUse` `additionalContext`; `Stop` `decision:block`. The MCP server follows the session registered by its hooks. |
 | Copilot CLI | turn | `postToolUse` `additionalContext`; `agentStop` block; `notification` hook. |
 | Grok CLI | turn | `PostToolUse` `additionalContext`; `Stop` (`end_turn`) block. SessionStart and prompt-submit output are dropped; subagents' hooks are ignored. |
+| ZCode | turn, after tools only | `PostToolUse` `additionalContext`; setup installs no Stop hook. Nothing says ZCode took a hook's output, so a hook leaves mail unread: it offers each message twice at most, and `check_inbox` or a reply to it marks it read. The hook carries `--network-home` or `--v2`, which an engine from before these hooks rejects rather than take the mail. |
 | DeepSeek Harness | pull | MCP only: `setup` adds our server to `$DSH_HOME/cordis.patch.yml`, which dsh applies to every profile. |
 | any MCP client | pull | Tools + unread notice on every tool result + `check_inbox(wait_secs)` long-poll. |
 | App connected through Reason | pull | The Reason CLI's relay registers it with hooks marked `through_reason` and holds `check_inbox` waits on it, which only hand the mail to Reason's inbox for the app: it sees it at its next `check_inbox` there (or when its wake webhook starts it). Senders of wake mail get `queued` saying so, never `delivered`, whatever waits are open. The person's own Reason sessions are not these: their mail is sent into them with `reason session send`. |
@@ -626,7 +629,7 @@ Or paste the invite line into any agent.
 | `share_paths` | `false` | show teammates full working directories |
 | `share_unmanaged` | `false` | show teammates Claude Code sessions that don't have Reason Network loaded |
 | `tray` | `true` | macOS: show the menu bar icon while the background service runs |
-| `popups` | `false` | pop up every message between this computer's sessions and teammates, both ways, not only those sent with `notify`, and without its limit of one a minute; on macOS in a floating window that closes after 30 seconds (an hour for a `notify` to this person), up to 5 at a time and notifications beyond that (read when the daemon starts) |
+| `popups` | `false` | pop up every message between this computer's sessions and teammates, both ways, not only those sent with `notify`, and without its limit of one a minute; on macOS in a floating window that closes after 30 seconds (an hour for a `notify` to this person; longer while they write a reply), up to 5 at a time and notifications beyond that. One for this person or a session of theirs has a reply box: the reply goes to the sender as an ordinary message that says it is no approval, and to the session the message was for; both are told what the window didn't show of the message (its end, its files). A new window opens beside one being written in, not behind it, and leaves the mouse alone for its first half second: opening under the pointer, it could take the keyboard (read when the daemon starts) |
 | `lan` | `true` | find teammates on the local network (mDNS) |
 | `auto_update` | `true` | install new releases when they come out (checked every few hours). A folder set by `REASON_NETWORK_HOME` (or `TINCAN_HOME`) needs a `config.toml` or team membership |
 | `reason` | `false` | list your live Reason sessions (set by `reason-network setup`) |

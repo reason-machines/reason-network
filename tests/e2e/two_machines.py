@@ -853,6 +853,19 @@ out = [cli("alice", "send", "alice", "--notify", f"{n} tap (e2e test, ignore)") 
 log = shown("alice")
 check("…an agent's taps on its own person stay at one a minute",
       "first tap" in log and "second tap" not in log and "a moment ago" in out[1], (out, log))
+if sys.platform == "darwin":  # only its window has a reply box
+    with open(env("alice")["NOTIFY_LOG"] + ".answer", "w") as f:
+        f.write("20\nNo, that won't work")
+    cli("alex", "listen", "--as", "terminal", "--wait", "0")  # what earlier steps left unread would come first
+    cli("alex", "send", "alice/work-codex", "please hold your merges (e2e test, ignore)")
+    out = cli("alex", "listen", "--as", "terminal", "--wait", "10")
+    check("…and a reply written in the window goes to the sender", "alice replied" in out and "No, that won't work" in out, out)
+    time.sleep(1)  # it is told once the sender's machine has answered
+    # (In its inbox, or by `codex queue` when it takes that.)
+    out = codex.tool("check_inbox", {}, meta) + (open(QUEUE_LOG).read() if os.path.exists(QUEUE_LOG) else "")
+    check("…and to the session the message was for", "alice replied in a pop-up to message" in out and "No, that won't work" in out, out)
+    check("…with how much of it the window showed", "only the first 20 of its 42 characters" in out, out)
+    check("…and isn't shown back to the person who wrote it", "replied in their pop-up" not in shown("alice"), shown("alice"))
 check("…but not on a machine that didn't ask for them", "answer without notify" not in shown("alex"), shown("alex"))
 codex.close()
 

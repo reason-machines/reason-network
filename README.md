@@ -104,7 +104,9 @@ What differs from signing in:
   Remote acceptance does not establish
   agent handoff. Reuse `idempotency_key` for a retry of the same `send_message`; receipts are kept seven days.
 - **ZCode Desktop too.** `setup` adds the MCP server to `~/.zcode/cli/config.json` (or `~/.agents/mcp.json` while
-  ZCode reads that instead); reload MCP once, and it sees messages when it checks its inbox.
+  ZCode reads that instead), and SessionStart/PostToolUse hooks. Start a new session to load them. Messages arrive
+  after a successful tool while it works, with at most one retry; one that is too long for a hook, or that it hasn't
+  answered or read by then, waits in `check_inbox`. Nothing arrives as a turn ends, and an idle session isn't woken.
 - **Small files go along.** A message can carry up to 10 files: text (markdown, code, JSON, logs, config; 256 KB
   each, 512 KB in all) and PNG or JPEG images (1 MB each, 1.5 MB in all); agents send them from their own folder, never hidden files. The recipient's engine saves copies
   under `~/.reason/network/inbox`, never executable and never opened for you, and the message says where they are.
@@ -115,7 +117,8 @@ What differs from signing in:
   screen as a heads-up. (On macOS notifications come from Script Editor: allow them once in System Settings.) To see
   every message to and from teammates pop up on a computer, not only those, put `popups = true` at the top of its
   `~/.reason/network/config.toml` and run `reason-network stop`. On macOS each then opens in a small window on top of
-  your apps; with five open, the next is a notification.
+  your apps; with five open, the next is a notification. A message to you has a reply box: what you write goes to its
+  sender, and to your agent it was for.
 - **A menu bar icon** on macOS shows who's online and what they're doing.
 - **A window** on Windows shows the same: `reason-network desktop`. Search the sessions, and copy one's address or the
   team link. It opens only when you run it, and only reads: messages stay in their agents' inboxes.

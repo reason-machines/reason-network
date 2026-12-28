@@ -318,6 +318,13 @@ enum Cmd {
         state: Option<String>,
         #[arg(long)]
         doing: Option<String>,
+        /// State directory for a ZCode process hook (which has no environment-variable config field).
+        #[arg(long)]
+        network_home: Option<std::path::PathBuf>,
+        /// Does nothing: setup writes it into a ZCode hook that has no `--network-home`, so an engine from before ZCode
+        /// hooks rejects the hook instead of running it.
+        #[arg(long)]
+        v2: bool,
     },
     /// Run the daemon in the foreground (normally started on demand or by the service)
     Daemon {
@@ -382,6 +389,13 @@ fn main() -> Result<()> {
 }
 
 async fn command(cmd: Option<Cmd>) -> Result<()> {
+    if let Some(Cmd::Hook { agent, event, network_home: Some(home), .. }) = &cmd
+        && agent == "zcode"
+    {
+        // Resolve the explicit hook state before touching the default profile's migration paths.
+        hook::zcode::at_home(event, home.clone()).await;
+        std::process::exit(0)
+    }
     if !matches!(cmd, Some(Cmd::Doctor | Cmd::RefreshWiring { .. })) {
         paths::migrate();
     }
@@ -407,7 +421,7 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
             println!("{}", daemon::load_key()?.public());
             Ok(())
         }
-        Some(Cmd::Hook { agent, event, session, state, doing }) => {
+        Some(Cmd::Hook { agent, event, session, state, doing, .. }) => {
             hook::run(&agent, &event, session, state, doing).await;
             // Don't wait on anything left behind (a stuck stdin read): the agent is waiting on us.
             std::process::exit(0)
