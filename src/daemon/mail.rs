@@ -654,6 +654,15 @@ impl Daemon {
         if l.reg.agent == "reason" && l.retry.is_some_and(|(at, _)| Instant::now() < at) {
             return ("queued".into(), "queued: Reason didn't take the last delivery; it is retried shortly".into());
         }
+        // Each push into an idle Reason session starts a paid turn in the cloud: a message to a whole group (`*`,
+        // `alice/*`, `repo:api`) starts none, and goes in once the session works again.
+        let idle = l.status.as_ref().is_some_and(|(st, _)| st == "idle");
+        if l.reg.agent == "reason" && idle && msgs.iter().all(|m| m.via.is_some()) {
+            return (
+                "queued".into(),
+                "queued: a group message doesn't start an idle Reason session; it reads it when it next works".into(),
+            );
+        }
         let has = |bin: &str| !l.push_failed && self.agent_bin(bin).is_some();
         // A Codex turn is running (and `codex queue` is there for when it ends).
         let codex_turn = l.reg.agent == "codex"
@@ -2275,6 +2284,58 @@ mod tests {
         assert_eq!(commands.len(), 2, "{commands:?}");
         assert!(commands.iter().any(|c| c.contains("left behind")), "{commands:?}");
         assert!(d.inner.lock().unwrap().store.unread(&to).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(log.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_group_message_waits_for_an_idle_reason_session_and_a_direct_one_starts_it() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        let log = fake_reason(&d);
+        let reg = SessionReg {
+            agent: "reason".into(),
+            agent_session_id: Some("r1".into()),
+            tier: Tier::Push,
+            cwd: "~".into(),
+            ..codex("reason:r1")
+        };
+        let to = d.register(None, reg, crate::git::GitInfo::default()).unwrap().address;
+        let is = |status: &str| {
+            let mut g = d.inner.lock().unwrap();
+            let l = g.live.get_mut("reason:r1").unwrap();
+            l.last_hook = Some(util::now_ms());
+            l.status = Some((status.into(), util::now_ms()));
+        };
+        let message = |id: &str, via: Option<&str>| Message {
+            id: id.into(),
+            from: "bob/terminal".into(),
+            from_agent: None,
+            from_repo: None,
+            to: to.clone(),
+            via: via.map(Into::into),
+            reply_to: None,
+            body: format!("deploying {id}"),
+            wake: true,
+            notify: false,
+            sent_at: util::now_ms(),
+            approval: None,
+            files: Vec::new(),
+        };
+        let deliver = |mut m: Message| {
+            let mut g = d.inner.lock().unwrap();
+            g.store.insert(&mut m, false).unwrap();
+            d.deliver(&mut g, "reason:r1", vec![m], true)
+        };
+        is("idle");
+        let (state, note) = deliver(message("all", Some("*")));
+        assert!(state == "queued" && note.contains("doesn't start an idle Reason session"), "{note}");
+        assert!(reason_sent(&d, &log).await.is_empty());
+        // One to it alone starts it, and the working session takes a group's at once.
+        assert_eq!(deliver(message("one", None)).0, "pushed");
+        assert_eq!(reason_sent(&d, &log).await.len(), 1);
+        is("busy");
+        assert_eq!(deliver(message("repo", Some("repo:api"))).0, "pushed");
+        assert_eq!(reason_sent(&d, &log).await.len(), 2);
         let _ = std::fs::remove_dir_all(log.parent().unwrap());
     }
 

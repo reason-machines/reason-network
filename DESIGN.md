@@ -419,7 +419,7 @@ The hard part. Each session advertises a **delivery tier** so senders know when 
 | opencode | push | Plugin (one file for 1.x and 2.x): `client.session.promptAsync` (1.x), `ctx.session.prompt` (2.x, where busy/idle come from `session.execution.*` events). |
 | pi | push | Extension (`~/.pi/agent/extensions/reason-network.ts`): registers the MCP server per session (`deferred`, with `REASON_NETWORK_SESSION`), `sendUserMessage` (`deliverAs: "steer"` mid-run, a new turn when idle), busy/idle from `agent_start`/`agent_settled`, the session name as `doing`. |
 | Hermes | pull by default; optional push | Native profile plugin over `reason-network bridge`. Explicit wake uses Hermes's permission-checked input queue and captured conversation route. Requires the companion, unreleased Hermes session APIs; see [setup and delivery](integrations/hermes/README.md). Queue acceptance acknowledges delivery, without claiming model completion; rejection leaves mail unread. |
-| Reason | push | Its agent runs in Reason's cloud: the daemon lists live sessions (`reason session list --json`, when `reason = true`) and sends with `reason session send`. Replies go through the CLI: `reason-network send <to> --from <its address>`. |
+| Reason | push | Its agent runs in Reason's cloud: the daemon lists the 20 newest sessions that aren't archived (`reason session list --json`, when `reason = true`), idle between replies, and sends with `reason session send`, which starts an idle one. A message to a group starts none: it goes in when the session next works. `who --json` gives each one's id in Reason as `reason_session`, on teammates' computers too, so they can open it there if Reason lets them. Replies go through the CLI: `reason-network send <to> --from <its address>`. |
 | Amp | push | Plugin: `thread.appendUserMessage(…, {steer:true})`. |
 | Cursor | turn | `postToolUse` `additional_context`; `stop` `followup_message`. Idle: background `reason-network wait`. |
 | Gemini CLI | turn | `BeforeAgent` / `AfterTool` `additionalContext`; `AfterAgent` deny continues with mail. Idle waits for the next prompt. |
@@ -627,7 +627,7 @@ Or paste the invite line into any agent.
 | `popups` | `false` | pop up every message between this computer's sessions and teammates, both ways, not only those sent with `notify`, and without its limit of one a minute; on macOS in a floating window that closes after 30 seconds (an hour for a `notify` to this person), up to 5 at a time and notifications beyond that (read when the daemon starts) |
 | `lan` | `true` | find teammates on the local network (mDNS) |
 | `auto_update` | `true` | install new releases when they come out (checked every few hours). A folder set by `REASON_NETWORK_HOME` (or `TINCAN_HOME`) needs a `config.toml` or team membership |
-| `reason` | `false` | list your live Reason sessions (set by `reason-network setup`) |
+| `reason` | `false` | list your Reason sessions, working or idle (set by `reason-network setup`) |
 | `relay_tls` | `embedded` | `"system"` verifies relay and other non-peer TLS (e.g. pkarr publishing) against the operating system's certificate store instead of the compiled-in roots; for a TLS-inspecting proxy (read when the daemon starts) |
 | `debug_log` | `false` | write the networking library's events to `debug.log`, on this computer only (read when the daemon starts) |
 | `inbound` | accept | see above |

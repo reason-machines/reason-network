@@ -2542,6 +2542,7 @@ mod tests {
                     tier: Tier::Pull,
                     unread: 0,
                     is_me: false,
+                    reason_session: None,
                 }],
                 known: vec![kept.into()],
                 kept: vec![kept.into()],

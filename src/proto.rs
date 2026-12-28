@@ -589,6 +589,10 @@ pub struct SessionInfo {
     pub tier: Tier,
     pub unread: u32,
     pub is_me: bool,
+    /// A Reason session's id in Reason, so a teammate can open it there (`https://reason.bot/agents/<id>`). It opens
+    /// nothing by itself: Reason checks who asks. Older engines leave it out, and ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

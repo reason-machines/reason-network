@@ -1,6 +1,8 @@
 //! Reason sessions. Reason's agent runs in its cloud, so there is no hook or MCP server here: when `reason` is on
-//! (`reason network setup`), the daemon lists your live Reason sessions (`reason session list --json`) every few seconds,
+//! (`reason network setup`), the daemon lists your Reason sessions (`reason session list --json`) every few seconds,
 //! and delivers to them with `reason session send`. They reply through the Reason Network CLI, which runs here.
+//! A Reason session finishes after each reply and goes on with the next message, so one that finished is idle, not
+//! gone: it stays listed until it is archived or no longer among the newest `LIMIT`.
 //!
 //! Where the Reason CLI manages this engine, the daemon also keeps the CLI's `reason network __relay` running: it
 //! carries the workspace's cloud agents' calls (Reason's hosted tools) onto the network, for as long as the daemon runs.
@@ -16,6 +18,8 @@ use std::{
 };
 
 const EVERY: Duration = Duration::from_secs(15);
+/// How many of the newest sessions are listed, working or not.
+const LIMIT: &str = "20";
 /// What the loop reads of each session. With only these, Reason answers "unchanged" (the CLI keeps the last page)
 /// until one of them changes, instead of sending every session's prompt and usage every 15 s.
 const FIELDS: &str = "title,repo,branch,status,finished_at,is_archived";
@@ -113,7 +117,7 @@ impl Daemon {
         let list: Value = serde_json::from_slice(&out.stdout)?;
         let live: Vec<&Value> = list["items"]
             .as_array()
-            .map(|a| a.iter().filter(|s| s["finished_at"].is_null() && s["is_archived"] != true).collect())
+            .map(|a| a.iter().filter(|s| s["is_archived"] != true).collect())
             .unwrap_or_default();
 
         let now = util::now_ms();
@@ -151,8 +155,10 @@ impl Daemon {
                 l.last_hook = Some(now);
                 l.doing = title;
                 let status = if s["status"].as_str() == Some("running") { "busy" } else { "idle" };
-                if l.status.as_ref().is_none_or(|(st, _)| st != status) {
-                    l.status = Some((status.to_string(), now));
+                // Idle since its last reply, not since this daemon first saw it: a restart makes no old one look new.
+                let finished = s["finished_at"].as_str().and_then(util::from_utc).filter(|_| status == "idle");
+                if l.status.as_ref().is_none_or(|(st, at)| st != status || finished.is_some_and(|f| f != *at)) {
+                    l.status = Some((status.to_string(), finished.unwrap_or(now)));
                 }
             }
             // Mail a failed push left behind goes out again.
@@ -181,7 +187,7 @@ impl Daemon {
 }
 
 async fn list_sessions(bin: &std::path::Path, narrow: bool) -> Result<std::process::Output> {
-    let mut args = vec!["session", "list", "--limit", "20", "--json"];
+    let mut args = vec!["session", "list", "--limit", LIMIT, "--json"];
     if narrow {
         args.extend(["--fields", FIELDS]);
     }
@@ -276,6 +282,31 @@ mod tests {
         d.sync_from(&stub.bin).await.unwrap();
         let doing = d.inner.lock().unwrap().live["reason:r-1"].doing.clone();
         assert_eq!(doing.as_deref(), Some("Join the Reason Network: (team link)"));
+    }
+
+    #[tokio::test]
+    async fn a_reason_session_stays_listed_between_replies_until_it_is_archived() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let sync = async |items: Value| {
+            let stub = Stub::running("no", format!("echo '{}'", serde_json::json!({ "items": items })));
+            d.sync_from(&stub.bin).await.unwrap();
+            let rows = d.local_rows(None, false).await.unwrap();
+            rows.into_iter().map(|r| (r.reason_session.unwrap(), r.status, r.since.unwrap())).collect::<Vec<_>>()
+        };
+        let item = |status: &str, finished: Option<&str>, archived: bool| {
+            serde_json::json!([{"session_id": "r-1", "status": status, "title": "Fix it", "finished_at": finished,
+                "is_archived": archived}])
+        };
+        let before = util::now_ms();
+        let rows = sync(item("running", None, false)).await;
+        assert!(rows.len() == 1 && rows[0].0 == "r-1" && rows[0].1 == "busy" && rows[0].2 >= before, "{rows:?}");
+        let name = d.inner.lock().unwrap().live["reason:r-1"].name.clone();
+        // It replied: idle since then, however late this daemon saw it, and under the same name.
+        let done = Some("2026-12-27T22:40:59.314Z");
+        assert_eq!(sync(item("exit", done, false)).await, [("r-1".into(), "idle".into(), 1_798_411_259_314)]);
+        assert_eq!(d.inner.lock().unwrap().live["reason:r-1"].name, name);
+        assert_eq!(sync(item("running", None, false)).await[0].1, "busy");
+        assert_eq!(sync(item("exit", done, true)).await, []);
     }
 
     #[tokio::test]

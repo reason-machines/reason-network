@@ -66,6 +66,7 @@ mod model {
                 tier: Tier::Pull,
                 unread: 3,
                 is_me: false,
+                reason_session: None,
             };
             let mut remote = local.clone();
             remote.address = "alice/remote".into();

@@ -201,6 +201,7 @@ impl Daemon {
             row.tier = l.reg.tier;
             row.unread = g.store.unread_count(&row.address)?;
             row.is_me = me == Some(l.reg.key.as_str());
+            row.reason_session = l.reg.agent_session_id.clone().filter(|_| l.reg.agent == "reason");
             rows.push(row);
         }
         if unmanaged {
@@ -313,6 +314,7 @@ impl Daemon {
             tier: Tier::None,
             unread: 0,
             is_me: false,
+            reason_session: None,
         }
     }
 
