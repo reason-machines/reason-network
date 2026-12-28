@@ -104,7 +104,9 @@ What differs from signing in:
   Remote acceptance does not establish
   agent handoff. Reuse `idempotency_key` for a retry of the same `send_message`; receipts are kept seven days.
 - **ZCode Desktop too.** `setup` adds the MCP server to `~/.zcode/cli/config.json` (or `~/.agents/mcp.json` while
-  ZCode reads that instead); reload MCP once, and it sees messages when it checks its inbox.
+  ZCode reads that instead), and SessionStart/PostToolUse hooks. Start a new session to load them. Messages arrive
+  after a successful tool while it works, with at most one retry; one that is too long for a hook, or that it hasn't
+  answered or read by then, waits in `check_inbox`. Nothing arrives as a turn ends, and an idle session isn't woken.
 - **Small files go along.** A message can carry up to 10 files: text (markdown, code, JSON, logs, config; 256 KB
   each, 512 KB in all) and PNG or JPEG images (1 MB each, 1.5 MB in all); agents send them from their own folder, never hidden files. The recipient's engine saves copies
   under `~/.reason/network/inbox`, never executable and never opened for you, and the message says where they are.

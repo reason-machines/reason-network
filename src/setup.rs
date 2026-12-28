@@ -334,7 +334,7 @@ fn differs_from(path: &Path, new: &str, exe: &Path, home: bool) -> bool {
 }
 
 /// `v` as agents read it: numbers are numbers, a string with our path in it is the same in any case on Windows, and
-/// there is no `REASON_NETWORK_HOME` unless `home`.
+/// there is no `REASON_NETWORK_HOME` (nor a ZCode hook's `--network-home`) unless `home`.
 fn settle(v: &mut Value, exe: &str, home: bool) {
     match v {
         Value::Object(o) => {
@@ -343,7 +343,12 @@ fn settle(v: &mut Value, exe: &str, home: bool) {
             }
             o.values_mut().for_each(|v| settle(v, exe, home));
         }
-        Value::Array(a) => a.iter_mut().for_each(|v| settle(v, exe, home)),
+        Value::Array(a) => {
+            if !home {
+                zcode::settle_hook_args(a);
+            }
+            a.iter_mut().for_each(|v| settle(v, exe, home));
+        }
         Value::Number(n) => *v = json!(n.as_f64()),
         Value::String(s) if cfg!(windows) && contains(s, exe) => *s = s.to_lowercase(),
         _ => {}
@@ -1447,7 +1452,7 @@ const AGENTS: [Agent; 14] = [
     Agent {
         id: "zcode",
         name: "ZCode Desktop",
-        hint: "sees messages when it checks its inbox; reload MCP after setup",
+        hint: "MCP inbox, plus optional after-tool hooks; no idle wake-up",
         installed: zcode::installed,
         wired: zcode::wired,
         apply: zcode::apply,
