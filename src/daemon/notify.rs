@@ -111,7 +111,7 @@ fn window_command(
 /// A message in a floating window, top right, each a little below the one before. Like the panel of `ask_user` it
 /// shows over every app without taking the keyboard, but below that panel, and its one button only closes it.
 #[cfg(target_os = "macos")]
-const WINDOW: &str = r#"ObjC.import("Cocoa")
+const WINDOW: &str = r#"ObjC.import("Cocoa"); ObjC.import("AudioToolbox")
 function run([title, body, secs, place, icon]) {
   const app = $.NSApplication.sharedApplication
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
@@ -142,8 +142,10 @@ function run([title, body, secs, place, icon]) {
   const down = 16 + 36 * Number(place)
   panel.setFrameTopLeftPoint($.NSMakePoint(area.origin.x + area.size.width - 416, area.origin.y + area.size.height - down))
   panel.orderFrontRegardless
-  const sound = $.NSSound.soundNamed("Glass")
-  if (!sound.isNil()) sound.play
+  // Not NSSound: under the login service that can ask for the microphone, and hold the window back until it's answered.
+  const sound = Ref()
+  $.AudioServicesCreateSystemSoundID($.NSURL.fileURLWithPath("/System/Library/Sounds/Glass.aiff"), sound)
+  $.AudioServicesPlaySystemSound(sound[0])
   $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(Number(secs), target, "end:", null, false)
   app.run
 }"#;
@@ -337,7 +339,7 @@ mod mac_tests {
         for (from, to) in [
             ("\n  app.run\n", format!("\n{press}  app.run\n").as_str()),
             ("  panel.orderFrontRegardless\n", "  panel.alphaValue = 0\n"),
-            ("sound.play", "sound.name"),
+            ("  $.AudioServicesPlaySystemSound(sound[0])\n", ""),
         ] {
             assert_eq!(script.matches(from).count(), 1, "{from}");
             script = script.replace(from, to);
