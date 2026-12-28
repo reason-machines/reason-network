@@ -229,8 +229,8 @@ function run([title, body, secs, place, icon, hint]) {
     put(note, 86, 48, 290, 44)
     panel.initialFirstResponder = note
   }
-  const close = hint ? button("Dismiss", 188, 96, "end:", "\u001b") : button("OK", 296, 84, "end:")
-  const send = hint && button("Reply", 284, 96, "reply:", "\r")
+  const close = hint ? button("Dismiss", 192, 88, "end:", "\u001b") : button("OK", 296, 84, "end:")
+  const send = hint && button("Reply", 288, 88, "reply:", "\r")
   $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(target, "end:", "NSWindowWillCloseNotification", panel)
   const area = $.NSScreen.mainScreen.visibleFrame
   const down = 16 + 36 * Number(place)
