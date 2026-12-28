@@ -850,6 +850,7 @@ check("…an agent's taps on its own person stay at one a minute",
 if sys.platform == "darwin":  # only its window has a reply box
     with open(env("alice")["NOTIFY_LOG"] + ".answer", "w") as f:
         f.write("20\nNo, that won't work")
+    cli("alex", "listen", "--as", "terminal", "--wait", "0")  # what earlier steps left unread would come first
     cli("alex", "send", "alice/work-codex", "please hold your merges (e2e test, ignore)")
     out = cli("alex", "listen", "--as", "terminal", "--wait", "10")
     check("…and a reply written in the window goes to the sender", "alice replied" in out and "No, that won't work" in out, out)
