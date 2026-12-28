@@ -282,7 +282,7 @@ function run([title, body, secs, place, icon, hint]) {
   const area = $.NSScreen.mainScreen.visibleFrame
   const down = 16 + 36 * Number(place)
   let [x, top] = [area.origin.x + area.size.width - 416, area.origin.y + area.size.height - down]
-  // Further left if it would cover a pop-up the person is writing in.
+  // Further left if a pop-up the person is writing in would cover it.
   const busy = []
   const screen = $.NSScreen.screens.objectAtIndex(0).frame.size.height
   for (const w of ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)))) {
@@ -293,15 +293,15 @@ function run([title, body, secs, place, icon, hint]) {
   const free = (x) => busy.every(([bx, by, bw, bh]) => bx > x + width || bx + bw < x || by > top || by + bh < top - height)
   for (let left = x; left >= area.origin.x; left -= 416) if (free(left)) { x = left; break }
   panel.setFrameTopLeftPoint($.NSMakePoint(x, top))
-  // Opening under the mouse pointer, a panel with a text box takes the keyboard after all, and what the person is typing
-  // elsewhere is lost. Not if it gets the mouse only once it is up.
+  // Opening under the mouse pointer on macOS 15, a panel with a text box takes the keyboard after all, and what the
+  // person is typing elsewhere is lost. Not if it gets the mouse only once it is up.
   panel.ignoresMouseEvents = true
-  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.5, target, "mouse:", null, false)
   panel.orderFrontRegardless
   // Not NSSound: under the login service that can ask for the microphone, and hold the window back until it's answered.
   const sound = Ref()
   $.AudioServicesCreateSystemSoundID($.NSURL.fileURLWithPath("/System/Library/Sounds/Glass.aiff"), sound)
   $.AudioServicesPlaySystemSound(sound[0])
+  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.5, target, "mouse:", null, false)
   wait()
   app.run
 }"#;
