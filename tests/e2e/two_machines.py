@@ -848,11 +848,10 @@ log = shown("alice")
 check("…an agent's taps on its own person stay at one a minute",
       "first tap" in log and "second tap" not in log and "a moment ago" in out[1], (out, log))
 if sys.platform == "darwin":  # only its window has a reply box
-    with open(notify_log("alice") + ".answer", "w") as f:
+    with open(env("alice")["NOTIFY_LOG"] + ".answer", "w") as f:
         f.write("No, that won't work")
     cli("alex", "send", "alice/work-codex", "please hold your merges (e2e test, ignore)")
-    time.sleep(5)
-    out = inbox("alex")
+    out = cli("alex", "listen", "--as", "terminal", "--wait", "10")
     check("…and a reply written in the window goes to the sender", "alice replied" in out and "No, that won't work" in out, out)
     out = codex.tool("check_inbox", {}, meta)
     check("…and to the session the message was for", "alice replied in a pop-up to message" in out and "No, that won't work" in out, out)
