@@ -1,15 +1,20 @@
-//! Desktop notifications, for a message that needs the person and not only their agent (`notify`). Shown with
-//! what the system has: osascript on macOS, notify-send on Linux, a toast from Windows PowerShell. Where there is
-//! nothing to show one with, the sender is told; people turn them off in their system's notification settings.
+//! Desktop notifications, for a message that needs the person and not only their agent (`notify`), or for every one to
+//! and from teammates (`popups`). Shown with what the system has: osascript on macOS, notify-send on Linux, a toast
+//! from Windows PowerShell. Where there is nothing to show one with, the sender is told; people turn them off in their
+//! system's notification settings.
+//! With `popups`, macOS shows a window instead: a notification there is a banner that is easy to miss.
 
 use super::{Daemon, log};
 use crate::{agent, proto::Message, util};
+#[cfg(target_os = "macos")]
+use std::path::Path;
 use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-/// At most one notification per person sending in this time: a looping agent can't flood the screen.
+/// At most one notification per person sending in this time: a looping agent can't flood the screen. With
+/// `popups` the person asked for every message between sessions, so only one to the person alone (no session) counts.
 const GAP: Duration = Duration::from_secs(60);
 /// Older than this (it waited in an outbox while this machine was off), it no longer pops up.
 const STALE_MS: i64 = 15 * 60 * 1000;
@@ -23,28 +28,127 @@ impl Daemon {
         }
         let person = msg.from.split('/').next().unwrap_or_default().to_string();
         let title = match msg.to.split_once('/') {
-            Some((_, session)) => format!("{} → {session}", msg.from),
+            Some((to, session)) if to == self.person => format!("{} → {session}", msg.from),
+            Some(_) => format!("{} → {}", msg.from, msg.to),
             None => msg.from.clone(),
         };
         let mut shown = self.shown.lock().unwrap();
         shown.retain(|_, at| at.elapsed() < GAP);
-        if shown.contains_key(&person) {
+        let limited = !self.cfg.popups || !msg.to.contains('/');
+        if limited && shown.contains_key(&person) {
             return (false, format!("not popped up: {} had one from {person} a moment ago", self.machine));
+        }
+        #[cfg(target_os = "macos")]
+        if self.cfg.popups && window(&title, msg, &self.person) {
+            if limited {
+                shown.insert(person, Instant::now());
+            }
+            return (true, format!("popped up for {} ({})", self.person, self.machine));
         }
         let Some(mut cmd) = command(&title, &util::one_line(&msg.body, 200)) else {
             return (false, format!("not popped up: {} has no desktop to show it on", self.machine));
         };
-        shown.insert(person, Instant::now());
-        std::thread::spawn(move || {
-            match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output() {
-                Ok(o) if o.status.success() => {}
-                Ok(o) => log(&format!("notification failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
-                Err(e) => log(&format!("notification failed: {e}")),
-            }
-        });
+        if limited {
+            shown.insert(person, Instant::now());
+        }
+        std::thread::spawn(move || show(&mut cmd));
         (true, format!("popped up for {} ({})", self.person, self.machine))
     }
 }
+
+fn show(cmd: &mut Command) {
+    match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => log(&format!("notification failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => log(&format!("notification failed: {e}")),
+    }
+}
+
+/// The windows open now, by place on the screen. When all are taken, a message shows as a notification.
+#[cfg(target_os = "macos")]
+static WINDOWS: std::sync::Mutex<[bool; 5]> = std::sync::Mutex::new([false; 5]);
+
+/// Shows `msg` in a window of its own, if there is a place left.
+#[cfg(target_os = "macos")]
+fn window(title: &str, msg: &Message, person: &str) -> bool {
+    let Some(bin) = super::ask::asker_bin("osascript", &["/usr/bin/osascript"]) else { return false };
+    let mut open = WINDOWS.lock().unwrap();
+    let Some(place) = open.iter().position(|taken| !taken) else { return false };
+    open[place] = true;
+    let (title, body, secs) = (title.to_string(), msg.body.clone(), stays(msg, person));
+    std::thread::spawn(move || {
+        let icon = super::ask::icon();
+        show(&mut window_command(&bin, WINDOW, &title, &body, secs, place, icon.as_deref()));
+        WINDOWS.lock().unwrap()[place] = false;
+    });
+    true
+}
+
+/// How many seconds the window of `msg` stays: an hour if its sender wanted this person (`notify`), else half a minute,
+/// as for a `notify` that goes out from here to someone else.
+#[cfg(target_os = "macos")]
+fn stays(msg: &Message, person: &str) -> u32 {
+    if msg.notify && msg.to.split('/').next() == Some(person) { 3600 } else { 30 }
+}
+
+#[cfg(target_os = "macos")]
+fn window_command(
+    bin: &Path,
+    script: &str,
+    title: &str,
+    body: &str,
+    secs: u32,
+    place: usize,
+    icon: Option<&Path>,
+) -> Command {
+    let body = super::ask::clip(body, 600);
+    let icon = icon.map(|p| p.display().to_string()).unwrap_or_default();
+    let mut cmd = util::no_window(Command::new(bin));
+    cmd.args(["-l", "JavaScript", "-e", script, title, &body, &secs.to_string(), &place.to_string(), &icon]);
+    cmd
+}
+
+/// A message in a floating window, top right, each a little below the one before. Like the panel of `ask_user` it
+/// shows over every app without taking the keyboard, but below that panel, and its one button only closes it.
+#[cfg(target_os = "macos")]
+const WINDOW: &str = r#"ObjC.import("Cocoa"); ObjC.import("AudioToolbox")
+function run([title, body, secs, place, icon]) {
+  const app = $.NSApplication.sharedApplication
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+  ObjC.registerSubclass({ name: "Closer", methods: { "end:": { types: ["void", ["id"]], implementation: () => app.terminate(null) } } })
+  const target = $.Closer.alloc.init
+  const text = Array.from(body)
+  const label = $.NSTextField.wrappingLabelWithString(body)
+  const tall = () => label.cell.cellSizeForBounds($.NSMakeRect(0, 0, 290, 1e7)).height
+  for (let n = text.length; tall() > 240 && n > 0;) {
+    n = Math.max(0, n - 20)
+    label.stringValue = text.slice(0, n).join("").trimEnd() + "…"
+  }
+  const h = Math.max(tall(), 48)
+  // Titled and closable, non-activating: it doesn't take the keyboard from the app in front.
+  const panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, 400, h + 64), 1 | 2 | 128, 2, false)
+  panel.title = title
+  panel.level = 3
+  panel.becomesKeyOnlyIfNeeded = true
+  panel.collectionBehavior = 1 | 256 // on every Space, and over full-screen apps
+  const put = (view, x, y, w, vh) => { view.frame = $.NSMakeRect(x, y, w, vh); panel.contentView.addSubview(view) }
+  put(label, 86, 52, 290, h)
+  const image = icon && $.NSImage.alloc.initWithContentsOfFile(icon)
+  if (image && !image.isNil()) put($.NSImageView.imageViewWithImage(image), 20, h + 4, 48, 48)
+  const ok = $.NSButton.buttonWithTitleTargetAction("OK", target, "end:")
+  put(ok, 296, 10, 84, 30)
+  $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(target, "end:", "NSWindowWillCloseNotification", panel)
+  const area = $.NSScreen.mainScreen.visibleFrame
+  const down = 16 + 36 * Number(place)
+  panel.setFrameTopLeftPoint($.NSMakePoint(area.origin.x + area.size.width - 416, area.origin.y + area.size.height - down))
+  panel.orderFrontRegardless
+  // Not NSSound: under the login service that can ask for the microphone, and hold the window back until it's answered.
+  const sound = Ref()
+  $.AudioServicesCreateSystemSoundID($.NSURL.fileURLWithPath("/System/Library/Sounds/Glass.aiff"), sound)
+  $.AudioServicesPlaySystemSound(sound[0])
+  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(Number(secs), target, "end:", null, false)
+  app.run
+}"#;
 
 #[cfg(target_os = "macos")]
 fn command(title: &str, body: &str) -> Option<Command> {
@@ -222,5 +326,54 @@ mod tests {
     fn a_notification_server_the_bus_starts_on_demand_is_a_desktop() {
         let Some(on) = notifications_on_bus(&["org.freedesktop.Notifications"]) else { return };
         assert!(on);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use super::*;
+
+    /// Runs the window, invisible and silent, up for `secs` seconds, with `press` run as it opens: how long it was up.
+    fn shown_for(secs: u32, press: &str) -> Duration {
+        let mut script = WINDOW.to_string();
+        for (from, to) in [
+            ("\n  app.run\n", format!("\n{press}  app.run\n").as_str()),
+            ("  panel.orderFrontRegardless\n", "  panel.alphaValue = 0\n"),
+            ("  $.AudioServicesPlaySystemSound(sound[0])\n", ""),
+        ] {
+            assert_eq!(script.matches(from).count(), 1, "{from}");
+            script = script.replace(from, to);
+        }
+        let bin = Path::new("/usr/bin/osascript");
+        let icon = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/reason.icns"));
+        let body = "long\n".repeat(200);
+        let start = Instant::now();
+        let out = window_command(bin, &script, "bob/web → api", &body, secs, 1, Some(icon)).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        start.elapsed()
+    }
+
+    #[test]
+    fn the_window_closes_on_ok() {
+        let press = "  ok.performSelectorWithObjectAfterDelay(\"performClick:\", null, 0.3)\n";
+        assert!(shown_for(60, press) < Duration::from_secs(50));
+    }
+
+    #[test]
+    fn the_window_closes_when_its_time_is_up() {
+        assert!(shown_for(2, "") >= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn only_a_message_that_wants_this_person_stays_an_hour() {
+        let stays = |to: &str, notify| {
+            let msg: Message = serde_json::from_value(serde_json::json!({
+                "id": "m", "from": "bob/web", "to": to, "body": "hi", "wake": true, "sent_at": 0, "notify": notify
+            }))
+            .unwrap();
+            super::stays(&msg, "ann")
+        };
+        assert_eq!((stays("ann/api", true), stays("ann", true)), (3600, 3600));
+        assert_eq!((stays("ann/api", false), stays("bob/web", true)), (30, 30));
     }
 }

@@ -8,6 +8,26 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+/// The programs setup takes for an installed agent. It looks for them in the usual install folders too, whatever the
+/// `PATH`, so [`Home::command`] hides each one: a test then sees only the agents with a folder in its own home.
+const AGENT_BINS: [&str; 15] = [
+    "claude",
+    "codex",
+    "cmd",
+    "cmdc",
+    "command-code",
+    "grok",
+    "cursor-agent",
+    "gemini",
+    "antigravity",
+    "copilot",
+    "opencode",
+    "pi",
+    "dsh",
+    "reason",
+    "hermes",
+];
+
 struct Home(PathBuf);
 
 impl Home {
@@ -24,6 +44,9 @@ impl Home {
             .env("USERPROFILE", &self.0)
             .env("REASON_NETWORK_NO_SERVICE", "1")
             .env("PATH", self.0.join("no-binaries"));
+        for bin in AGENT_BINS {
+            cmd.env(format!("REASON_NETWORK_{}_BIN", bin.to_uppercase()), self.0.join("no-binaries"));
+        }
         if let Some(state) = state {
             cmd.env("REASON_NETWORK_HOME", self.0.join(state));
         }
@@ -34,12 +57,11 @@ impl Home {
         self.command(Some("state")).args(args).output().unwrap()
     }
 
-    /// The agents an update may refresh, as the daemon asks for them before it installs a new build. Not Claude Code:
-    /// setup finds one installed on the machine that runs this, whatever the PATH.
+    /// The agents an update may refresh, as the daemon asks for them before it installs a new build.
     fn unchanged(&self) -> Vec<String> {
         let out = self.run(&["refresh-wiring", "--unchanged"]);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap().lines().filter(|id| *id != "claude").map(str::to_string).collect()
+        String::from_utf8(out.stdout).unwrap().lines().map(str::to_string).collect()
     }
 
     fn mcp_config(&self, path: &str, name: &str) -> PathBuf {

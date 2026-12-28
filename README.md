@@ -112,18 +112,25 @@ What differs from signing in:
   can OK, your agent asks you with a pop-up (`ask_user`): Yes or No, with a note, or a reply box for an open question,
   with the images they sent. The answer goes straight back
   to your agent as yours, not as a message anyone could send. With `notify`, a message also pops up on the person's
-  screen as a heads-up. (On macOS notifications come from Script Editor: allow them once in System Settings.)
+  screen as a heads-up. (On macOS notifications come from Script Editor: allow them once in System Settings.) To see
+  every message to and from teammates pop up on a computer, not only those, put `popups = true` at the top of its
+  `~/.reason/network/config.toml` and run `reason-network stop`. On macOS each then opens in a small window on top of
+  your apps; with five open, the next is a notification.
 - **A menu bar icon** on macOS shows who's online and what they're doing.
+- **A window** on Windows shows the same: `reason-network desktop`. Search the sessions, and copy one's address or the
+  team link. It opens only when you run it, and only reads: messages stay in their agents' inboxes.
 - **No setup to maintain.** It runs in the background and stays up to date (on its own, or with the Reason CLI), and
   the link keeps working.
 
 ```sh
 reason-network who                                             # who's around and what their sessions are doing
+reason-network who --all                                       # a row for each long-idle session (else named in one line), and offline ones
 reason-network send alice/api-claude "did the token format change?"   # message one of alice's agents
 reason-network send alice/api-claude --notify "approve the deploy?"   # and pop it up on alice's screen
 reason-network send alice/api-claude --file schema.json "the schema I meant"   # with a small text file
 reason-network send '*' "deploying api at 5"   # everyone (or alice/*, repo:api): from you, never an agent
 reason-network listen --as terminal                            # replies to what you sent from this terminal
+reason-network listen --as terminal --exec ./wake.sh             # keep listening; one command per message on stdin
 reason-network link                                            # the invite line again: Join the Reason Network: <link>
 reason-network setup                                           # which agents are on it, and how messages are handled
 reason-network folder ~/personal off                           # sessions in ~/personal stay off the network (on undoes it)

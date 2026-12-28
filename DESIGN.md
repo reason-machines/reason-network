@@ -157,7 +157,14 @@ subcommands:
 - `reason-network hook <agent>`: hook handler (status, context injection, stop-continuation, wake).
 - `reason-network who | send | listen | status | init | invite | join | setup | doctor`: the CLI. `send` goes out as
   the agent session whose shell runs it, `--from <session>`, or from a plain terminal as `<you>/terminal`;
-  `listen --as <name>` waits for the next message to `<you>/<name>`.
+  `listen --as <name>` waits for the next message to `<you>/<name>`, prints it, and exits.
+  With `--exec <command>`, it keeps listening and runs a shell command per message, one at a time in inbox order,
+  with the framed message on stdin. Only successful runs mark mail delivered; a failed or timed-out run exits
+  with the message and later mail unread. `--exec-timeout <secs>` defaults to 60 seconds. Delivery is at least once:
+  if `listen` itself stops between a successful run and marking the message delivered, the next `listen` runs it
+  again. It waits out a daemon restart (as at each update) for up to a minute, introducing its session again first.
+  `--wait` is the per-poll wait (default 600); empty polls keep waiting, or with `--wait 0`, exit after draining
+  waiting mail. Ctrl+C stops listening.
 
 Why Rust: iroh 1.x (QUIC dialed by public key, hole punching, HTTPS relays, mDNS) and rmcp (official MCP
 SDK) both exist and work today. Zig has neither, which is why agent-rpc's MCP shim had to be TypeScript.
@@ -220,7 +227,9 @@ sign in with Reason, and their computer joins with a sign-in proof (see below). 
 (`reason-network invite --code`, ~41 bits) derive a temporary iroh key the inviting machine listens on, for joining
 without signing in. A code can't show the joiner which team answers it (whoever listens on
 the code's key knows the code, so could make up a team), so a sign-in never joins with one: only with a link, which
-names the team. Links are `rn1-…` (older builds wrote `tincan1…`, with the same payload; both are read). After `init`
+names the team. An invite made with `--me` lets in only another of that person's own machines: any other name is refused,
+with whose invite it is, which `join` without `--as` then takes as the name (the guided join asks first).
+Links are `rn1-…` (older builds wrote `tincan1…`, with the same payload; both are read). After `init`
 and `join` the CLI prints the invite line, `Join the Reason Network: <team link>`, and `link` (or `invite`) shows it
 again. Agents never get it from `list_team`, `who` or `team --json`: a reusable way in has no place in an agent's
 context, which ends up in its provider's logs; `list_team` tells them their user runs `reason-network invite`.
@@ -410,7 +419,7 @@ The hard part. Each session advertises a **delivery tier** so senders know when 
 | opencode | push | Plugin (one file for 1.x and 2.x): `client.session.promptAsync` (1.x), `ctx.session.prompt` (2.x, where busy/idle come from `session.execution.*` events). |
 | pi | push | Extension (`~/.pi/agent/extensions/reason-network.ts`): registers the MCP server per session (`deferred`, with `REASON_NETWORK_SESSION`), `sendUserMessage` (`deliverAs: "steer"` mid-run, a new turn when idle), busy/idle from `agent_start`/`agent_settled`, the session name as `doing`. |
 | Hermes | pull by default; optional push | Native profile plugin over `reason-network bridge`. Explicit wake uses Hermes's permission-checked input queue and captured conversation route. Requires the companion, unreleased Hermes session APIs; see [setup and delivery](integrations/hermes/README.md). Queue acceptance acknowledges delivery, without claiming model completion; rejection leaves mail unread. |
-| Reason | push | Its agent runs in Reason's cloud: the daemon lists live sessions (`reason session list --json`, when `reason = true`) and sends with `reason session send`. Replies go through the CLI: `reason-network send <to> --from <its address>`. |
+| Reason | push | Its agent runs in Reason's cloud: the daemon lists live sessions (when `reason = true`; the CLI's relay, which it keeps running, prints them, and `reason session list --json` where it doesn't) and sends with `reason session send`. Replies go through the CLI: `reason-network send <to> --from <its address>`. |
 | Amp | push | Plugin: `thread.appendUserMessage(…, {steer:true})`. |
 | Cursor | turn | `postToolUse` `additional_context`; `stop` `followup_message`. Idle: background `reason-network wait`. |
 | Gemini CLI | turn | `BeforeAgent` / `AfterTool` `additionalContext`; `AfterAgent` deny continues with mail. Idle waits for the next prompt. |
@@ -444,7 +453,13 @@ Gotcha: Cursor, Copilot CLI and Devin load **Claude Code's** hooks from `~/.clau
 Four tools, none of which an agent has to call unless it wants to message someone:
 
 - `list_team(filter?, all?)`: the directory, grouped by person then machine. One line per session: name,
-  agent, status and for how long, repo@branch, `doing`, tier. Marks `← you`.
+  agent, status and for how long, repo@branch, `doing`, tier. Marks `← you`. A computer's sessions that have been idle
+  for over 2 hours, or up for over a day without saying whether they are busy (a chat that finished before the daemon
+  last restarted), share one line that names them when there is more than one:
+  `+ 3 idle for over 2h (still reachable; all=true shows them): api-codex, docs-codex, site-codex`. They are
+  registered and messaged as before; only the list is shorter. Never folded: a busy or offline session, the caller's
+  own, one with unread mail. A `filter` or `all` gives every session its row, as `who <filter>` and `who --all` do;
+  `who --json` is unchanged. The fold is in what is shown (`render::directory`), not in the daemon or what peers send.
 - `send_message(to, message, reply_to?, notify?, files?)`: `files` are paths of small text files in the session's own
   folder to carry (see Files above). Returns per-recipient state (`delivered` / `queued` /
   `held`) and tier, e.g. "queued: alice/web-cursor is idle and turn-only, it sees this when alice next
@@ -574,8 +589,9 @@ Or paste the invite line into any agent.
 - **M2, adapters** (done): Codex (`codex queue` + hooks), Command Code (stdio MCP + hooks), Cursor, Gemini,
   Copilot (hooks), opencode (plugin); `setup [--remove]`, launchd/systemd service, `doctor`. Amp: MCP only, by hand.
 - **M3, ship** (done): GitHub Actions builds for macOS, Linux and Windows; `install.sh` / `install.ps1` (install and
-  join in one line, or hand over to the Reason CLI), with the release. Standalone installs update themselves; the
-  Reason CLI pins its own. Later: Homebrew.
+  join in one line, or hand over to the Reason CLI), with the release. Standalone installs update themselves, from
+  the checksums in the release's signed manifest (`src/release.rs`) once a build has the release key; the Reason CLI
+  pins its own. Later: Homebrew.
 - **M4, team features**: file-overlap warnings ("bob/api-codex is also editing src/auth.rs", from
   `PostToolUse` edit paths), anchor mailbox and history, hold/approve notifications, web dashboard.
 
@@ -608,6 +624,7 @@ Or paste the invite line into any agent.
 | `share_paths` | `false` | show teammates full working directories |
 | `share_unmanaged` | `false` | show teammates Claude Code sessions that don't have Reason Network loaded |
 | `tray` | `true` | macOS: show the menu bar icon while the background service runs |
+| `popups` | `false` | pop up every message between this computer's sessions and teammates, both ways, not only those sent with `notify`, and without its limit of one a minute; on macOS in a floating window that closes after 30 seconds (an hour for a `notify` to this person), up to 5 at a time and notifications beyond that (read when the daemon starts) |
 | `lan` | `true` | find teammates on the local network (mDNS) |
 | `auto_update` | `true` | install new releases when they come out (checked every few hours). A folder set by `REASON_NETWORK_HOME` (or `TINCAN_HOME`) needs a `config.toml` or team membership |
 | `reason` | `false` | list your live Reason sessions (set by `reason-network setup`) |

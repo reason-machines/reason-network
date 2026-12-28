@@ -1046,6 +1046,144 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Four Codex chats, each in its own folder and held by its own connection (as the Codex app holds them), whose
+    /// last turns ended three hours ago.
+    fn long_idle_chats(d: &Arc<Daemon>) {
+        for (conn, folder) in ["api", "docs", "site", "web"].into_iter().enumerate() {
+            let reg = SessionReg {
+                key: format!("codex:{folder}"),
+                agent: "codex".into(),
+                cwd: format!("/work/{folder}"),
+                agent_session_id: Some(folder.into()),
+                pid: None,
+                tier: Tier::Turn,
+                name: None,
+                claude_dir: None,
+            };
+            d.register(Some(conn as u64 + 1), reg, GitInfo::default()).unwrap();
+        }
+        let ended = util::now_ms() - 3 * 3_600_000;
+        d.inner.lock().unwrap().live.values_mut().for_each(|l| l.status = Some(("idle".into(), ended)));
+    }
+
+    /// `list_team` as an agent asking this way gets it, and whether `name` has a row of its own in it.
+    async fn list_team(d: &Arc<Daemon>, filter: Option<&str>, all: bool) -> String {
+        let dir = d.who(None, filter.map(str::to_string), all).await.unwrap();
+        crate::render::directory_for_agent(&dir, crate::render::folds(filter, all))
+    }
+
+    fn has_row(text: &str, name: &str) -> bool {
+        text.lines().any(|l| l.starts_with(&format!("  {name} ")))
+    }
+
+    #[tokio::test]
+    async fn a_folded_session_is_messaged_by_the_name_in_its_line_and_has_its_row_again_at_its_next_turn() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        long_idle_chats(&d);
+        let folded = |text: &str| {
+            let line = text.lines().find(|l| l.contains("idle for over 2h")).unwrap_or_else(|| panic!("{text}"));
+            let (said, names) = line.split_once("): ").unwrap();
+            assert!(said.ends_with("(still reachable; all=true shows them"), "{line}");
+            names.split(", ").map(str::to_string).collect::<Vec<_>>()
+        };
+        let text = list_team(&d, None, false).await;
+        assert!(text.contains("  + 4 idle for over 2h "), "{text}");
+        let names = folded(&text);
+        assert_eq!(names, ["api-codex", "docs-codex", "site-codex", "web-codex"]);
+        assert!(names.iter().all(|n| !has_row(&text, n)), "{text}");
+
+        // Folded, each is as registered and as online as it was: a message to the name in the line is taken.
+        let sent = d.send("codex:api".into(), &names[1], "are you there?", None, true, false, None, Vec::new());
+        let sent = sent.await.unwrap();
+        assert_eq!(
+            (sent.recipients[0].address.clone(), sent.recipients[0].state.as_str()),
+            (d.addr("docs-codex"), "queued")
+        );
+        // With mail to read it has its row, which says so.
+        let text = list_team(&d, None, false).await;
+        assert_eq!(folded(&text), ["api-codex", "site-codex", "web-codex"]);
+        assert!(text.lines().any(|l| l.starts_with("  docs-codex ") && l.ends_with(" · 1 unread")), "{text}");
+
+        // Its next prompt starts a turn: it is busy, and has its row.
+        let prompt = crate::proto::HookCall {
+            through_reason: Some(false),
+            agent: "codex".into(),
+            event: "prompt".into(),
+            session_id: "site".into(),
+            cwd: Some("/work/site".into()),
+            pid: None,
+            mail: true,
+            transcript: None,
+            doing: None,
+            name: None,
+            dirs: Vec::new(),
+            keep: false,
+            codex_home: None,
+        };
+        assert_eq!(d.hook(prompt).await.unwrap().address, Some(d.addr("site-codex")));
+        let text = list_team(&d, None, false).await;
+        assert_eq!(folded(&text), ["api-codex", "web-codex"]);
+        assert!(text.lines().any(|l| l.starts_with("  site-codex ") && l.contains(" busy ")), "{text}");
+        // Nothing went offline or changed hands for being folded.
+        let g = d.inner.lock().unwrap();
+        let held: Vec<Option<u64>> = ["api", "docs", "site", "web"].map(|f| g.live[&format!("codex:{f}")].conn).into();
+        assert_eq!(held, [Some(1), Some(2), Some(3), Some(4)]);
+    }
+
+    #[tokio::test]
+    async fn a_filter_all_and_json_give_every_long_idle_session_its_row() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        long_idle_chats(&d);
+        let names = ["api-codex", "docs-codex", "site-codex", "web-codex"];
+        assert!(list_team(&d, None, false).await.contains("  + 4 idle for over 2h "));
+        for (filter, all) in [(Some("codex"), false), (None, true), (Some("codex"), true)] {
+            let text = list_team(&d, filter, all).await;
+            assert!(!text.contains("idle for over 2h"), "{text}");
+            assert!(names.iter().all(|n| has_row(&text, n)), "{filter:?} {all}: {text}");
+        }
+        // A filter that matches one of them shows that one.
+        let text = list_team(&d, Some("docs"), false).await;
+        assert!(has_row(&text, "docs-codex") && !text.contains("api-codex"), "{text}");
+        // `who` in a terminal, and `who --all`.
+        let dir = d.who(None, None, false).await.unwrap();
+        let person = crate::render::directory(&dir, false, true, crate::render::Paint::PLAIN);
+        assert!(person.contains("  + 4 idle for over 2h (still reachable; --all shows them): api-codex, "), "{person}");
+        let unfolded = crate::render::directory(&dir, false, false, crate::render::Paint::PLAIN);
+        assert!(names.iter().all(|n| unfolded.lines().any(|l| l.starts_with(&format!("  {n} ")))), "{unfolded}");
+        // `who --json` is the directory itself, which is as it was: every session, its status and since when.
+        let json: serde_json::Value = serde_json::to_value(&dir).unwrap();
+        let rows: Vec<(&str, &str)> = json["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["agent"] == "codex")
+            .map(|s| (s["name"].as_str().unwrap(), s["status"].as_str().unwrap()))
+            .collect();
+        assert_eq!(rows, names.map(|n| (n, "idle")));
+        assert!(json["sessions"].as_array().unwrap().iter().all(|s| s["since"].is_i64()), "{json}");
+    }
+
+    #[tokio::test]
+    async fn chats_that_came_back_after_a_restart_with_no_status_fold_a_day_later() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        long_idle_chats(&d);
+        // The daemon restarted and the Codex app's MCP server registered them again: no hook has said what they do.
+        let at = |ago_hours: i64| {
+            let since = util::now_ms() - ago_hours * 3_600_000;
+            d.inner.lock().unwrap().live.values_mut().for_each(|l| (l.status, l.since) = (None, since));
+        };
+        at(23);
+        let text = list_team(&d, None, false).await;
+        assert!(!text.contains("idle for over 2h") && has_row(&text, "api-codex"), "{text}");
+        assert!(text.lines().any(|l| l.starts_with("  api-codex ") && l.contains(" up 23h ")), "{text}");
+        at(25);
+        let text = list_team(&d, None, false).await;
+        assert!(
+            text.contains("  + 4 idle for over 2h (still reachable; all=true shows them): api-codex, docs-codex, "),
+            "{text}"
+        );
+    }
+
     #[tokio::test]
     async fn the_directory_never_carries_the_team_link() {
         let cfg = crate::config::Config { person: Some("alex".into()), ..Default::default() };
@@ -1058,8 +1196,8 @@ mod tests {
         let dir = d.who(None, None, false).await.unwrap();
         // `list_team`; `who --json` (an agent's shell, and the Reason CLI's relay for hosted assistants); `who`.
         let json = serde_json::to_string(&dir).unwrap();
-        let agent = crate::render::directory_for_agent(&dir);
-        let person = crate::render::directory(&dir, false, crate::render::Paint::PLAIN);
+        let agent = crate::render::directory_for_agent(&dir, true);
+        let person = crate::render::directory(&dir, false, true, crate::render::Paint::PLAIN);
         for out in [&json, &agent, &person] {
             assert!(!out.contains("rn1-") && !out.contains(&ticket) && !out.contains(&secret), "{out}");
         }
@@ -1077,7 +1215,7 @@ mod tests {
         let dir = d.who(None, None, false).await.unwrap();
         let shown = dir.team.clone().unwrap();
         assert!(shown.chars().count() == 60 && shown.starts_with("acme yyy") && shown.ends_with('…'), "{shown}");
-        let agent = crate::render::directory_for_agent(&dir);
+        let agent = crate::render::directory_for_agent(&dir, true);
         let t = d.team_info().unwrap();
         let person = crate::render::team(&t);
         for out in [&agent, &person] {

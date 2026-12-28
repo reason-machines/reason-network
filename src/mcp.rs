@@ -49,7 +49,7 @@ pub struct ListArgs {
     /// Only sessions matching this text (person, session, agent, repo, branch, directory or what it's doing).
     #[serde(default)]
     pub filter: Option<String>,
-    /// Also list sessions that went offline in the last day.
+    /// Also list sessions that went offline in the last day, and give long-idle sessions a row each.
     #[serde(default)]
     pub all: Option<bool>,
 }
@@ -230,8 +230,10 @@ impl ReasonNetworkMcp {
             Ok(k) => k,
             Err(e) => return Ok(failure(e)),
         };
-        let req = Request::Who { me: Some(key.clone()), filter: a.filter, all: a.all.unwrap_or(false) };
-        let res = self.link.call::<Directory>(req).await.map(|d| render::directory_for_agent(&d));
+        let all = a.all.unwrap_or(false);
+        let fold = render::folds(a.filter.as_deref(), all);
+        let req = Request::Who { me: Some(key.clone()), filter: a.filter, all };
+        let res = self.link.call::<Directory>(req).await.map(|d| render::directory_for_agent(&d, fold));
         Ok(self.finish(&key, res, Some(&ctx)).await)
     }
 

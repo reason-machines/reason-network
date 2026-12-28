@@ -87,10 +87,10 @@ struct Jwk {
     e: String,
 }
 
-type Key = RsaPublicKeyComponents<Vec<u8>>;
+pub(crate) type Key = RsaPublicKeyComponents<Vec<u8>>;
 
 /// An RSA public key from its base64url modulus and exponent, if it is one of at least `MIN_BITS`.
-fn key(n: &str, e: &str) -> Option<Key> {
+pub(crate) fn key(n: &str, e: &str) -> Option<Key> {
     let decode = |v: &str| BASE64URL_NOPAD.decode(v.trim_end_matches('=').as_bytes()).ok();
     let strip = |v: Vec<u8>| v.into_iter().skip_while(|b| *b == 0).collect::<Vec<u8>>();
     let (n, e) = (strip(decode(n)?), strip(decode(e)?));
@@ -163,7 +163,21 @@ pub fn verify_signed(jws: &str, typ: &str, what: &str, max_len: usize) -> Result
     signed_claims(jws, typ, what, max_len, trusted())
 }
 
-fn signed_claims(jws: &str, typ: &str, what: &str, max_len: usize, keys: &[(String, Key)]) -> Result<Vec<u8>> {
+/// The key id in the header of a compact JWS, whoever signed it: `None` unless the header is one `signed_claims` would
+/// read (exactly `alg`, `kid` and `typ`).
+pub(crate) fn key_id(jws: &str) -> Option<String> {
+    let header = BASE64URL_NOPAD.decode(jws.trim().split('.').next()?.as_bytes()).ok()?;
+    Some(serde_json::from_slice::<Header>(&header).ok()?.kid)
+}
+
+/// The claims of `jws` as `verify_signed` gives them, for the keys `keys` in place of Reason's proof keys.
+pub(crate) fn signed_claims(
+    jws: &str,
+    typ: &str,
+    what: &str,
+    max_len: usize,
+    keys: &[(String, Key)],
+) -> Result<Vec<u8>> {
     let bad = || anyhow!("this {what} is damaged");
     if jws.len() > max_len {
         bail!("this {what} is too long");

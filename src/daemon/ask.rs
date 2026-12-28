@@ -531,6 +531,13 @@ const PANEL: &str = r#"ObjC.import("Cocoa")
 function run([title, request, question, secs, icon, hint, maxImage, sent, ...paths]) {
   const app = $.NSApplication.sharedApplication
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+  // Never seen, but it's what makes ⌘V, ⌘C, ⌘X, ⌘A and ⌘Z work in the box.
+  const edit = $.NSMenu.alloc.init
+  for (const [action, key] of [["undo:", "z"], ["redo:", "Z"], ["cut:", "x"], ["copy:", "c"], ["paste:", "v"], ["selectAll:", "a"]])
+    edit.addItemWithTitleActionKeyEquivalent("", action, key)
+  const menu = $.NSMenu.alloc.init
+  menu.addItemWithTitleActionKeyEquivalent("", null, "").submenu = edit
+  app.mainMenu = menu
   let answer = null, picked = ""
   let closing = false
   // Fades out, unless the person asked their Mac for less motion. The first click counts: one while it fades doesn't.
@@ -658,7 +665,7 @@ fn dialog(
 
 /// At most `max` characters of `text` as the person should see it (`util::printable`: what shows is what is there),
 /// marked where it is cut.
-fn clip(text: &str, max: usize) -> String {
+pub(super) fn clip(text: &str, max: usize) -> String {
     let t = util::printable(text).trim().to_string();
     if t.chars().count() <= max { t } else { format!("{}…", t.chars().take(max).collect::<String>().trim_end()) }
 }
@@ -674,7 +681,7 @@ pub(super) fn asker_bin(name: &str, system: &[&str]) -> Option<std::path::PathBu
 
 /// Reason's icon for the panel, kept beside the network's database.
 #[cfg(target_os = "macos")]
-fn icon() -> Option<std::path::PathBuf> {
+pub(super) fn icon() -> Option<std::path::PathBuf> {
     const ICON: &[u8] = include_bytes!("../../assets/reason.icns");
     let path = crate::paths::home().join("reason.icns");
     keep(&path, ICON).ok()?;

@@ -28,6 +28,9 @@ pub struct Config {
     pub lan: bool,
     /// Show the menu bar icon (macOS, while the background service runs).
     pub tray: bool,
+    /// Pop up every message to and from teammates on this machine's screen, not only those sent with `notify`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub popups: bool,
     /// List your live Reason sessions and deliver to them (`reason session list`/`send`).
     pub reason: bool,
     /// Install new releases when they come out (the daemon checks every few hours).
@@ -103,6 +106,7 @@ impl Default for Config {
             share_unmanaged: false,
             lan: true,
             tray: true,
+            popups: false,
             reason: false,
             auto_update: true,
             port: None,
@@ -200,6 +204,7 @@ impl Config {
         key!(share_unmanaged, false);
         key!(lan, false);
         key!(tray, false);
+        key!(popups, false);
         key!(reason, false);
         key!(auto_update, true);
         key!(port, None);
