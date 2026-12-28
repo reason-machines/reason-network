@@ -1665,7 +1665,7 @@ mod tests {
         assert!(res.recipients[0].note.contains("looks idle"), "{}", res.recipients[0].note);
     }
 
-    /// ZCode runs no hook when a turn ends, nor on a prompt.
+    /// setup installs no Stop hook for ZCode, nor one for its prompts.
     #[tokio::test]
     async fn mail_for_a_zcode_session_says_only_a_tool_or_its_inbox_shows_it() {
         let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
