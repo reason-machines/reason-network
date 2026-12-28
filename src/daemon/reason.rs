@@ -1,6 +1,8 @@
 //! Reason sessions. Reason's agent runs in its cloud, so there is no hook or MCP server here: when `reason` is on
 //! (`reason network setup`), the daemon lists your live Reason sessions (`reason session list --json`) every few seconds,
 //! and delivers to them with `reason session send`. They reply through the Reason Network CLI, which runs here.
+//! Where that CLI's relay runs (below), it reads the list instead and prints it here: starting the CLI for each is
+//! thousands of starts a day.
 //!
 //! Where the Reason CLI manages this engine, the daemon also keeps the CLI's `reason network __relay` running: it
 //! carries the workspace's cloud agents' calls (Reason's hosted tools) onto the network, for as long as the daemon runs.
@@ -11,11 +13,16 @@ use anyhow::{Result, bail};
 use serde_json::Value;
 use std::{
     collections::HashSet,
+    process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::io::AsyncBufReadExt;
 
 const EVERY: Duration = Duration::from_secs(15);
+/// The relay lists the sessions as often. Not heard for this long (an older CLI, a relay that stopped or hangs), the
+/// daemon lists them itself.
+const RELAY_QUIET: Duration = Duration::from_secs(50);
 /// What the loop reads of each session. With only these, Reason answers "unchanged" (the CLI keeps the last page)
 /// until one of them changes, instead of sending every session's prompt and usage every 15 s.
 const FIELDS: &str = "title,repo,branch,status,finished_at,is_archived";
@@ -43,7 +50,8 @@ impl Daemon {
     }
 
     /// Keeps `reason network __relay` running. It reads nothing from its stdin, and ends when that closes: with this
-    /// daemon, however it ends. Its stderr goes where the daemon's does (the log).
+    /// daemon, however it ends. Its stderr goes where the daemon's does (the log). Asked to, it prints the person's
+    /// Reason sessions (`relay_says`).
     pub(super) async fn relay_loop(self: Arc<Self>) {
         let mut wait = RELAY_WAIT;
         let mut missing = false;
@@ -59,22 +67,9 @@ impl Daemon {
                 None => {}
                 Some(bin) => {
                     missing = false;
-                    let child = crate::util::no_window(tokio::process::Command::new(&bin))
-                        .args(["network", "__relay"])
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::null())
-                        .kill_on_drop(true)
-                        .spawn();
-                    match child {
-                        Ok(mut child) => {
-                            // Held here, not left to `wait`, which would close it first.
-                            let _stdin = child.stdin.take();
-                            match child.wait().await {
-                                Ok(status) => log(&format!("reason network __relay stopped ({status})")),
-                                Err(e) => log(&format!("reason network __relay: {e}")),
-                            }
-                        }
-                        Err(e) => log(&format!("starting reason network __relay: {e}")),
+                    match self.run_relay(&bin).await {
+                        Ok(status) => log(&format!("reason network __relay stopped ({status})")),
+                        Err(e) => log(&format!("reason network __relay: {e}")),
                     }
                 }
             }
@@ -86,12 +81,70 @@ impl Daemon {
         }
     }
 
+    /// Runs the relay until it ends.
+    async fn run_relay(self: &Arc<Self>, bin: &std::path::Path) -> std::io::Result<std::process::ExitStatus> {
+        let mut cmd = crate::util::no_window(tokio::process::Command::new(bin));
+        cmd.args(["network", "__relay"]).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
+        // Never the one this daemon was started with: nobody would read what that asks for.
+        match self.cfg.reason {
+            true => cmd.env("REASON_NETWORK_LIST_SESSIONS", "1"),
+            false => cmd.env_remove("REASON_NETWORK_LIST_SESSIONS"),
+        };
+        let mut child = cmd.spawn()?;
+        // Held here, not left to `wait`, which would close it first.
+        let _stdin = child.stdin.take();
+        let out = child.stdout.take();
+        tokio::select! {
+            ended = child.wait() => ended,
+            () = self.read_relay(out) => child.wait().await,
+        }
+    }
+
+    /// Whether the relay lists the Reason sessions, so this daemon needn't.
+    fn relay_lists(&self) -> bool {
+        self.relay_listed.lock().unwrap().is_some_and(|at| at.elapsed() < RELAY_QUIET)
+    }
+
+    /// Reads what the relay prints, until it closes its stdout.
+    async fn read_relay(self: &Arc<Self>, out: Option<impl tokio::io::AsyncRead + Unpin>) {
+        let Some(out) = out else { return };
+        let mut lines = tokio::io::BufReader::new(out).lines();
+        let mut failing = false;
+        while let Ok(Some(line)) = lines.next_line().await {
+            match self.relay_says(&line) {
+                Ok(()) => failing = false,
+                Err(e) if !failing => {
+                    log(&format!("listing Reason sessions: {e:#}"));
+                    failing = true;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// `{"type":"sessions","items":[…]}`, each time the relay listed the sessions, or `"error"` when it couldn't. Any other
+    /// line is for a later version.
+    fn relay_says(self: &Arc<Self>, line: &str) -> Result<()> {
+        let Ok(said) = serde_json::from_str::<Value>(line) else { return Ok(()) };
+        if said["type"] != "sessions" || !self.cfg.reason {
+            return Ok(());
+        }
+        *self.relay_listed.lock().unwrap() = Some(Instant::now());
+        if let Some(e) = said["error"].as_str() {
+            bail!("{e}");
+        }
+        self.take_list(&said)
+    }
+
     async fn reason_sync(self: &Arc<Self>) -> Result<()> {
         let Some(bin) = agent::find_bin("reason") else { return Ok(()) };
         self.sync_from(&bin).await
     }
 
     async fn sync_from(self: &Arc<Self>, bin: &std::path::Path) -> Result<()> {
+        if self.relay_lists() {
+            return Ok(());
+        }
         let narrow = self.plain_until.lock().unwrap().is_none_or(|until| Instant::now() >= until);
         let narrowed =
             if narrow { list_sessions(bin, true).await.ok().filter(|out| out.status.success()) } else { None };
@@ -110,7 +163,11 @@ impl Daemon {
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
         }
-        let list: Value = serde_json::from_slice(&out.stdout)?;
+        self.take_list(&serde_json::from_slice(&out.stdout)?)
+    }
+
+    /// Makes the sessions of `list` the ones listed here, and sends them the mail that waits.
+    fn take_list(self: &Arc<Self>, list: &Value) -> Result<()> {
         let live: Vec<&Value> = list["items"]
             .as_array()
             .map(|a| a.iter().filter(|s| s["finished_at"].is_null() && s["is_archived"] != true).collect())
@@ -187,7 +244,7 @@ async fn list_sessions(bin: &std::path::Path, narrow: bool) -> Result<std::proce
     }
     let out = crate::util::no_window(tokio::process::Command::new(bin))
         .args(args)
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
     Ok(tokio::time::timeout(Duration::from_secs(30), out).await??)
@@ -286,5 +343,73 @@ mod tests {
         assert_eq!(d.sync_from(&stub.bin).await.unwrap_err().to_string(), signed_out);
         assert!(d.plain_until.lock().unwrap().is_none());
         assert_eq!(stub.calls(), [true, false]);
+    }
+
+    /// A `reason` whose relay notes what it was asked and, asked for the sessions, prints one and then waits as the real
+    /// one does.
+    fn relaying() -> Stub {
+        let relay = r#"echo "${REASON_NETWORK_LIST_SESSIONS-unset}" >> "$0.asked"
+[ "$REASON_NETWORK_LIST_SESSIONS" = 1 ] && echo '{"type":"sessions","items":[{"session_id":"r-1","status":"running","title":"Fix it","finished_at":null}]}'
+exec cat"#;
+        Stub::running("no", format!("[ \"$2\" = __relay ] || exit 1\n{relay}"))
+    }
+
+    /// Runs its relay until `done`.
+    async fn relay_until(d: &Arc<Daemon>, stub: &Stub, done: impl Fn() -> bool) {
+        let (run, bin) = (d.clone(), stub.bin.clone());
+        let relay = tokio::spawn(async move { run.run_relay(&bin).await });
+        let until = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < until && !relay.is_finished());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn the_cli_is_not_started_for_a_list_the_relay_gives() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config { reason: true, ..Default::default() }));
+        let stub = relaying();
+        relay_until(&d, &stub, || d.inner.lock().unwrap().live.contains_key("reason:r-1")).await;
+        std::fs::write(&stub.calls, "").unwrap();
+        d.sync_from(&stub.bin).await.unwrap();
+        assert!(stub.calls().is_empty());
+        // Quiet for a while, the relay no longer counts.
+        *d.relay_listed.lock().unwrap() = Instant::now().checked_sub(RELAY_QUIET);
+        d.sync_from(&stub.bin).await.unwrap_err();
+        assert_eq!(stub.calls(), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn a_relay_is_asked_for_the_sessions_only_where_they_are_listed() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let stub = relaying();
+        let asked = || std::fs::read_to_string(format!("{}.asked", stub.bin.display())).unwrap_or_default();
+        relay_until(&d, &stub, || asked().ends_with('\n')).await;
+        assert_eq!(asked(), "unset\n");
+    }
+
+    #[tokio::test]
+    async fn a_list_the_relay_could_not_read_takes_nobody_away() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config { reason: true, ..Default::default() }));
+        let live = || d.inner.lock().unwrap().live.contains_key("reason:r-1");
+        // What isn't a list changes nothing, and doesn't count as one.
+        for line in ["", "not json", "{}", r#"{"type":"later","items":[]}"#] {
+            d.relay_says(line).unwrap();
+        }
+        assert!(!d.relay_lists());
+        d.relay_says(r#"{"type":"sessions","items":[{"session_id":"r-1","finished_at":null}]}"#).unwrap();
+        let away = d.relay_says(r#"{"type":"sessions","error":"Reason is away"}"#).unwrap_err();
+        assert_eq!(away.to_string(), "Reason is away");
+        assert!(live() && d.relay_lists());
+        d.relay_says(r#"{"type":"sessions","items":[]}"#).unwrap();
+        assert!(!live());
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_lists_no_reason_sessions_ignores_the_relays() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        d.relay_says(r#"{"type":"sessions","items":[{"session_id":"r-1","finished_at":null}]}"#).unwrap();
+        assert!(d.inner.lock().unwrap().live.is_empty() && !d.relay_lists());
     }
 }

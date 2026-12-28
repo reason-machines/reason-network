@@ -2,7 +2,10 @@
 //! result: their own words, not a message from anyone. An open question gets a reply box, and Yes and No are only for an
 //! approval, so a reply never counts as one. A panel on macOS and Windows, a notification with buttons on Linux.
 
-use super::{Daemon, MAX_WAIT, log, mail::unregistered};
+use super::{
+    Daemon, MAX_WAIT, log,
+    mail::{By, unregistered},
+};
 use crate::{
     files,
     proto::{Approval, Attachment, HookCall, Message, SeenImages, SendResult},
@@ -22,7 +25,7 @@ use ulid::Ulid;
 /// A pop-up nobody answers closes after this.
 const OPEN_SECS: u64 = 3600;
 /// The most of a reply that is passed on, in characters.
-const MAX_REPLY: usize = 4000;
+pub(super) const MAX_REPLY: usize = 4000;
 
 /// What came of a question.
 #[derive(Clone)]
@@ -237,7 +240,9 @@ impl Daemon {
         // The teammate's answer goes first, so the calls waiting can say whether it went.
         let receipt = match &request {
             Some(r) => match &answer {
-                Answer::Replied(text, image) => self.send_reply(&key, &r.message, text, image.as_deref()).await,
+                Answer::Replied(text, image) => {
+                    self.send_reply(&key, &r.message, text, image.as_deref(), None).await.unwrap_or_else(|e| e)
+                }
                 _ => self.send_approval(&key, r, shown, &question, &answer).await,
             },
             None => String::new(),
@@ -320,9 +325,18 @@ impl Daemon {
         }
     }
 
-    /// What the person wrote to an open question about a teammate's request, to the session that sent it: an ordinary
-    /// message that says it is no approval, and is signed as none. Says whether it went.
-    async fn send_reply(self: &Arc<Self>, key: &str, request: &Message, text: &str, image: Option<&Path>) -> String {
+    /// What the person wrote to a teammate's request (in a question about it, or in the message's own window), to the
+    /// session that sent it: an ordinary message that says it is no approval, and is signed as none. From the message's
+    /// own window comes `unseen`, what that didn't show of it: the session `key` may not have read it yet. Says that it
+    /// went, or why it didn't.
+    pub(super) async fn send_reply(
+        self: &Arc<Self>,
+        key: &str,
+        request: &Message,
+        text: &str,
+        image: Option<&Path>,
+        unseen: Option<&str>,
+    ) -> Result<String, String> {
         let (files, mut unsent) = match image.map(picked) {
             Some(Ok(f)) => (vec![f], String::new()),
             Some(Err(e)) => (Vec::new(), format!(" Their image wasn't sent: {e:#}.")),
@@ -330,13 +344,17 @@ impl Daemon {
         };
         let live = self.inner.lock().unwrap().live.contains_key(key);
         let from = if live { key.to_string() } else { self.terminal().await };
-        let said = format!("{} replied in their pop-up (an answer, not an approval):", self.person);
+        let by = By::Person { read: unseen.is_none() };
+        let unseen = unseen.unwrap_or_default();
+        let said = format!("{} replied in their pop-up{unseen} (an answer, not an approval):", self.person);
         let body = if text.is_empty() { format!("{said} the attached image.") } else { format!("{said} {text}") };
         let send = |body: String, files| {
             let from = from.clone();
             async move {
-                let sent = self.send(from, &request.from, &body, Some(request.id.clone()), true, false, None, files);
-                sent.await.and_then(went)
+                let (to, about) = (&request.from, Some(request.id.clone()));
+                self.send_inner(from, to, &body, about, true, false, None, files, None, by, &mut false)
+                    .await
+                    .and_then(went)
             }
         };
         let mut sent = send(body, files.clone()).await;
@@ -347,16 +365,16 @@ impl Daemon {
                 send(format!("{said} {text}\n\n(They attached an image, which couldn't be sent.)"), Vec::new()).await;
         }
         match sent {
-            Ok(()) => format!(" (Sent to {}.{unsent})", request.from),
+            Ok(()) => Ok(format!(" (Sent to {}.{unsent})", request.from)),
             Err(e) => {
                 log(&format!("couldn't send {}'s reply to {}: {e:#}", self.person, request.from));
-                format!(" (Couldn't send it to {}: {e:#}.)", request.from)
+                Err(format!(" (Couldn't send it to {}: {e:#}.)", request.from))
             }
         }
     }
 
     /// This person's own session (`<person>/terminal`), registered the way the CLI registers it.
-    async fn terminal(self: &Arc<Self>) -> String {
+    pub(super) async fn terminal(self: &Arc<Self>) -> String {
         let call = HookCall {
             through_reason: Some(false),
             agent: "cli".into(),
@@ -451,7 +469,7 @@ impl Drop for Waiting<'_> {
 const NOT_SHOWN: [&str; 2] = ["Actions are not supported", "Failed to show notification"];
 
 /// Runs the pop-up and returns what it printed, or why it couldn't be shown: at once when notify-send says so.
-async fn show(cmd: Command) -> Result<String, String> {
+pub(super) async fn show(cmd: Command) -> Result<String, String> {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let mut child = crate::util::no_window(tokio::process::Command::from(cmd))
@@ -524,6 +542,18 @@ fn parse(out: &str, reply: bool) -> (Answer, Option<Extent>) {
     (answer, shown)
 }
 
+/// An Edit menu for a pop-up's process, run before its script. It is never seen, but it's what makes ⌘V, ⌘C, ⌘X, ⌘A and
+/// ⌘Z work in the box.
+#[cfg(target_os = "macos")]
+pub(super) const EDIT_MENU: &str = r#"function editMenu(app) {
+  const edit = $.NSMenu.alloc.init
+  for (const [action, key] of [["undo:", "z"], ["redo:", "Z"], ["cut:", "x"], ["copy:", "c"], ["paste:", "v"], ["selectAll:", "a"]])
+    edit.addItemWithTitleActionKeyEquivalent("", action, key)
+  const menu = $.NSMenu.alloc.init
+  menu.addItemWithTitleActionKeyEquivalent("", null, "").submenu = edit
+  app.mainMenu = menu
+}"#;
+
 /// A floating panel. An open question (`hint` says who reads the reply) has a reply box, an image picker, Not now (Escape)
 /// and Send (Return); an approval has a note box, No (Escape) and Yes, which only a click presses: a note that says "no",
 /// sent with Return, must not approve. It shows on top without taking the keyboard, so nothing typed elsewhere reaches
@@ -535,6 +565,7 @@ const PANEL: &str = r#"ObjC.import("Cocoa")
 function run([title, request, question, secs, icon, hint, maxImage, sent, ...paths]) {
   const app = $.NSApplication.sharedApplication
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+  editMenu(app)
   let answer = null, picked = ""
   let closing = false
   // Fades out, unless the person asked their Mac for less motion. The first click counts: one while it fades doesn't.
@@ -655,14 +686,26 @@ fn dialog(
 ) -> Option<Command> {
     let mut cmd = crate::util::no_window(Command::new(asker_bin("osascript", &["/usr/bin/osascript"])?));
     let icon = icon().map(|p| p.display().to_string()).unwrap_or_default();
-    cmd.args(["-l", "JavaScript", "-e", PANEL, title, request, question, &OPEN_SECS.to_string(), &icon]);
+    cmd.args([
+        "-l",
+        "JavaScript",
+        "-e",
+        EDIT_MENU,
+        "-e",
+        PANEL,
+        title,
+        request,
+        question,
+        &OPEN_SECS.to_string(),
+        &icon,
+    ]);
     cmd.args([hint.unwrap_or_default(), &files::MAX_IMAGE.to_string(), &sent.to_string()]).args(images);
     Some(cmd)
 }
 
 /// At most `max` characters of `text` as the person should see it (`util::printable`: what shows is what is there),
 /// marked where it is cut.
-fn clip(text: &str, max: usize) -> String {
+pub(super) fn clip(text: &str, max: usize) -> String {
     let t = util::printable(text).trim().to_string();
     if t.chars().count() <= max { t } else { format!("{}…", t.chars().take(max).collect::<String>().trim_end()) }
 }
@@ -678,7 +721,7 @@ pub(super) fn asker_bin(name: &str, system: &[&str]) -> Option<std::path::PathBu
 
 /// Reason's icon for the panel, kept beside the network's database.
 #[cfg(target_os = "macos")]
-fn icon() -> Option<std::path::PathBuf> {
+pub(super) fn icon() -> Option<std::path::PathBuf> {
     const ICON: &[u8] = include_bytes!("../../assets/reason.icns");
     let path = crate::paths::home().join("reason.icns");
     keep(&path, ICON).ok()?;
@@ -984,9 +1027,9 @@ mod tests {
         let unread = d.inner.lock().unwrap().store.unread(&asker).unwrap();
         assert!(unread.last().is_some_and(|m| m.approval.is_some() && m.body.starts_with("alex approved.")));
         // A reply typed in the pop-up is counted (it is signed as no approval): refused, and says so in one sentence.
-        let said = d.send_reply("codex:1", &asked.message, "not yet", None).await;
+        let said = d.send_reply("codex:1", &asked.message, "not yet", None, None).await;
         let loop_note = super::super::mail::LOOP_NOTE.trim_end_matches('.');
-        assert_eq!(said, format!(" (Couldn't send it to {asker}: {loop_note}.)"));
+        assert_eq!(said, Err(format!(" (Couldn't send it to {asker}: {loop_note}.)")));
     }
 
     #[test]
@@ -1125,6 +1168,8 @@ mod tests {
             cmd.args([
                 "-l",
                 "JavaScript",
+                "-e",
+                EDIT_MENU,
                 "-e",
                 &script,
                 "alex/api asks",

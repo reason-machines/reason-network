@@ -1013,7 +1013,8 @@ mod tests {
         assert!(s.redeem(&a, &open, "alex", b.public(), None, false).is_err());
         let mine = random_secret();
         s.invite(&a, &mine, 24, Some("alex".into()));
-        assert!(s.redeem(&a, &mine, "alice", b.public(), None, false).is_err());
+        let e = s.redeem(&a, &mine, "alice", b.public(), None, false).unwrap_err().to_string();
+        assert_eq!(crate::proto::invited_person(&e).as_deref(), Some("alex"), "{e}");
         s.redeem(&a, &mine, "alex", b.public(), None, false).unwrap();
     }
 

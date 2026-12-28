@@ -47,6 +47,17 @@ const CODEX_TURN_POLL: Duration = Duration::from_secs(2);
 /// a turn when the thread is resumed (Codex runs no hook before then). One gone longer waits for its next turn.
 const CODEX_RESUME_MS: i64 = 24 * 3_600_000;
 
+/// Who wrote what a session sends.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum By {
+    Agent,
+    /// This machine's person, in a pop-up: not shown back to them in one. `read`: whether the session has read the
+    /// message it answers.
+    Person {
+        read: bool,
+    },
+}
+
 /// How a session on this machine gets a message into its conversation.
 enum Channel {
     /// Its `reason network mcp` posts into Claude Code's session socket.
@@ -306,6 +317,7 @@ impl Daemon {
             approval,
             files,
             idempotency_key,
+            By::Agent,
             &mut may_have_dispatched,
         )
         .await
@@ -313,7 +325,7 @@ impl Daemon {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send_inner(
+    pub(super) async fn send_inner(
         self: &Arc<Self>,
         from: String,
         to: &str,
@@ -324,6 +336,7 @@ impl Daemon {
         approval: Option<Box<Signed<Approval>>>,
         files: Vec<Attachment>,
         idempotency_key: Option<String>,
+        by: By,
         may_have_dispatched: &mut bool,
     ) -> Result<SendResult> {
         if idempotency_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) {
@@ -415,7 +428,7 @@ impl Daemon {
                     files: Vec::new(),
                 };
                 *may_have_dispatched = true;
-                let (sent, note) = self.notify(&msg);
+                let (sent, note) = self.notify(&msg, true);
                 let state = if sent { "notified" } else { "not notified" };
                 res.recipients.push(Recipient { address: format!("{to}@{}", self.machine), state: state.into(), note });
                 for m in g.team.iter().flat_map(|t| t.active()).filter(|m| m.person == to) {
@@ -572,9 +585,16 @@ impl Daemon {
                     let _ = g.store.count(now, Counted::Received);
                 }
                 if notify && here && state != "refused" {
-                    note = format!("{note}; {}", self.notify(&msg).1);
+                    note = format!("{note}; {}", self.notify(&msg, true).1);
+                }
+                if self.cfg.popups && !here && state != "refused" && by == By::Agent {
+                    self.notify(&msg, false);
                 }
                 res.recipients.push(Recipient { address: shown, state, note });
+                // A correlated ZCode reply confirms receipt; hook stdout alone cannot prove host acceptance.
+                if by != (By::Person { read: false }) && res.recipients.last().is_some_and(|r| r.state != "refused") {
+                    let _ = g.store.ack_zcode_reply(&msg, &res.recipients.last().expect("just added").address);
+                }
                 let _ = g.store.send_outcome(&msg.id, &res.recipients.last().expect("just added").state);
             }
             // The durable outbox now owns remote retries. A lost API response returns this same receipt.
@@ -698,6 +718,8 @@ impl Daemon {
             "queued: delivered within seconds once the session is idle"
         } else if l.reg.agent == "cli" {
             "queued: it gets it the next time it listens"
+        } else if l.reg.agent == "zcode" {
+            "queued: after its next successful tool while working, or when it checks its inbox; no end-of-turn or idle wake-up"
         } else if !codex_turn
             && l.status.as_ref().is_some_and(|(s, _)| s == "idle")
             && !(l.reg.agent == "antigravity"
@@ -1121,7 +1143,7 @@ impl Daemon {
             if msg.to != self.person || sender != self.person {
                 bail!("a pop-up without a session is only for your own user");
             }
-            let (sent, note) = self.notify(&msg);
+            let (sent, note) = self.notify(&msg, true);
             return Ok((if sent { "notified" } else { "not notified" }.into(), note));
         };
         if person != self.person {
@@ -1218,7 +1240,12 @@ impl Daemon {
                 Some(key) => self.deliver(&mut g, &key, vec![msg.clone()], msg.wake),
                 None => self.deliver_offline(&mut g, remembered.as_ref(), vec![msg.clone()], msg.wake),
             };
-            if msg.notify { (state, format!("{note}; {}", self.notify(&msg).1)) } else { (state, note) }
+            // Only a sender that asked for the pop-up is told of it.
+            let popped = (msg.notify || self.cfg.popups).then(|| self.notify(&msg, true).1);
+            match popped.filter(|_| msg.notify) {
+                Some(popped) => (state, format!("{note}; {popped}")),
+                None => (state, note),
+            }
         };
         self.arrived.notify_waiters();
         // The sender's session can be answered right away, before its machine's next presence names it.
@@ -1311,7 +1338,9 @@ impl Daemon {
                 };
                 // By its current name: a rename while waiting frees the old one for another session.
                 let address = self.addr(&l.name);
-                let messages = g.pending(&address)?;
+                // ZCode hooks only lease mail; an explicit inbox read must also recover leased messages immediately.
+                let messages =
+                    if agent.as_deref() == Some("zcode") { g.store.unread(&address)? } else { g.pending(&address)? };
                 if !messages.is_empty() && !peek {
                     let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
                     let changed = g.store.mark_read(&ids, util::now_ms())?;
@@ -1658,6 +1687,25 @@ mod tests {
         let res = d.send("codex:1".into(), &to, "while idle", None, true, false, None, Vec::new()).await.unwrap();
         assert_eq!(res.recipients[0].state, "queued");
         assert!(res.recipients[0].note.contains("looks idle"), "{}", res.recipients[0].note);
+    }
+
+    /// setup installs no Stop hook for ZCode, nor one for its prompts.
+    #[tokio::test]
+    async fn mail_for_a_zcode_session_says_only_a_tool_or_its_inbox_shows_it() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let reg = SessionReg { agent: "zcode".into(), tier: Tier::Turn, cwd: "/work/web".into(), ..codex("zcode:1") };
+        let to = d.register(Some(2), reg, crate::git::GitInfo::default()).unwrap().address;
+        for status in ["busy", "idle"] {
+            {
+                let mut g = d.inner.lock().unwrap();
+                let l = g.live.get_mut("zcode:1").unwrap();
+                l.last_hook = Some(util::now_ms());
+                l.status = Some((status.into(), util::now_ms()));
+            }
+            let res = d.send("codex:1".into(), &to, status, None, true, false, None, Vec::new()).await.unwrap();
+            assert!(res.recipients[0].note.contains("after its next successful tool"), "{}", res.recipients[0].note);
+        }
     }
 
     /// A Stop that hands over mail keeps the turn going, and no hook says so: the session reads idle while it works. The
