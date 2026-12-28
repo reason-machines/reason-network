@@ -190,9 +190,6 @@ try:
         with sqlite3.connect(STATE / "network.db") as db:
             db.execute("DROP TRIGGER fail_ack")
     client.tool("check_inbox")
-    started = time.monotonic()
-    client.tool("check_inbox", {"wait_secs": 60})
-    check("ZCode inbox waits are bounded below 30 seconds", time.monotonic() - started < 8)
     run("send", address, "recover-after-timeout")
     daemon_pid = int((STATE / "daemon.lock").read_text().strip())
     suspend(daemon_pid)

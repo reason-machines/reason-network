@@ -320,9 +320,7 @@ impl ReasonNetworkMcp {
             Ok(k) => k,
             Err(e) => return Ok(failure(e)),
         };
-        let wait = a.wait_secs.unwrap_or(0);
-        let wait = if self.agent(&ctx.peer, Some(&ctx.meta)) == "zcode" { wait.min(5) } else { wait };
-        let req = Request::Inbox { key: key.clone(), wait_secs: wait, peek: true };
+        let req = Request::Inbox { key: key.clone(), wait_secs: a.wait_secs.unwrap_or(0), peek: true };
         let got = tokio::select! {
             r = self.link.call::<Inbox>(req) => r,
             _ = ctx.ct.cancelled() => Ok(Inbox { messages: Vec::new(), text: String::new() }),
