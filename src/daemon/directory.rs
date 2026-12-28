@@ -59,6 +59,8 @@ struct Cand {
     former: Option<String>,
     /// A session here that is in no directory (`mcp --no-register`): in no group, reached by its name only.
     unlisted: bool,
+    /// An idle Reason session: in no group, as each message to it starts a paid turn in the cloud.
+    idle_reason: bool,
 }
 
 enum Place {
@@ -482,6 +484,7 @@ impl Daemon {
                     place: Place::Local(Some(l.reg.key.clone())),
                     former: former.cloned(),
                     unlisted: l.unlisted,
+                    idle_reason: l.reg.agent == "reason" && l.status.as_ref().is_some_and(|(st, _)| st == "idle"),
                 });
             }
         }
@@ -499,6 +502,7 @@ impl Daemon {
                     place: Place::Local(None),
                     former: is_former,
                     unlisted: false,
+                    idle_reason: false,
                 });
             }
         }
@@ -516,6 +520,7 @@ impl Daemon {
                     place: Place::Remote(*id, rem.online),
                     former: None,
                     unlisted: false,
+                    idle_reason: s.agent == "reason" && s.status == "idle",
                 });
             }
             for n in rem.presence.known.iter().filter(|n| !names.contains(n.as_str())) {
@@ -528,6 +533,7 @@ impl Daemon {
                     place: Place::Remote(*id, rem.online),
                     former: None,
                     unlisted: false,
+                    idle_reason: false,
                 });
             }
         }
@@ -572,8 +578,15 @@ impl Daemon {
                 online: *online,
             },
         };
+        let left_out = std::cell::Cell::new(false);
         let live_matching = |f: &dyn Fn(&Cand) -> bool| -> Vec<Target> {
-            cands.iter().filter(|c| c.live && c.former.is_none() && !c.unlisted && f(c)).map(|c| target(c)).collect()
+            let (idle, found): (Vec<&Cand>, Vec<&Cand>) = cands
+                .iter()
+                .copied()
+                .filter(|c| c.live && c.former.is_none() && !c.unlisted && f(c))
+                .partition(|c| c.idle_reason);
+            left_out.set(!idle.is_empty());
+            found.into_iter().map(target).collect()
         };
 
         let targets = if spec == "*" {
@@ -615,6 +628,9 @@ impl Daemon {
         } else {
             self.pick(cands.iter().copied().filter(|c| c.name == spec).collect(), spec, &target)?
         };
+        if targets.is_empty() && left_out.get() {
+            bail!("only idle Reason sessions match '{to}', and a group message starts none: message one by its name");
+        }
         if targets.is_empty() {
             bail!("nobody matches '{to}' right now; run list_team (or `{CLI} who`) to see who is around");
         }
@@ -1299,6 +1315,36 @@ mod tests {
             "{e}"
         );
         assert_eq!(d.resolve(&g, &remotes, "alex/terminal@desk", None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_group_leaves_out_a_teammates_idle_reason_session() {
+        let cfg = crate::config::Config { person: Some("bob".into()), ..Default::default() };
+        let d = super::super::test_daemon(cfg);
+        let laptop = iroh::SecretKey::generate();
+        let mut team = crate::team::TeamState::found("acme", &d.person, &d.machine, &d.key);
+        team.put_member(&d.key, laptop.public(), "alex", "laptop", true);
+        d.inner.lock().unwrap().team = Some(team);
+        let session = |name: &str, agent: &str, status: &str| {
+            let mut s = d.row(name, agent, "~", None);
+            (s.tier, s.status) = (Tier::Push, status.into());
+            s
+        };
+        let sessions = vec![
+            session("working", "reason", "busy"),
+            session("waiting", "reason", "idle"),
+            session("api-codex", "codex", "idle"),
+        ];
+        let presence = Presence { sessions, ..Default::default() };
+        let remotes = HashMap::from([(laptop.public(), Remote { presence, last_seen: util::now_ms(), online: true })]);
+        let g = d.inner.lock().unwrap();
+        let found = |to: &str| -> Vec<String> {
+            d.resolve(&g, &remotes, to, None).unwrap().iter().map(|t| t.address()).collect()
+        };
+        for group in ["*", "alex/*"] {
+            assert_eq!(found(group), ["alex/working", "alex/api-codex"], "{group}");
+        }
+        assert_eq!(found("alex/waiting"), ["alex/waiting"]);
     }
 
     /// A hook of the Codex thread `t`, naming its rollout as Codex's hooks do.

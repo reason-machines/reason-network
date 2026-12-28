@@ -654,8 +654,9 @@ impl Daemon {
         if l.reg.agent == "reason" && l.retry.is_some_and(|(at, _)| Instant::now() < at) {
             return ("queued".into(), "queued: Reason didn't take the last delivery; it is retried shortly".into());
         }
-        // Each push into an idle Reason session starts a paid turn in the cloud: a message to a whole group (`*`,
-        // `alice/*`, `repo:api`) starts none, and goes in once the session works again.
+        // Each push into an idle Reason session starts a paid turn in the cloud. A group (`*`, `alice/*`, `repo:api`)
+        // leaves those out (see `resolve`), but one can still get its message: from an older engine, or by finishing just
+        // then. That starts no turn either, and goes in once the session works again.
         let idle = l.status.as_ref().is_some_and(|(st, _)| st == "idle");
         if l.reg.agent == "reason" && idle && msgs.iter().all(|m| m.via.is_some()) {
             return (
@@ -2337,6 +2338,45 @@ mod tests {
         assert_eq!(deliver(message("repo", Some("repo:api"))).0, "pushed");
         assert_eq!(reason_sent(&d, &log).await.len(), 2);
         let _ = std::fs::remove_dir_all(log.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_group_leaves_out_idle_reason_sessions_as_it_does_offline_ones() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:s"), crate::git::GitInfo::default()).unwrap();
+        let mut names = Vec::new();
+        for id in ["r1", "r2"] {
+            let reg = SessionReg {
+                agent: "reason".into(),
+                agent_session_id: Some(id.into()),
+                tier: Tier::Push,
+                cwd: "~".into(),
+                ..codex(&format!("reason:{id}"))
+            };
+            names.push(d.register(None, reg, crate::git::GitInfo::default()).unwrap().address);
+        }
+        let is = |id: &str, status: &str| {
+            let mut g = d.inner.lock().unwrap();
+            let l = g.live.get_mut(&format!("reason:{id}")).unwrap();
+            l.last_hook = Some(util::now_ms());
+            l.status = Some((status.into(), util::now_ms()));
+        };
+        let matches = |to: &str| {
+            let g = d.inner.lock().unwrap();
+            d.resolve(&g, &HashMap::new(), to, Some("codex:s"))
+                .map(|found| found.iter().map(|t| t.address()).collect::<Vec<_>>())
+                .map_err(|e| e.to_string())
+        };
+        is("r1", "busy");
+        is("r2", "idle");
+        for group in ["*".to_string(), format!("{}/*", d.person)] {
+            assert_eq!(matches(&group).unwrap(), [names[0].clone()], "{group}");
+        }
+        // By its name it is reached as before.
+        assert_eq!(matches(&names[1]).unwrap(), [names[1].clone()]);
+        is("r1", "idle");
+        let none = matches("*").unwrap_err();
+        assert!(none.starts_with("only idle Reason sessions match '*'"), "{none}");
     }
 
     /// A fake `codex` for `d` to run: it records each command, as `CODEX_HOME|arguments`, in a file of its own in the

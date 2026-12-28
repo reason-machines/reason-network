@@ -42,8 +42,6 @@ const FOLD_LIVE_MS: i64 = 24 * 3_600_000;
 const IDLE_ROWS: usize = 10;
 /// The most sessions a fold line names, the latest ones; the rest it counts.
 const FOLD_NAMES: usize = 20;
-/// The most recipients of a message with the same outcome that get a line each.
-const SAME_NOTE: usize = 5;
 
 /// Whether a directory asked for this way folds its long-idle rows: the plain list does, and a filter or `all` gives
 /// every session its row.
@@ -54,7 +52,7 @@ pub fn folds(filter: Option<&str>, all: bool) -> bool {
 /// The rows `directory` leaves out for a line that names them, when a computer has more than one: sessions that can
 /// be messaged and have been idle, or up without a word on what they do, for long. Never the caller's own, one with
 /// unread mail, or a busy or offline one. Beyond its computer's `IDLE_ROWS` latest, an idle one is left out however
-/// short it has been idle, with unread mail too: a message to everyone waits in each idle Reason session.
+/// short it has been idle, with unread mail too: an older engine's message to everyone waits in each idle Reason one.
 fn folded(d: &Directory, now: i64) -> Vec<bool> {
     let long_idle = |s: &SessionInfo| {
         let limit = match s.status.as_str() {
@@ -332,17 +330,7 @@ pub fn quoted(words: &str, max: usize) -> Option<String> {
 
 pub fn send_result(r: &SendResult) -> String {
     let mut out = String::new();
-    for (i, rc) in r.recipients.iter().enumerate() {
-        // A message to everyone waits in each idle Reason session, for the same reason: one line for them.
-        let same: Vec<usize> = (0..r.recipients.len()).filter(|&j| r.recipients[j].note == rc.note).collect();
-        if same.len() > SAME_NOTE {
-            if same[0] == i {
-                let names: Vec<&str> = same[..SAME_NOTE].iter().map(|&j| r.recipients[j].address.as_str()).collect();
-                let (names, more) = (names.join(", "), same.len() - SAME_NOTE);
-                let _ = writeln!(out, "→ {names} and {more} more: {}", util::one_line(&rc.note, 600));
-            }
-            continue;
-        }
+    for rc in &r.recipients {
         // Room for another machine's note (300 characters), its quotes and its name, and then the burst notice.
         let _ = writeln!(out, "→ {}: {}", rc.address, util::one_line(&rc.note, 600));
     }
@@ -811,7 +799,7 @@ mod tests {
             names.iter().zip(1..).map(|(n, age)| (n.as_str(), "idle", age)).collect();
         rows.push(("work", "busy", 1));
         let mut d = bobs_sessions(&rows);
-        // A message to everyone waits in each idle one.
+        // An older engine's message to everyone waits in each idle one.
         d.sessions.iter_mut().filter(|s| s.status == "idle").for_each(|s| s.unread = 1);
         for out in [directory_for_agent(&d, true), directory(&d, false, true, Paint::PLAIN)] {
             let at = |name: &str| out.lines().position(|l| l.starts_with(&format!("  {name} ")));
@@ -821,19 +809,6 @@ mod tests {
         }
         // `all` or a filter still gives each its row.
         assert!(names.iter().all(|n| has_row(&directory_for_agent(&d, false), n)));
-    }
-
-    #[test]
-    fn many_recipients_with_one_outcome_share_a_line() {
-        let to = |name: String, note: &str| Recipient { address: name, state: "queued".into(), note: note.into() };
-        let mut r = SendResult { ids: Vec::new(), recipients: vec![to("bob/web".into(), "delivered")] };
-        r.recipients.extend((0..5).map(|i| to(format!("bob/s{i}"), "queued: idle")));
-        assert_eq!(send_result(&r).lines().count(), 6);
-        r.recipients.push(to("bob/s5".into(), "queued: idle"));
-        assert_eq!(
-            send_result(&r),
-            "→ bob/web: delivered\n→ bob/s0, bob/s1, bob/s2, bob/s3, bob/s4 and 1 more: queued: idle\n"
-        );
     }
 
     #[test]

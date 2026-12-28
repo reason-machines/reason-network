@@ -51,7 +51,7 @@ vibes    alex        alex-mbp     api-claude   (claude-code, acme/api@feat/auth,
 | `*` | everyone |
 
 The groups (`alice/*`, `repo:`, `*`, with or without `@machine`) are for a person at a terminal: agents message
-one session.
+one session. They leave out idle Reason sessions, each of which would start a paid turn in the cloud: message one by name.
 
 Session names default to `<repo-or-dir>-<agent>` (`api-claude`), get `-2`, `-3` on collision, and can be
 renamed by the agent.
@@ -419,7 +419,7 @@ The hard part. Each session advertises a **delivery tier** so senders know when 
 | opencode | push | Plugin (one file for 1.x and 2.x): `client.session.promptAsync` (1.x), `ctx.session.prompt` (2.x, where busy/idle come from `session.execution.*` events). |
 | pi | push | Extension (`~/.pi/agent/extensions/reason-network.ts`): registers the MCP server per session (`deferred`, with `REASON_NETWORK_SESSION`), `sendUserMessage` (`deliverAs: "steer"` mid-run, a new turn when idle), busy/idle from `agent_start`/`agent_settled`, the session name as `doing`. |
 | Hermes | pull by default; optional push | Native profile plugin over `reason-network bridge`. Explicit wake uses Hermes's permission-checked input queue and captured conversation route. Requires the companion, unreleased Hermes session APIs; see [setup and delivery](integrations/hermes/README.md). Queue acceptance acknowledges delivery, without claiming model completion; rejection leaves mail unread. |
-| Reason | push | Its agent runs in Reason's cloud: when `reason = true`, the daemon lists the newest sessions this person started that aren't archived, idle between replies. The CLI's relay, which it keeps running, prints them (the 100 newest); where it doesn't, `reason session list --json` gives the ones at work only, as that list also holds sessions others started. It sends with `reason session send`, which starts an idle one. A message to a group starts none: it goes in when the session next works. `who --json` gives each one's id in Reason as `reason_session`, on teammates' computers too, so they can open it there if Reason lets them. Replies go through the CLI: `reason-network send <to> --from <its address>`. |
+| Reason | push | Its agent runs in Reason's cloud: when `reason = true`, the daemon lists the newest sessions this person started that aren't archived, idle between replies. The CLI's relay, which it keeps running, prints them (the 100 newest); where it doesn't, `reason session list --json` gives the ones at work only, as that list also holds sessions others started. It sends with `reason session send`, which starts an idle one. Mail that waits, such as after a push that failed, starts one only within a day of being sent; older mail goes in when the session next works. Groups leave idle ones out. `who --json` gives each one's id in Reason as `reason_session`, on teammates' computers too, so they can open it there if Reason lets them. Replies go through the CLI: `reason-network send <to> --from <its address>`. |
 | Amp | push | Plugin: `thread.appendUserMessage(…, {steer:true})`. |
 | Cursor | turn | `postToolUse` `additional_context`; `stop` `followup_message`. Idle: background `reason-network wait`. |
 | Gemini CLI | turn | `BeforeAgent` / `AfterTool` `additionalContext`; `AfterAgent` deny continues with mail. Idle waits for the next prompt. |

@@ -27,6 +27,12 @@ const EVERY: Duration = Duration::from_secs(15);
 /// The relay lists the sessions as often. Not heard for this long (an older CLI, a relay that stopped or hangs), the
 /// daemon lists them itself.
 const RELAY_QUIET: Duration = Duration::from_secs(50);
+/// The most sessions listed here, the newest: as many as the relay reads, however many a later one prints. Presence takes
+/// 200 of a computer, its other agents included.
+const LISTED: usize = 100;
+/// Mail that waits starts an idle session only while it is this new. Older mail, such as replies from before finished
+/// sessions were listed, goes in when the session next works.
+const START_MS: i64 = 24 * 3_600_000;
 /// What the loop reads of each session. With only these, Reason answers "unchanged" (the CLI keeps the last page)
 /// until one of them changes, instead of sending every session's prompt and usage every 15 s.
 const FIELDS: &str = "title,repo,branch,status,finished_at,is_archived";
@@ -171,11 +177,14 @@ impl Daemon {
     }
 
     /// Makes the sessions of `list` the ones listed here, and sends them the mail that waits. With `idle`, those between
-    /// replies too: only for a list of the sessions this person started.
+    /// replies too: only for a list of the sessions this person started. The newest come first, and only `LISTED` count.
     fn take_list(self: &Arc<Self>, list: &Value, idle: bool) -> Result<()> {
         let live: Vec<&Value> = list["items"]
             .as_array()
-            .map(|a| a.iter().filter(|s| s["is_archived"] != true && (idle || s["finished_at"].is_null())).collect())
+            .map(|a| {
+                let listed = |s: &&Value| s["is_archived"] != true && (idle || s["finished_at"].is_null());
+                a.iter().filter(listed).take(LISTED).collect()
+            })
             .unwrap_or_default();
 
         let now = util::now_ms();
@@ -220,10 +229,12 @@ impl Daemon {
                     l.status = Some((status.to_string(), finished.unwrap_or(now)));
                 }
             }
-            // Mail a failed push left behind goes out again.
-            let address = g.live.get(&key).map(|l| self.addr(&l.name));
-            if let Some(address) = address {
-                let waiting: Vec<_> = g.pending(&address)?.into_iter().filter(|m| m.wake).collect();
+            // Mail a failed push left behind goes out again, but old mail starts no idle session.
+            let at =
+                g.live.get(&key).map(|l| (self.addr(&l.name), l.status.as_ref().is_some_and(|(st, _)| st == "idle")));
+            if let Some((address, idle)) = at {
+                let goes = |m: &Message| m.wake && !(idle && now - m.sent_at > START_MS);
+                let waiting: Vec<_> = g.pending(&address)?.into_iter().filter(goes).collect();
                 if !waiting.is_empty() {
                     self.deliver(&mut g, &key, waiting, true);
                 }
@@ -411,6 +422,56 @@ mod tests {
         let l = &g.live["reason:r-1"];
         assert!(l.name == name && l.retry.is_none(), "{}", l.name);
         assert_eq!(g.store.unread_count(&d.addr(&name)).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn old_mail_starts_no_idle_session_and_goes_in_when_it_next_works() {
+        let d = reason_daemon();
+        // Where pushes go: it takes each message.
+        let stub = Stub::running("no", "exit 0".into());
+        d.fake_bins.lock().unwrap().insert("reason", stub.bin.clone());
+        relay_lists(&d, listed("exit", DONE, false));
+        let to = d.addr(&d.inner.lock().unwrap().live["reason:r-1"].name);
+        let leave = |id: &str, age: i64| {
+            let mut m = Message {
+                id: id.into(),
+                from: "bob/terminal".into(),
+                from_agent: None,
+                from_repo: None,
+                to: to.clone(),
+                via: None,
+                reply_to: None,
+                body: "still there?".into(),
+                wake: true,
+                notify: false,
+                sent_at: util::now_ms() - age,
+                approval: None,
+                files: Vec::new(),
+            };
+            d.inner.lock().unwrap().store.insert(&mut m, false).unwrap();
+        };
+        let going = || d.inner.lock().unwrap().in_flight.keys().cloned().collect::<HashSet<String>>();
+        leave("old", START_MS + 60_000);
+        relay_lists(&d, listed("exit", DONE, false));
+        assert!(going().is_empty());
+        // A push that failed within the day still goes out again, alone.
+        leave("new", START_MS - 60_000);
+        relay_lists(&d, listed("exit", DONE, false));
+        assert_eq!(going(), HashSet::from(["new".to_string()]));
+        relay_lists(&d, listed("running", None, false));
+        assert!(going().contains("old"));
+    }
+
+    #[tokio::test]
+    async fn however_many_the_relay_prints_the_newest_hundred_are_listed() {
+        let d = reason_daemon();
+        let item = |i: usize| serde_json::json!({"session_id": format!("r-{i}"), "status": "exit", "finished_at": DONE, "is_archived": i == 0});
+        relay_lists(&d, (0..150).map(item).collect());
+        let g = d.inner.lock().unwrap();
+        assert_eq!(g.live.len(), LISTED);
+        // The archived one takes no place.
+        assert!(!g.live.contains_key("reason:r-0") && g.live.contains_key("reason:r-100"));
+        assert!(!g.live.contains_key("reason:r-101"));
     }
 
     #[tokio::test]
