@@ -228,6 +228,7 @@ function run([title, body, secs, place, icon, hint]) {
     "end:": on(() => app.terminate(null)),
     "late:": on(() => { if (hint && Date.now() < until && (panel.isKeyWindow || note.stringValue.js.trim())) wait(); else app.terminate(null) }),
     "used:": on(() => { panel.level = IN_USE }),
+    "mouse:": on(() => { panel.ignoresMouseEvents = false }),
     "reply:": on(() => {
       const reply = note.stringValue.js.trim()
       if (!reply) return
@@ -281,10 +282,8 @@ function run([title, body, secs, place, icon, hint]) {
   const area = $.NSScreen.mainScreen.visibleFrame
   const down = 16 + 36 * Number(place)
   let [x, top] = [area.origin.x + area.size.width - 416, area.origin.y + area.size.height - down]
-  // Further left if it would cover a pop-up the person is writing in, or open under their pointer: there, one with a
-  // reply box can take the keyboard from whatever they are typing in.
-  const pointer = $.NSEvent.mouseLocation
-  const busy = [[pointer.x, pointer.y, 0, 0]]
+  // Further left if it would cover a pop-up the person is writing in.
+  const busy = []
   const screen = $.NSScreen.screens.objectAtIndex(0).frame.size.height
   for (const w of ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)))) {
     const b = w.kCGWindowBounds
@@ -294,6 +293,10 @@ function run([title, body, secs, place, icon, hint]) {
   const free = (x) => busy.every(([bx, by, bw, bh]) => bx > x + width || bx + bw < x || by > top || by + bh < top - height)
   for (let left = x; left >= area.origin.x; left -= 416) if (free(left)) { x = left; break }
   panel.setFrameTopLeftPoint($.NSMakePoint(x, top))
+  // Opening under the mouse pointer, a panel with a text box takes the keyboard after all, and what the person is typing
+  // elsewhere is lost. Not if it gets the mouse only once it is up.
+  panel.ignoresMouseEvents = true
+  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.5, target, "mouse:", null, false)
   panel.orderFrontRegardless
   // Not NSSound: under the login service that can ask for the microphone, and hold the window back until it's answered.
   const sound = Ref()
@@ -637,14 +640,17 @@ mod mac_tests {
     /// Runs the window, invisible and silent, up for `secs` seconds, with `press` run as it opens: how long it was up,
     /// and what it printed.
     fn shown_for(secs: u32, hint: Option<&str>, press: &str) -> (Duration, String) {
-        shown_at(secs, hint, press, "$.NSEvent.mouseLocation")
+        shown_beside(OPEN, secs, hint, press)
     }
 
-    fn shown_at(secs: u32, hint: Option<&str>, press: &str, pointer: &str) -> (Duration, String) {
+    /// The windows on the screen, as the script asks for them.
+    const OPEN: &str = "ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)))";
+
+    fn shown_beside(open: &str, secs: u32, hint: Option<&str>, press: &str) -> (Duration, String) {
         let mut script = WINDOW.to_string();
         for (from, to) in [
             ("\n  app.run\n", format!("\n{press}  app.run\n").as_str()),
-            ("$.NSEvent.mouseLocation", pointer),
+            (OPEN, open),
             ("  panel.orderFrontRegardless\n", "  panel.alphaValue = 0\n"),
             ("  $.AudioServicesPlaySystemSound(sound[0])\n", ""),
         ] {
@@ -704,13 +710,32 @@ mod mac_tests {
     }
 
     #[test]
-    fn the_window_opens_beside_the_pointer_not_under_it() {
-        for (pointer, left) in [("$.NSMakePoint(-1e6, -1e6)", "0"), ("$.NSMakePoint(x + 200, top - 100)", "416")] {
-            let print = "  $.NSFileHandle.fileHandleWithStandardOutput.writeData($(String(\
-                         area.origin.x + area.size.width - 416 - panel.frame.origin.x)).dataUsingEncoding(4))\n";
-            let (_, out) = shown_at(1, None, print, pointer);
-            assert_eq!(out.trim(), left, "{pointer}");
+    fn the_window_opens_beside_one_in_use() {
+        let print = "  $.NSFileHandle.fileHandleWithStandardOutput.writeData($(String(\
+                     area.origin.x + area.size.width - 416 - panel.frame.origin.x)).dataUsingEncoding(4))\n";
+        for (layer, left) in [("3", "0"), ("IN_USE", "416")] {
+            let open = format!(
+                "[{{ kCGWindowOwnerName: \"osascript\", kCGWindowLayer: {layer}, \
+                 kCGWindowBounds: {{ X: x, Y: screen - top + 36, Width: 400, Height: 200 }} }}]"
+            );
+            let (_, out) = shown_beside(&open, 1, None, print);
+            assert_eq!(out.trim(), left, "{layer}");
         }
+    }
+
+    /// Under the pointer, with the mouse, it would take the keyboard. That itself only a real screen shows.
+    #[test]
+    fn the_window_opens_without_the_mouse_and_gets_it_after() {
+        let press = r#"
+  ObjC.registerSubclass({ name: "Press", methods: { "press:": on(() => {
+    note.stringValue = `${opened} ${panel.ignoresMouseEvents}`
+    target.performSelectorWithObject("reply:", null)
+  }) } })
+  const opened = panel.ignoresMouseEvents
+  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(1, $.Press.alloc.init, "press:", null, false)
+"#;
+        let (_, out) = shown_for(60, Some("Reply to bob/web"), press);
+        assert_eq!(parse(&out).unwrap().1, "true false");
     }
 
     #[test]
