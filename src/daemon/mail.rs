@@ -36,6 +36,8 @@ const BURST_NOTICE: usize = 12;
 /// More than this in `LOOP_WINDOW` is no work any more but a loop, and refused.
 const LOOP_LIMIT: usize = 100;
 const LOOP_WINDOW: Duration = Duration::from_secs(600);
+/// Why a command that took no answer in time failed: it may have done its work all the same.
+pub(super) const TIMED_OUT: &str = "timed out";
 /// The most times a day messages start one finished Reason session.
 const STARTS: usize = 10;
 /// What a machine answers, a second time, for a held message once its person settles it (see `Daemon::answer_held`).
@@ -786,8 +788,7 @@ impl Daemon {
 
     /// Whether `m` may start the finished Reason session `key`, on its person's credits; if not, why. The person's own
     /// agents and terminal may. A teammate may only answer it: on the workspace's own network, within a day of its writing
-    /// to them. No group message does (`resolve` leaves these sessions out, but an older engine's comes, or one finishes
-    /// just then), nor mail older than a day, and nothing does more than `STARTS` times a day, so two sessions can't
+    /// to them. No group message does, nor mail older than a day, and nothing does more than `STARTS` times a day, so two sessions can't
     /// answer each other for ever.
     fn starts(&self, g: &Inner, key: &str, m: &Message, now: i64) -> std::result::Result<(), String> {
         let since = now - super::reason::DAY_MS;
@@ -1031,7 +1032,7 @@ impl Daemon {
                             Ok(Ok(o)) if o.status.success() => return Ok(()),
                             Ok(Ok(o)) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
                             Ok(Err(e)) => e.to_string(),
-                            Err(_) => "timed out".into(),
+                            Err(_) => TIMED_OUT.into(),
                         };
                         // An older Codex refuses the flag before it queues anything: again without it.
                         let unknown = why.contains(&format!("unexpected argument '{RESUME}'"));
@@ -1084,8 +1085,8 @@ impl Daemon {
             // Reason has no hooks to fall back on: its sync pushes again, backing off (15 s doubling to 30 min).
             Err(why) if bin == "reason" => {
                 let who = self.logged(&g, key);
-                // It started nothing.
-                if let Some(starts) = g.starts.get_mut(key) {
+                // It started nothing, unless it timed out: Reason may have taken it.
+                if let Some(starts) = g.starts.get_mut(key).filter(|_| why != TIMED_OUT) {
                     starts.retain(|(_, id)| !ids.contains(id));
                 }
                 if let Some(l) = g.live.get_mut(key) {
@@ -2387,46 +2388,6 @@ mod tests {
         assert_eq!(deliver(message("repo", Some("repo:api"))).0, "pushed");
         assert_eq!(reason_sent(&d, &log).await.len(), 2);
         let _ = std::fs::remove_dir_all(log.parent().unwrap());
-    }
-
-    #[tokio::test]
-    async fn a_group_leaves_out_finished_reason_sessions_as_it_does_offline_ones() {
-        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
-        d.register(Some(1), codex("codex:s"), crate::git::GitInfo::default()).unwrap();
-        let mut names = Vec::new();
-        for id in ["r1", "r2"] {
-            let reg = SessionReg {
-                agent: "reason".into(),
-                agent_session_id: Some(id.into()),
-                tier: Tier::Push,
-                cwd: "~".into(),
-                ..codex(&format!("reason:{id}"))
-            };
-            names.push(d.register(None, reg, crate::git::GitInfo::default()).unwrap().address);
-        }
-        let is = |id: &str, status: &str| {
-            let mut g = d.inner.lock().unwrap();
-            let l = g.live.get_mut(&format!("reason:{id}")).unwrap();
-            l.last_hook = Some(util::now_ms());
-            l.status = Some((status.into(), util::now_ms()));
-            l.finished = status == "idle";
-        };
-        let matches = |to: &str| {
-            let g = d.inner.lock().unwrap();
-            d.resolve(&g, &HashMap::new(), to, Some("codex:s"))
-                .map(|found| found.iter().map(|t| t.address()).collect::<Vec<_>>())
-                .map_err(|e| e.to_string())
-        };
-        is("r1", "busy");
-        is("r2", "idle");
-        for group in ["*".to_string(), format!("{}/*", d.person)] {
-            assert_eq!(matches(&group).unwrap(), [names[0].clone()], "{group}");
-        }
-        // By its name it is reached as before.
-        assert_eq!(matches(&names[1]).unwrap(), [names[1].clone()]);
-        is("r1", "idle");
-        let none = matches("*").unwrap_err();
-        assert!(none.starts_with("only finished Reason sessions match '*'"), "{none}");
     }
 
     /// A fake `codex` for `d` to run: it records each command, as `CODEX_HOME|arguments`, in a file of its own in the

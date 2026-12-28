@@ -218,7 +218,8 @@ struct Live {
     status: Option<(String, i64)>,
     last_hook: Option<i64>,
     /// A Reason session that has replied and waits for its next message, each of which starts a paid turn in the cloud.
-    /// It is idle to the agents here, in no group, and teammates' machines hear its name only, as an `unlisted` one's.
+    /// It is idle to the agents here, in no group and in no other list, and teammates' machines hear its name only, as
+    /// an `unlisted` one's.
     finished: bool,
     /// The rollouts a Codex session's hooks named since they last said it is busy (its own and its subagents', whose
     /// hooks run as its own), and how far each was read at the last such hook. No Stop hook runs when a turn fails or

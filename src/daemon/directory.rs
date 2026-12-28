@@ -59,8 +59,6 @@ struct Cand {
     former: Option<String>,
     /// A session here that is in no directory (`mcp --no-register`): in no group, reached by its name only.
     unlisted: bool,
-    /// A finished Reason session here (see `Live::finished`): in no group.
-    finished: bool,
 }
 
 enum Place {
@@ -69,7 +67,9 @@ enum Place {
 }
 
 impl Daemon {
-    /// This machine's sessions: running ones, plus (if `unmanaged`) Claude Code sessions without Reason Network.
+    /// This machine's sessions: running ones, plus (if `unmanaged`) Claude Code sessions without Reason Network. Finished
+    /// Reason sessions (see `Live::finished`) only where `me`, a session here, asks: without one the rows may be for a
+    /// teammate, as presence is, and the `who` with which the CLI's relay answers Reason's cloud agents.
     pub(super) async fn local_rows(self: &Arc<Self>, me: Option<&str>, unmanaged: bool) -> Result<Vec<SessionInfo>> {
         // Sessions of Claude Code run with another `CLAUDE_CONFIG_DIR` than ours are listed in that directory.
         let dirs: Vec<std::path::PathBuf> = {
@@ -190,7 +190,7 @@ impl Daemon {
             let in_registry = claude.iter().find(|c| claude_match(c, &l.reg));
             matched.extend(in_registry.map(|c| c.pid));
             // In no directory (`mcp --no-register`): no row, nor one for its Claude Code process.
-            if l.unlisted {
+            if l.unlisted || (l.finished && me.is_none()) {
                 continue;
             }
             if let Some(c) = in_registry
@@ -356,11 +356,9 @@ impl Daemon {
         // A session's former default name (see `Live::former`) reaches it from teammates' machines too, and stays its
         // own on the person's other machines: a live one's, and an offline one's while its name is kept.
         let offline_formers = g.store.formers().unwrap_or_default();
-        // So does the name of a live session that is in no directory (`mcp --no-register`), which is not among
-        // `sessions`, and of a finished Reason session, which is taken out here: teammates' machines hear it as they do
-        // an offline session's, so a reply to what it sent reaches it and nobody is shown it.
-        let finished: HashSet<&str> = g.live.values().filter(|l| l.finished).map(|l| l.name.as_str()).collect();
-        sessions.retain(|s| s.agent != "reason" || !finished.contains(s.name.as_str()));
+        // So does the name of a live session that is in no directory (`mcp --no-register`), and of a finished Reason
+        // session, neither of which is among `sessions`: teammates' machines hear it as they do an offline session's, so
+        // a reply to what it sent reaches it and nobody is shown it.
         let unlisted = g.live.values().filter(|l| l.unlisted || l.finished).map(|l| l.name.clone());
         let formers: Vec<String> = g.live.values().filter_map(|l| l.former.clone()).chain(unlisted).collect();
         let kept: Vec<String> = formers
@@ -486,7 +484,6 @@ impl Daemon {
                     place: Place::Local(Some(l.reg.key.clone())),
                     former: former.cloned(),
                     unlisted: l.unlisted,
-                    finished: l.finished,
                 });
             }
         }
@@ -504,7 +501,6 @@ impl Daemon {
                     place: Place::Local(None),
                     former: is_former,
                     unlisted: false,
-                    finished: false,
                 });
             }
         }
@@ -522,7 +518,6 @@ impl Daemon {
                     place: Place::Remote(*id, rem.online),
                     former: None,
                     unlisted: false,
-                    finished: false,
                 });
             }
             for n in rem.presence.known.iter().filter(|n| !names.contains(n.as_str())) {
@@ -535,7 +530,6 @@ impl Daemon {
                     place: Place::Remote(*id, rem.online),
                     former: None,
                     unlisted: false,
-                    finished: false,
                 });
             }
         }
@@ -580,15 +574,8 @@ impl Daemon {
                 online: *online,
             },
         };
-        let left_out = std::cell::Cell::new(false);
         let live_matching = |f: &dyn Fn(&Cand) -> bool| -> Vec<Target> {
-            let (finished, found): (Vec<&Cand>, Vec<&Cand>) = cands
-                .iter()
-                .copied()
-                .filter(|c| c.live && c.former.is_none() && !c.unlisted && f(c))
-                .partition(|c| c.finished);
-            left_out.set(!finished.is_empty());
-            found.into_iter().map(target).collect()
+            cands.iter().filter(|c| c.live && c.former.is_none() && !c.unlisted && f(c)).map(|c| target(c)).collect()
         };
 
         let targets = if spec == "*" {
@@ -630,11 +617,6 @@ impl Daemon {
         } else {
             self.pick(cands.iter().copied().filter(|c| c.name == spec).collect(), spec, &target)?
         };
-        if targets.is_empty() && left_out.get() {
-            bail!(
-                "only finished Reason sessions match '{to}', and a group message starts none: message one by its name"
-            );
-        }
         if targets.is_empty() {
             bail!("nobody matches '{to}' right now; run list_team (or `{CLI} who`) to see who is around");
         }

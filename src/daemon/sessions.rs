@@ -217,7 +217,6 @@ impl Daemon {
                     since: now,
                     status: None,
                     last_hook: None,
-                    finished: false,
                     busy_turns: Vec::new(),
                     push_failed: false,
                     transcript: None,
@@ -231,6 +230,7 @@ impl Daemon {
                     told_renamed: former.as_ref().is_some_and(|(_, told)| *told),
                     former: former.map(|(f, _)| f),
                     unlisted,
+                    finished: false,
                 },
             );
             self.presence_changed();

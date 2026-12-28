@@ -166,33 +166,6 @@ pub fn utc(ms: i64) -> String {
     format!("{year}-{month:02}-{day:02} {:02}:{:02} UTC", mins / 60, mins % 60)
 }
 
-/// The time an RFC 3339 UTC timestamp (`2026-10-25T03:04:05.678Z`, as Reason writes them) names, in ms; `None` for any
-/// other text.
-pub fn from_utc(at: &str) -> Option<i64> {
-    let (date, time) = at.strip_suffix('Z')?.split_once('T')?;
-    let numbers = |s: &str, by: char| s.split(by).map(|n| n.parse::<i64>().ok()).collect::<Option<Vec<_>>>();
-    let (clock, fraction) = time.split_once('.').unwrap_or((time, "0"));
-    let ([year, month, day], [hour, min, sec]) =
-        (<[i64; 3]>::try_from(numbers(date, '-')?).ok()?, { <[i64; 3]>::try_from(numbers(clock, ':')?).ok()? });
-    if !(1970..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || !(0..24).contains(&hour)
-        || !(0..60).contains(&min)
-        || !(0..=60).contains(&sec)
-        || !fraction.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    // Days since 1970-01-01, by Howard Hinnant's `days_from_civil` (`utc` goes the other way).
-    let y = year - i64::from(month <= 2);
-    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
-    let ms: i64 = format!("{fraction:0<3}").get(..3)?.parse().ok()?;
-    Some((((days * 24 + hour) * 60 + min) * 60 + sec) * 1000 + ms)
-}
-
 pub fn tilde(path: &str) -> String {
     let home = crate::paths::user_home();
     match Path::new(path).strip_prefix(&home) {
@@ -754,15 +727,6 @@ mod tests {
         assert_eq!(utc(951_782_400_000), "2000-02-29 00:00 UTC");
         assert_eq!(utc(1_793_243_096_000), "2026-10-29 03:04 UTC");
         assert_eq!(utc(-60_000), "1969-12-31 23:59 UTC");
-        assert_eq!(from_utc("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(from_utc("2000-02-29T00:00:00.000Z"), Some(951_782_400_000));
-        assert_eq!(from_utc("2026-12-27T22:40:59.314Z"), Some(1_798_411_259_314));
-        assert_eq!(from_utc("2026-12-27T22:40:59.3Z"), Some(1_798_411_259_300));
-        for other in
-            ["", "soon", "2026-12-27", "2026-13-01T00:00:00Z", "2026-12-27T22:40:59+01:00", "2026-12-27T22:40:59.é1Z"]
-        {
-            assert_eq!(from_utc(other), None, "{other}");
-        }
     }
 
     #[test]

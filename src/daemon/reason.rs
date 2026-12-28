@@ -177,10 +177,6 @@ impl Daemon {
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
         }
-        // The relay may have spoken meanwhile, as at a start: its list has the finished ones, which this one would drop.
-        if self.relay_lists() {
-            return Ok(());
-        }
         self.take_list(&serde_json::from_slice(&out.stdout)?, false)
     }
 
@@ -194,7 +190,7 @@ impl Daemon {
         if finished {
             let wrote = self.inner.lock().unwrap().store.wrote_since(now - DAY_MS)?;
             replied.retain(|s| session_key(s).is_some_and(|key| wrote.contains(&key)));
-            replied.sort_by_key(|s| std::cmp::Reverse(s["finished_at"].as_str().and_then(util::from_utc)));
+            replied.sort_by_key(|s| std::cmp::Reverse(s["finished_at"].as_str()));
             live.extend(replied.into_iter().take(FINISHED));
         }
 
@@ -233,10 +229,8 @@ impl Daemon {
                 l.doing = title;
                 l.finished = !s["finished_at"].is_null();
                 let status = if s["status"].as_str() == Some("running") { "busy" } else { "idle" };
-                // Idle since its last reply, not since this daemon first saw it: a restart makes no old one look new.
-                let finished = s["finished_at"].as_str().and_then(util::from_utc).filter(|_| status == "idle");
-                if l.status.as_ref().is_none_or(|(st, at)| st != status || finished.is_some_and(|f| f != *at)) {
-                    l.status = Some((status.to_string(), finished.unwrap_or(now)));
+                if l.status.as_ref().is_none_or(|(st, _)| st != status) {
+                    l.status = Some((status.to_string(), now));
                 }
             }
             // Mail a failed push left behind goes out again, and what waited for it to work.
@@ -412,7 +406,7 @@ mod tests {
         let d = reason_daemon();
         let sync = async |items: Value| {
             relay_lists(&d, items);
-            let rows = d.local_rows(None, false).await.unwrap();
+            let rows = d.local_rows(Some("codex:own"), false).await.unwrap();
             rows.into_iter().map(|r| (r.reason_session.unwrap(), r.status, r.since.unwrap())).collect::<Vec<_>>()
         };
         let before = util::now_ms();
@@ -420,8 +414,9 @@ mod tests {
         assert!(rows.len() == 1 && rows[0].0 == "r-1" && rows[0].1 == "busy" && rows[0].2 >= before, "{rows:?}");
         let name = d.inner.lock().unwrap().live["reason:r-1"].name.clone();
         wrote(&d, "r-1", "bob/web", 60_000);
-        // It replied: idle since then, however late this daemon saw it, and under the same name.
-        assert_eq!(sync(listed("exit", DONE, false)).await, [("r-1".into(), "idle".into(), 1_798_411_259_314)]);
+        // It replied: idle, and under the same name.
+        let rows = sync(listed("exit", DONE, false)).await;
+        assert!(rows.len() == 1 && rows[0].0 == "r-1" && rows[0].1 == "idle" && rows[0].2 >= before, "{rows:?}");
         assert_eq!(d.inner.lock().unwrap().live["reason:r-1"].name, name);
         assert_eq!(sync(listed("running", None, false)).await[0].1, "busy");
         assert_eq!(sync(listed("exit", DONE, true)).await, []);
@@ -515,8 +510,13 @@ mod tests {
         assert_eq!(d.presence().await.sessions.len(), 1);
         wrote(&d, "r-1", "bob/web", 60_000);
         says(true.into(), listed("exit", DONE, false));
-        // The person's own agents see it idle; teammates' machines hear its name only, so an answer reaches it.
-        assert_eq!(d.local_rows(None, false).await.unwrap()[0].status, "idle");
+        // The person's own agents see it idle. A `who` that names no session may be asked for a teammate (the CLI's relay
+        // answers Reason's cloud agents with it), and teammates' machines hear its name only, so an answer reaches it.
+        assert_eq!(d.who(Some("codex:own".into()), None, false).await.unwrap().sessions[0].status, "idle");
+        for all in [false, true] {
+            let shown = d.who(None, None, all).await.unwrap().sessions;
+            assert!(shown.is_empty(), "{shown:?}");
+        }
         let name = d.inner.lock().unwrap().live["reason:r-1"].name.clone();
         let presence = d.presence().await;
         assert!(presence.sessions.is_empty() && presence.known.contains(&name) && presence.kept.contains(&name));
@@ -530,8 +530,9 @@ mod tests {
             d.deliver(&mut g, "reason:r-1", vec![m], true)
         };
         assert_eq!(send("bob/web").0, "pushed");
-        // One it never wrote to, and one whose name only begins like that of someone it did.
-        for cold in ["eve/web", "bo/web"] {
+        // One it never wrote to, one whose name only begins like that of someone it did, and one it wrote to 25 hours ago.
+        wrote(&d, "r-1", "carol/web", DAY_MS + 3_600_000);
+        for cold in ["eve/web", "bo/web", "carol/web"] {
             let (state, note) = send(cold);
             assert!(state == "queued" && note.contains("workspace network") && note.contains("next works"), "{note}");
         }
@@ -578,28 +579,11 @@ mod tests {
         assert_eq!(send("m15").0, "queued");
         relay_lists(&d, listed("running", None, false));
         assert_eq!(send("m16").0, "pushed");
-    }
-
-    #[tokio::test]
-    async fn the_clis_own_list_is_dropped_when_the_relay_spoke_while_it_was_read() {
-        let d = reason_daemon();
-        wrote(&d, "r-1", "bob/web", 60_000);
-        let started = std::env::temp_dir().join(format!("reason-network-cli-list-{}", ulid::Ulid::generate()));
-        let list = serde_json::json!({"items": listed("exit", DONE, false)});
-        let stub = Stub::running(
-            "no",
-            format!("touch '{0}'; while [ -e '{0}' ]; do sleep 0.05; done; echo '{list}'", started.display()),
-        );
-        let relay = async {
-            while !started.exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            relay_lists(&d, listed("exit", DONE, false));
-            std::fs::remove_file(&started).unwrap();
-        };
-        let (synced, ()) = tokio::join!(d.sync_from(&stub.bin), relay);
-        synced.unwrap();
-        assert!(d.inner.lock().unwrap().live.contains_key("reason:r-1"));
+        // One that timed out may have started a turn all the same: it keeps its place.
+        relay_lists(&d, listed("exit", DONE, false));
+        d.handed("reason", "reason:r-1", &["m14".into()], Err(super::super::mail::TIMED_OUT.into()));
+        d.inner.lock().unwrap().live.get_mut("reason:r-1").unwrap().retry = None;
+        assert_eq!(send("m17").0, "queued");
     }
 
     #[tokio::test]

@@ -293,8 +293,8 @@ os.chmod(relay_reason, 0o755)
 managed_env = dict(HOME=managed_home, USERPROFILE=managed_home, PATH="/usr/bin:/bin", REASON_NETWORK_HOME=os.path.join(D, "managed-network"),
                    REASON_NETWORK_MACHINE="managed", REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_REASON_BIN=relay_reason,
                    REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
-def managed(*args):
-    r = subprocess.run([managed_bin, *args], env=managed_env, capture_output=True, text=True, timeout=30)
+def managed(*args, **env):
+    r = subprocess.run([managed_bin, *args], env=dict(managed_env, **env), capture_output=True, text=True, timeout=30)
     return (r.stdout + r.stderr).strip()
 def relay_sent():
     return open(relay_log).read() if os.path.exists(relay_log) else ""
@@ -305,9 +305,11 @@ with open(managed_cfg) as f:
     text = f.read()
 with open(managed_cfg, "w") as f:
     f.write(text.replace("reason = false", "reason = true"))
-def managed_rows():
+# As one of the person's own agents here, which are shown the finished ones too.
+own_agent = dict(REASON_NETWORK_AGENT="codex", REASON_NETWORK_SESSION="own")
+def managed_rows(**env):
     try:
-        return {s["reason_session"]: s["status"] for s in json.loads(managed("who", "--json"))["sessions"] if s.get("reason_session")}
+        return {s["reason_session"]: s["status"] for s in json.loads(managed("who", "--json", **env))["sessions"] if s.get("reason_session")}
     except (ValueError, KeyError):
         return {}
 managed("who")
@@ -318,15 +320,15 @@ managed("listen", "--as", "terminal", "--wait", "1")
 out = managed("send", "mia/terminal", "--from", "mia/waiting-there-reason", "which branch?")
 relay_lists(finished)
 time.sleep(3)
-rows = managed_rows()
+rows = managed_rows(**own_agent)
 check("one that wrote to someone stays when it finishes, idle", rows == {"m-1": "busy", "m-2": "idle"}, f"{rows} {out}")
+rows = managed_rows()
+check("…and only the person's own agents are shown it", rows == {"m-1": "busy"}, rows)
 out = managed("send", "*", "deploying at 5", "--from", "mia/terminal")
 time.sleep(2)
 sent = relay_sent()
-check("a group message reaches the working Reason session and leaves out the idle one",
-      "session send m-1 " in sent and "m-2" not in sent and "waiting-there-reason" not in out, out + sent)
-out = managed("who", "waiting-there-reason")
-check("…with nothing left waiting for the idle one", "waiting-there-reason" in out and "unread" not in out, out)
+check("a group message reaches the working Reason session, and waits for the idle one instead of starting it",
+      "session send m-1 " in sent and "m-2" not in sent and "doesn't start a finished Reason session" in out, out + sent)
 out = managed("send", "waiting-there-reason", "go on, please")
 time.sleep(2)
 check("a message to the idle one alone starts it", "session send m-2 " in relay_sent() and "go on, please" in relay_sent(), out + relay_sent())
