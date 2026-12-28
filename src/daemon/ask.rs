@@ -2,7 +2,10 @@
 //! result: their own words, not a message from anyone. An open question gets a reply box, and Yes and No are only for an
 //! approval, so a reply never counts as one. A panel on macOS and Windows, a notification with buttons on Linux.
 
-use super::{Daemon, MAX_WAIT, log, mail::unregistered};
+use super::{
+    Daemon, MAX_WAIT, log,
+    mail::{By, unregistered},
+};
 use crate::{
     files,
     proto::{Approval, Attachment, HookCall, Message, SeenImages},
@@ -228,7 +231,7 @@ impl Daemon {
         let receipt = match &request {
             Some(r) => match &answer {
                 Answer::Replied(text, image) => {
-                    self.send_reply(&key, &r.message, text, image.as_deref()).await.unwrap_or_else(|e| e)
+                    self.send_reply(&key, &r.message, text, image.as_deref(), None).await.unwrap_or_else(|e| e)
                 }
                 _ => self.send_approval(&key, r, shown, &question, &answer).await,
             },
@@ -314,14 +317,16 @@ impl Daemon {
     }
 
     /// What the person wrote to a teammate's request (in a question about it, or in the message's own window), to the
-    /// session that sent it: an ordinary message that says it is no approval, and is signed as none. Says that it went,
-    /// or why it didn't.
+    /// session that sent it: an ordinary message that says it is no approval, and is signed as none. From the message's
+    /// own window comes `unseen`, what that didn't show of it: the session `key` may not have read it yet. Says that it
+    /// went, or why it didn't.
     pub(super) async fn send_reply(
         self: &Arc<Self>,
         key: &str,
         request: &Message,
         text: &str,
         image: Option<&Path>,
+        unseen: Option<&str>,
     ) -> Result<String, String> {
         let (files, mut unsent) = match image.map(picked) {
             Some(Ok(f)) => (vec![f], String::new()),
@@ -330,13 +335,16 @@ impl Daemon {
         };
         let live = self.inner.lock().unwrap().live.contains_key(key);
         let from = if live { key.to_string() } else { self.terminal().await };
-        let said = format!("{} replied in their pop-up (an answer, not an approval):", self.person);
+        let by = By::Person { read: unseen.is_none() };
+        let unseen = unseen.unwrap_or_default();
+        let said = format!("{} replied in their pop-up{unseen} (an answer, not an approval):", self.person);
         let body = if text.is_empty() { format!("{said} the attached image.") } else { format!("{said} {text}") };
         let send = |body: String, files| {
             let from = from.clone();
             async move {
-                let sent = self.send(from, &request.from, &body, Some(request.id.clone()), true, false, None, files);
-                let sent = sent.await?;
+                let (to, about) = (&request.from, Some(request.id.clone()));
+                let sent =
+                    self.send_inner(from, to, &body, about, true, false, None, files, None, by, &mut false).await?;
                 // It went to one session.
                 match sent.recipients.into_iter().find(|r| r.state == "refused") {
                     Some(r) => Err(anyhow!("{}", r.note)),
