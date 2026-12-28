@@ -274,6 +274,27 @@ mod tests {
         }
     }
 
+    /// The manifest 0.12.20 was published with, checked as an update does it, with a manifest required.
+    #[test]
+    fn a_published_manifest_passes_with_the_release_key() {
+        let doc = include_str!("testdata/release-0.12.20.jws");
+        let sums = sums_of(check(Ok(doc), trusted(), "0.12.20", "0.12.19", true)).unwrap().unwrap();
+        // One line for each archive the install scripts ask for.
+        let archives: Vec<&str> = sums.lines().map(|l| l.split_once("  ").unwrap().1).collect();
+        let targets = [
+            "aarch64-apple-darwin.tar.gz",
+            "aarch64-pc-windows-msvc.zip",
+            "aarch64-unknown-linux-musl.tar.gz",
+            "x86_64-apple-darwin.tar.gz",
+            "x86_64-pc-windows-msvc.zip",
+            "x86_64-unknown-linux-musl.tar.gz",
+        ];
+        assert_eq!(archives, targets.map(|t| format!("reason-network-{t}")));
+        // For no other release.
+        let err = check(Ok(doc), trusted(), "0.12.21", "0.12.19", true).unwrap_err().to_string();
+        assert!(err.contains("manifest of 0.12.20"), "{err}");
+    }
+
     #[test]
     fn a_manifest_the_release_key_didnt_sign_is_refused() {
         let forged = sign_with(forger(), header(), claims());
