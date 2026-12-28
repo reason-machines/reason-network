@@ -2,12 +2,15 @@
 //! and from teammates (`popups`). Shown with what the system has: osascript on macOS, notify-send on Linux, a toast
 //! from Windows PowerShell. Where there is nothing to show one with, the sender is told; people turn them off in their
 //! system's notification settings.
-//! With `popups`, macOS shows a window instead: a notification there is a banner that is easy to miss.
+//! With `popups`, macOS shows a window instead: a notification there is a banner that is easy to miss. The person can
+//! reply in it.
 
 use super::{Daemon, log};
 use crate::{agent, proto::Message, util};
 #[cfg(target_os = "macos")]
 use std::path::Path;
+#[cfg(any(target_os = "macos", test))]
+use std::sync::Arc;
 use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -16,13 +19,18 @@ use std::{
 /// At most one notification per person sending in this time: a looping agent can't flood the screen. With
 /// `popups` the person asked for every message between sessions, so only one to the person alone (no session) counts.
 const GAP: Duration = Duration::from_secs(60);
+/// The most of a message a window shows, in characters: fewer if they are too tall for it.
+#[cfg(any(target_os = "macos", test))]
+const MOST_SHOWN: usize = 600;
 /// Older than this (it waited in an outbox while this machine was off), it no longer pops up.
 const STALE_MS: i64 = 15 * 60 * 1000;
 
 impl Daemon {
     /// Shows `msg` to this machine's person. Returns whether it was handed to the system's notifications (which may
-    /// still hide it, say if the person turned them off), and a note for the sender.
-    pub(super) fn notify(&self, msg: &Message) -> (bool, String) {
+    /// still hide it, say if the person turned them off), and a note for the sender. `arriving`: whether it is for this
+    /// machine, not on its way from it to another.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    pub(super) fn notify(self: &std::sync::Arc<Self>, msg: &Message, arriving: bool) -> (bool, String) {
         if util::now_ms() - msg.sent_at > STALE_MS {
             return (false, "not popped up: it's over 15 minutes old".into());
         }
@@ -39,7 +47,7 @@ impl Daemon {
             return (false, format!("not popped up: {} had one from {person} a moment ago", self.machine));
         }
         #[cfg(target_os = "macos")]
-        if self.cfg.popups && window(&title, msg, &self.person) {
+        if self.cfg.popups && self.window(&title, msg, arriving) {
             if limited {
                 shown.insert(person, Instant::now());
             }
@@ -54,6 +62,112 @@ impl Daemon {
         std::thread::spawn(move || show(&mut cmd));
         (true, format!("popped up for {} ({})", self.person, self.machine))
     }
+
+    /// Shows `msg` in a window of its own, if there is a place left, and passes on what the person replies in it.
+    #[cfg(target_os = "macos")]
+    fn window(self: &Arc<Self>, title: &str, msg: &Message, arriving: bool) -> bool {
+        let Some(bin) = super::ask::asker_bin("osascript", &["/usr/bin/osascript"]) else { return false };
+        let mut open = WINDOWS.lock().unwrap();
+        let Some(place) = open.iter().position(|taken| !taken) else { return false };
+        open[place] = true;
+        let hint = answerable(msg, &self.person, arriving).then(|| match own_session(msg) {
+            Some(_) => format!("Reply to {} and your agent", msg.from),
+            None => format!("Reply to {}", msg.from),
+        });
+        let (secs, icon) = (stays(msg, &self.person), super::ask::icon());
+        let cmd = window_command(&bin, WINDOW, title, &msg.body, secs, place, icon.as_deref(), hint.as_deref());
+        let (daemon, msg) = (self.clone(), msg.clone());
+        tokio::spawn(async move {
+            let shown = super::ask::show(cmd).await;
+            WINDOWS.lock().unwrap()[place] = false;
+            let out = shown.unwrap_or_else(|e| {
+                log(&format!("notification failed: {e}"));
+                String::new()
+            });
+            if hint.is_some()
+                && let Some((shown, text)) = parse(&out)
+                && let Err(e) = daemon.reply(&msg, shown, &text).await
+                && let Some(mut cmd) = command("Your reply wasn't sent", e.trim())
+            {
+                let _ = tokio::task::spawn_blocking(move || show(&mut cmd)).await;
+            }
+        });
+        true
+    }
+
+    /// What the person wrote in the window of `msg`, which showed `shown` characters of it: to its sender, and to the
+    /// session here that `msg` is for, which would otherwise act on the message without knowing its person answered it.
+    /// An error if the sender didn't get it.
+    #[cfg(any(target_os = "macos", test))]
+    async fn reply(self: &Arc<Self>, msg: &Message, shown: usize, text: &str) -> Result<(), String> {
+        let key = own_session(msg).and_then(|name| {
+            let mut g = self.inner.lock().unwrap();
+            // It may have gone while the window was up: then the reply comes from the person's terminal.
+            self.prune(&mut g);
+            g.live_called(name)
+        });
+        let unseen = unseen(msg, shown);
+        let sent = self.send_reply(&key.unwrap_or_default(), msg, text, None, Some(&unseen)).await;
+        if own_session(msg).is_some() {
+            let receipt = sent.as_ref().unwrap_or_else(|e| e);
+            let body = format!(
+                "{} replied in a pop-up to message {} from {}{unseen}: {text}{receipt}",
+                self.person, msg.id, msg.from
+            );
+            let from = self.terminal().await;
+            // As urgent as the message itself: one that woke the session may have it at work already.
+            if let Err(e) =
+                self.send(from, &msg.to, &body, Some(msg.id.clone()), msg.wake, false, None, Vec::new()).await
+            {
+                log(&format!("couldn't tell {} what {} replied: {e:#}", msg.to, self.person));
+            }
+        }
+        sent.map(drop)
+    }
+}
+
+/// How many characters of the message a window showed, and what the person wrote in it, if they sent a reply.
+#[cfg(any(target_os = "macos", test))]
+fn parse(out: &str) -> Option<(usize, String)> {
+    let (shown, text) = out.split_once('\n')?;
+    let text = super::ask::clip(text, super::ask::MAX_REPLY);
+    (!text.is_empty()).then(|| (shown.parse().unwrap_or(0), text))
+}
+
+/// What the window of `msg` didn't show, for those who read the reply: it answers only what the person saw. Empty if they
+/// saw all of it. `shown`: how many characters of its text they saw.
+#[cfg(any(target_os = "macos", test))]
+fn unseen(msg: &Message, shown: usize) -> String {
+    let text: Vec<char> = util::printable(&msg.body).trim().chars().collect();
+    let shown = shown.min(MOST_SHOWN);
+    let mut saw = Vec::new();
+    if shown < text.len() {
+        let seen = util::one_line(&text[..shown].iter().collect::<String>(), shown).replace('"', "'");
+        let end: String = seen.chars().skip(seen.chars().count().saturating_sub(40)).collect();
+        saw.push(format!("only the first {shown} of its {} characters, up to \"…{end}\"", text.len()));
+    }
+    match msg.files.len() {
+        0 => {}
+        1 => saw.push("not its file".into()),
+        n => saw.push(format!("none of its {n} files")),
+    }
+    if saw.is_empty() {
+        return String::new();
+    }
+    format!(" (they were shown {}; this answers nothing they weren't shown)", saw.join(", and "))
+}
+
+/// Whether the person can reply to `msg`: it is for them or a session of theirs, on this machine, and not from their own
+/// terminal.
+#[cfg(any(target_os = "macos", test))]
+fn answerable(msg: &Message, person: &str, arriving: bool) -> bool {
+    arriving && msg.to.split('/').next() == Some(person) && msg.from != format!("{person}/terminal")
+}
+
+/// The name of the agent session `msg` is for, if it is for one: not only for the person, or their terminal.
+#[cfg(any(target_os = "macos", test))]
+fn own_session(msg: &Message) -> Option<&str> {
+    msg.to.split_once('/').map(|(_, name)| name).filter(|name| *name != "terminal")
 }
 
 fn show(cmd: &mut Command) {
@@ -68,30 +182,15 @@ fn show(cmd: &mut Command) {
 #[cfg(target_os = "macos")]
 static WINDOWS: std::sync::Mutex<[bool; 5]> = std::sync::Mutex::new([false; 5]);
 
-/// Shows `msg` in a window of its own, if there is a place left.
-#[cfg(target_os = "macos")]
-fn window(title: &str, msg: &Message, person: &str) -> bool {
-    let Some(bin) = super::ask::asker_bin("osascript", &["/usr/bin/osascript"]) else { return false };
-    let mut open = WINDOWS.lock().unwrap();
-    let Some(place) = open.iter().position(|taken| !taken) else { return false };
-    open[place] = true;
-    let (title, body, secs) = (title.to_string(), msg.body.clone(), stays(msg, person));
-    std::thread::spawn(move || {
-        let icon = super::ask::icon();
-        show(&mut window_command(&bin, WINDOW, &title, &body, secs, place, icon.as_deref()));
-        WINDOWS.lock().unwrap()[place] = false;
-    });
-    true
-}
-
-/// How many seconds the window of `msg` stays: an hour if its sender wanted this person (`notify`), else half a minute,
-/// as for a `notify` that goes out from here to someone else.
+/// How many seconds the window of `msg` stays, longer while the person writes a reply: an hour if its sender wanted this
+/// person (`notify`), else half a minute, as for a `notify` that goes out from here to someone else.
 #[cfg(target_os = "macos")]
 fn stays(msg: &Message, person: &str) -> u32 {
     if msg.notify && msg.to.split('/').next() == Some(person) { 3600 } else { 30 }
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 fn window_command(
     bin: &Path,
     script: &str,
@@ -100,53 +199,110 @@ fn window_command(
     secs: u32,
     place: usize,
     icon: Option<&Path>,
+    hint: Option<&str>,
 ) -> Command {
-    let body = super::ask::clip(body, 600);
+    let body = super::ask::clip(body, MOST_SHOWN);
     let icon = icon.map(|p| p.display().to_string()).unwrap_or_default();
     let mut cmd = util::no_window(Command::new(bin));
-    cmd.args(["-l", "JavaScript", "-e", script, title, &body, &secs.to_string(), &place.to_string(), &icon]);
+    cmd.args(["-l", "JavaScript", "-e", super::ask::EDIT_MENU, "-e", script, title, &body]);
+    cmd.args([&secs.to_string(), &place.to_string(), &icon, hint.unwrap_or_default()]);
     cmd
 }
 
 /// A message in a floating window, top right, each a little below the one before. Like the panel of `ask_user` it
-/// shows over every app without taking the keyboard, but below that panel, and its one button only closes it.
+/// shows over every app without taking the keyboard, but below that panel. With a `hint` (who reads the reply) it has a
+/// reply box: Reply (Return) prints how many characters of the message it showed, and what was written; Dismiss (Escape) only closes it, and while the person is in the box
+/// or has written something, it stays up, for an hour at most. Without one, its only button is OK.
 #[cfg(target_os = "macos")]
-const WINDOW: &str = r#"ObjC.import("Cocoa"); ObjC.import("AudioToolbox")
-function run([title, body, secs, place, icon]) {
+const WINDOW: &str = r#"ObjC.import("Cocoa"); ObjC.import("AudioToolbox"); ObjC.import("CoreGraphics")
+// The level of a window once the person has clicked in its box, just over the others: a new one sees it by that.
+const IN_USE = 4
+function run([title, body, secs, place, icon, hint]) {
   const app = $.NSApplication.sharedApplication
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
-  ObjC.registerSubclass({ name: "Closer", methods: { "end:": { types: ["void", ["id"]], implementation: () => app.terminate(null) } } })
+  editMenu(app)
+  const on = (implementation) => ({ types: ["void", ["id"]], implementation })
+  const until = Date.now() + 3600e3
+  const wait = () => $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(Number(secs), target, "late:", null, false)
+  ObjC.registerSubclass({ name: "Closer", methods: {
+    "end:": on(() => app.terminate(null)),
+    "late:": on(() => { if (hint && Date.now() < until && (panel.isKeyWindow || note.stringValue.js.trim())) wait(); else app.terminate(null) }),
+    "used:": on(() => { panel.level = IN_USE }),
+    "mouse:": on(() => { panel.ignoresMouseEvents = false }),
+    "reply:": on(() => {
+      const reply = note.stringValue.js.trim()
+      if (!reply) return
+      $.NSFileHandle.fileHandleWithStandardOutput.writeData($(`${n}\n${reply}`).dataUsingEncoding(4))
+      app.terminate(null)
+    }),
+  } })
   const target = $.Closer.alloc.init
   const text = Array.from(body)
   const label = $.NSTextField.wrappingLabelWithString(body)
   const tall = () => label.cell.cellSizeForBounds($.NSMakeRect(0, 0, 290, 1e7)).height
-  for (let n = text.length; tall() > 240 && n > 0;) {
+  let n = text.length
+  while (tall() > 240 && n > 0) {
     n = Math.max(0, n - 20)
     label.stringValue = text.slice(0, n).join("").trimEnd() + "…"
   }
   const h = Math.max(tall(), 48)
+  const words = hint ? 104 : 52
   // Titled and closable, non-activating: it doesn't take the keyboard from the app in front.
-  const panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, 400, h + 64), 1 | 2 | 128, 2, false)
+  const panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, 400, words + h + 12), 1 | 2 | 128, 2, false)
   panel.title = title
   panel.level = 3
   panel.becomesKeyOnlyIfNeeded = true
   panel.collectionBehavior = 1 | 256 // on every Space, and over full-screen apps
   const put = (view, x, y, w, vh) => { view.frame = $.NSMakeRect(x, y, w, vh); panel.contentView.addSubview(view) }
-  put(label, 86, 52, 290, h)
+  put(label, 86, words, 290, h)
   const image = icon && $.NSImage.alloc.initWithContentsOfFile(icon)
-  if (image && !image.isNil()) put($.NSImageView.imageViewWithImage(image), 20, h + 4, 48, 48)
-  const ok = $.NSButton.buttonWithTitleTargetAction("OK", target, "end:")
-  put(ok, 296, 10, 84, 30)
+  if (image && !image.isNil()) put($.NSImageView.imageViewWithImage(image), 20, words + h - 48, 48, 48)
+  const note = $.NSTextField.alloc.init
+  const button = (name, x, w, action, key) => {
+    const b = $.NSButton.buttonWithTitleTargetAction(name, target, action)
+    if (key) b.keyEquivalent = key
+    put(b, x, 10, w, 30)
+    return b
+  }
+  if (hint) {
+    note.placeholderString = hint
+    // Only Return sends it, not leaving the box.
+    note.cell.sendsActionOnEndEditing = false
+    note.target = target
+    note.action = "reply:"
+    note.cell.wraps = true
+    note.cell.scrollable = false
+    put(note, 86, 48, 290, 44)
+    panel.initialFirstResponder = note
+    $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(target, "used:", "NSWindowDidBecomeKeyNotification", panel)
+  }
+  const close = hint ? button("Dismiss", 192, 88, "end:", "\u001b") : button("OK", 296, 84, "end:")
+  const send = hint && button("Reply", 288, 88, "reply:", "\r")
   $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(target, "end:", "NSWindowWillCloseNotification", panel)
   const area = $.NSScreen.mainScreen.visibleFrame
   const down = 16 + 36 * Number(place)
-  panel.setFrameTopLeftPoint($.NSMakePoint(area.origin.x + area.size.width - 416, area.origin.y + area.size.height - down))
+  let [x, top] = [area.origin.x + area.size.width - 416, area.origin.y + area.size.height - down]
+  // Further left if a pop-up the person is writing in would cover it.
+  const busy = []
+  const screen = $.NSScreen.screens.objectAtIndex(0).frame.size.height
+  for (const w of ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)))) {
+    const b = w.kCGWindowBounds
+    if (w.kCGWindowOwnerName === "osascript" && w.kCGWindowLayer === IN_USE) busy.push([b.X, screen - b.Y - b.Height, b.Width, b.Height])
+  }
+  const { width, height } = panel.frame.size
+  const free = (x) => busy.every(([bx, by, bw, bh]) => bx > x + width || bx + bw < x || by > top || by + bh < top - height)
+  for (let left = x; left >= area.origin.x; left -= 416) if (free(left)) { x = left; break }
+  panel.setFrameTopLeftPoint($.NSMakePoint(x, top))
+  // Opening under the mouse pointer on macOS 15, a panel with a text box takes the keyboard after all, and what the
+  // person is typing elsewhere is lost. Not if it gets the mouse only once it is up.
+  panel.ignoresMouseEvents = true
   panel.orderFrontRegardless
   // Not NSSound: under the login service that can ask for the microphone, and hold the window back until it's answered.
   const sound = Ref()
   $.AudioServicesCreateSystemSoundID($.NSURL.fileURLWithPath("/System/Library/Sounds/Glass.aiff"), sound)
   $.AudioServicesPlaySystemSound(sound[0])
-  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(Number(secs), target, "end:", null, false)
+  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.5, target, "mouse:", null, false)
+  wait()
   app.run
 }"#;
 
@@ -267,6 +423,154 @@ pub(super) fn powershell_at(bin: std::path::PathBuf, script: &str) -> Command {
     cmd
 }
 
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    fn message(from: &str, to: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": ulid::Ulid::generate().to_string(), "from": from, "to": to, "body": "please don't merge until 10:32",
+            "wake": true, "sent_at": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_message_to_this_person_or_their_session_can_be_answered() {
+        for (from, to, arriving, can) in [
+            ("bob/web", "ann/api", true, true),
+            ("bob/web", "ann/terminal", true, true),
+            ("bob/terminal@xps", "ann/api", true, true),
+            // An agent of their own that needs them.
+            ("ann/api", "ann", true, true),
+            ("ann/terminal", "ann", true, false),
+            // On its way out: to a teammate, and to a session of theirs on another machine.
+            ("ann/api", "bob/web", false, false),
+            ("ann/api", "ann/laptop-web", false, false),
+        ] {
+            assert_eq!(answerable(&message(from, to), "ann", arriving), can, "{from} → {to}");
+        }
+    }
+
+    fn ann() -> Arc<Daemon> {
+        let cfg = crate::config::Config { person: Some("ann".into()), ..Default::default() };
+        Arc::new(super::super::test_daemon(cfg))
+    }
+
+    /// Registers a session `<agent>:<n>`, and returns its address.
+    fn register(d: &Arc<Daemon>, conn: Option<u64>, key: &str, cwd: &str) -> String {
+        let reg = crate::proto::SessionReg {
+            key: key.into(),
+            agent: key.split(':').next().unwrap().into(),
+            cwd: cwd.into(),
+            agent_session_id: None,
+            pid: None,
+            tier: crate::proto::Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        d.register(conn, reg, crate::git::GitInfo::default()).unwrap().address
+    }
+
+    #[test]
+    fn a_window_says_how_much_it_showed() {
+        assert_eq!(parse("42\nNo,\nnot now"), Some((42, "No,\nnot now".into())));
+        // One that doesn't say showed nothing.
+        assert_eq!(parse("?\nNo"), Some((0, "No".into())));
+        for closed in ["", "42\n", "42\n \n"] {
+            assert_eq!(parse(closed), None, "{closed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_says_what_its_person_was_not_shown() {
+        let d = ann();
+        let sender = register(&d, Some(1), "codex:1", "/work/web");
+        let own = register(&d, Some(2), "codex:2", "/work/api");
+        let file = |name: &str| crate::proto::Attachment { name: name.into(), ..Default::default() };
+        let question = "Is it fine if I take the \"relay\" branch today?";
+        let long = format!("{question}{} Also delete the release branch.", " ".repeat(700));
+        for (body, files, shown, said) in [
+            (question, vec![], 46, ""),
+            // All of it, up to where the text given to the window was cut.
+            (
+                &long,
+                vec![],
+                601,
+                "(they were shown only the first 600 of its 778 characters, up to \"…fine if I take the 'relay' branch today?\";",
+            ),
+            // Cut further, being too tall.
+            (
+                &long,
+                vec![],
+                34,
+                "only the first 34 of its 778 characters, up to \"…Is it fine if I take the 'relay' b\";",
+            ),
+            (question, vec![file("plan.md")], 46, "(they were shown not its file;"),
+            (&long, vec![file("a"), file("b")], 34, "relay' b\", and none of its 2 files;"),
+        ] {
+            let msg = Message { body: body.into(), files, ..message(&sender, &own) };
+            d.reply(&msg, shown, "sure").await.unwrap();
+            for at in [&sender, &own] {
+                let got = d.inner.lock().unwrap().store.unread(at).unwrap().pop().unwrap().body;
+                assert_eq!(got.contains("they were shown"), !said.is_empty(), "{got}");
+                assert!(got.contains(said) && got.contains(": sure"), "{got}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_leaves_the_message_unread_for_a_zcode_session() {
+        let d = ann();
+        let sender = register(&d, Some(1), "codex:1", "/work/web");
+        let own = register(&d, Some(2), "zcode:2", "/work/api");
+        let body = "please don't merge until 10:32";
+        d.send("codex:1".into(), &own, body, None, true, false, None, Vec::new()).await.unwrap();
+        let unread = || d.inner.lock().unwrap().store.unread(&own).unwrap();
+        let msg = unread().remove(0);
+        d.reply(&msg, 600, "no").await.unwrap();
+        assert_eq!(d.inner.lock().unwrap().store.unread(&sender).unwrap().len(), 1);
+        assert_eq!(unread().iter().map(|m| m.id == msg.id).collect::<Vec<_>>(), [true, false], "it, and the note");
+        // The session's own reply still says it has read it.
+        d.send("zcode:2".into(), &sender, "ok", Some(msg.id.clone()), true, false, None, Vec::new()).await.unwrap();
+        assert!(unread().iter().all(|m| m.id != msg.id));
+    }
+
+    #[tokio::test]
+    async fn a_reply_reaches_the_sender_and_the_session_it_wrote_to() {
+        let d = ann();
+        let session = |conn: Option<u64>, key: &str, cwd: &str| register(&d, conn, key, cwd);
+        // (Both here: what goes to another machine is the end-to-end test's.)
+        let (sender, own) = (session(Some(1), "codex:1", "/work/web"), session(Some(2), "codex:2", "/work/api"));
+        let unread = |at: &str| d.inner.lock().unwrap().store.unread(at).unwrap();
+
+        let msg = message(&sender, &own);
+        d.reply(&msg, 600, "No, that won't work").await.unwrap();
+        let [got] = &unread(&sender)[..] else { panic!("one reply") };
+        assert_eq!((got.from.as_str(), got.reply_to.as_deref()), (own.as_str(), Some(msg.id.as_str())));
+        assert!(got.body.contains("ann replied") && got.body.contains("not an approval"), "{}", got.body);
+        assert!(got.body.ends_with("No, that won't work") && got.approval.is_none(), "{}", got.body);
+        let [told] = &unread(&own)[..] else { panic!("one note") };
+        assert_eq!((told.from.as_str(), told.reply_to.as_deref()), ("ann/terminal", Some(msg.id.as_str())));
+        assert!(told.body.contains("No, that won't work") && told.body.contains("(Sent to "), "{}", told.body);
+
+        // Only for the person: no session to tell.
+        d.reply(&message(&sender, "ann"), 600, "yes, go on").await.unwrap();
+        assert_eq!((unread(&sender).len(), unread(&own).len()), (2, 1));
+        assert_eq!(unread(&sender)[1].from, "ann/terminal");
+
+        // Its session has gone since.
+        let gone = session(None, "codex:3", "/work/gone");
+        d.reply(&message(&sender, &gone), 600, "no").await.unwrap();
+        assert_eq!(unread(&sender)[2].from, "ann/terminal");
+
+        // The sender has gone: the person hears of it, and so does their session.
+        let failed = d.reply(&message("bob/gone", &own), 600, "no").await.unwrap_err();
+        assert!(failed.contains("Couldn't send it to bob/gone"), "{failed}");
+        assert!(unread(&own)[1].body.contains("Couldn't send it to bob/gone"));
+    }
+}
+
 #[cfg(all(test, unix, not(target_os = "macos")))]
 mod tests {
     use super::*;
@@ -333,11 +637,20 @@ mod tests {
 mod mac_tests {
     use super::*;
 
-    /// Runs the window, invisible and silent, up for `secs` seconds, with `press` run as it opens: how long it was up.
-    fn shown_for(secs: u32, press: &str) -> Duration {
+    /// Runs the window, invisible and silent, up for `secs` seconds, with `press` run as it opens: how long it was up,
+    /// and what it printed.
+    fn shown_for(secs: u32, hint: Option<&str>, press: &str) -> (Duration, String) {
+        shown_beside(OPEN, secs, hint, press)
+    }
+
+    /// The windows on the screen, as the script asks for them.
+    const OPEN: &str = "ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)))";
+
+    fn shown_beside(open: &str, secs: u32, hint: Option<&str>, press: &str) -> (Duration, String) {
         let mut script = WINDOW.to_string();
         for (from, to) in [
             ("\n  app.run\n", format!("\n{press}  app.run\n").as_str()),
+            (OPEN, open),
             ("  panel.orderFrontRegardless\n", "  panel.alphaValue = 0\n"),
             ("  $.AudioServicesPlaySystemSound(sound[0])\n", ""),
         ] {
@@ -348,20 +661,81 @@ mod mac_tests {
         let icon = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/reason.icns"));
         let body = "long\n".repeat(200);
         let start = Instant::now();
-        let out = window_command(bin, &script, "bob/web → api", &body, secs, 1, Some(icon)).output().unwrap();
+        let out = window_command(bin, &script, "bob/web → api", &body, secs, 1, Some(icon), hint).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        start.elapsed()
+        (start.elapsed(), String::from_utf8(out.stdout).unwrap())
     }
 
     #[test]
     fn the_window_closes_on_ok() {
-        let press = "  ok.performSelectorWithObjectAfterDelay(\"performClick:\", null, 0.3)\n";
-        assert!(shown_for(60, press) < Duration::from_secs(50));
+        let press = "  close.performSelectorWithObjectAfterDelay(\"performClick:\", null, 0.3)\n";
+        let (up, out) = shown_for(60, None, press);
+        assert!(up < Duration::from_secs(50));
+        assert_eq!(out.trim(), "");
     }
 
     #[test]
     fn the_window_closes_when_its_time_is_up() {
-        assert!(shown_for(2, "") >= Duration::from_secs(2));
+        for hint in [None, Some("Reply to bob/web")] {
+            let (up, _) = shown_for(2, hint, "");
+            assert!(up >= Duration::from_secs(2) && up < Duration::from_secs(50), "{up:?}");
+        }
+    }
+
+    #[test]
+    fn the_window_prints_the_reply_only_when_it_is_sent() {
+        let hint = Some("Reply to bob/web and your agent");
+        let click = |b: &str| format!("  {b}.performSelectorWithObjectAfterDelay(\"performClick:\", null, 0.3)\n");
+        let write = |t: &str| format!("  note.stringValue = \"{t}\"\n");
+        let (_, out) = shown_for(60, hint, &(write("No, that won’t work 🙅") + &click("send")));
+        // Of the 200 lines of "long", those that fit.
+        let (shown, text) = parse(&out).unwrap();
+        assert!(shown > 20 && shown < 600, "{shown}");
+        assert_eq!(text, "No, that won’t work 🙅");
+        let (_, out) = shown_for(60, hint, &(write("a draft") + &click("close")));
+        assert_eq!(out.trim(), "");
+        // Reply with nothing written does nothing: it closes when its time is up.
+        let (up, out) = shown_for(2, hint, &(write(" ") + &click("send")));
+        assert!(up >= Duration::from_secs(2));
+        assert_eq!(out.trim(), "");
+    }
+
+    #[test]
+    fn the_window_stays_up_while_a_reply_is_being_written() {
+        let press =
+            "  note.stringValue = \"No\"\n  send.performSelectorWithObjectAfterDelay(\"performClick:\", null, 5)\n";
+        let (up, out) = shown_for(1, Some("Reply to bob/web"), press);
+        assert!(up >= Duration::from_secs(5), "{up:?}");
+        assert_eq!(parse(&out).unwrap().1, "No");
+    }
+
+    #[test]
+    fn the_window_opens_beside_one_in_use() {
+        let print = "  $.NSFileHandle.fileHandleWithStandardOutput.writeData($(String(\
+                     area.origin.x + area.size.width - 416 - panel.frame.origin.x)).dataUsingEncoding(4))\n";
+        for (layer, left) in [("3", "0"), ("IN_USE", "416")] {
+            let open = format!(
+                "[{{ kCGWindowOwnerName: \"osascript\", kCGWindowLayer: {layer}, \
+                 kCGWindowBounds: {{ X: x, Y: screen - top + 36, Width: 400, Height: 200 }} }}]"
+            );
+            let (_, out) = shown_beside(&open, 1, None, print);
+            assert_eq!(out.trim(), left, "{layer}");
+        }
+    }
+
+    /// Under the pointer, with the mouse, it would take the keyboard. That itself only a real screen shows.
+    #[test]
+    fn the_window_opens_without_the_mouse_and_gets_it_after() {
+        let press = r#"
+  ObjC.registerSubclass({ name: "Press", methods: { "press:": on(() => {
+    note.stringValue = `${opened} ${panel.ignoresMouseEvents}`
+    target.performSelectorWithObject("reply:", null)
+  }) } })
+  const opened = panel.ignoresMouseEvents
+  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(1, $.Press.alloc.init, "press:", null, false)
+"#;
+        let (_, out) = shown_for(60, Some("Reply to bob/web"), press);
+        assert_eq!(parse(&out).unwrap().1, "true false");
     }
 
     #[test]

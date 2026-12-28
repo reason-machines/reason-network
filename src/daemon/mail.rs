@@ -47,6 +47,17 @@ const CODEX_TURN_POLL: Duration = Duration::from_secs(2);
 /// a turn when the thread is resumed (Codex runs no hook before then). One gone longer waits for its next turn.
 const CODEX_RESUME_MS: i64 = 24 * 3_600_000;
 
+/// Who wrote what a session sends.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum By {
+    Agent,
+    /// This machine's person, in a pop-up: not shown back to them in one. `read`: whether the session has read the
+    /// message it answers.
+    Person {
+        read: bool,
+    },
+}
+
 /// How a session on this machine gets a message into its conversation.
 enum Channel {
     /// Its `reason network mcp` posts into Claude Code's session socket.
@@ -306,6 +317,7 @@ impl Daemon {
             approval,
             files,
             idempotency_key,
+            By::Agent,
             &mut may_have_dispatched,
         )
         .await
@@ -313,7 +325,7 @@ impl Daemon {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send_inner(
+    pub(super) async fn send_inner(
         self: &Arc<Self>,
         from: String,
         to: &str,
@@ -324,6 +336,7 @@ impl Daemon {
         approval: Option<Box<Signed<Approval>>>,
         files: Vec<Attachment>,
         idempotency_key: Option<String>,
+        by: By,
         may_have_dispatched: &mut bool,
     ) -> Result<SendResult> {
         if idempotency_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) {
@@ -415,7 +428,7 @@ impl Daemon {
                     files: Vec::new(),
                 };
                 *may_have_dispatched = true;
-                let (sent, note) = self.notify(&msg);
+                let (sent, note) = self.notify(&msg, true);
                 let state = if sent { "notified" } else { "not notified" };
                 res.recipients.push(Recipient { address: format!("{to}@{}", self.machine), state: state.into(), note });
                 for m in g.team.iter().flat_map(|t| t.active()).filter(|m| m.person == to) {
@@ -569,14 +582,14 @@ impl Daemon {
                     let _ = g.store.count(now, Counted::Received);
                 }
                 if notify && here && state != "refused" {
-                    note = format!("{note}; {}", self.notify(&msg).1);
+                    note = format!("{note}; {}", self.notify(&msg, true).1);
                 }
-                if self.cfg.popups && !here && state != "refused" {
-                    self.notify(&msg);
+                if self.cfg.popups && !here && state != "refused" && by == By::Agent {
+                    self.notify(&msg, false);
                 }
                 res.recipients.push(Recipient { address: shown, state, note });
                 // A correlated ZCode reply confirms receipt; hook stdout alone cannot prove host acceptance.
-                if res.recipients.last().is_some_and(|r| r.state != "refused") {
+                if by != (By::Person { read: false }) && res.recipients.last().is_some_and(|r| r.state != "refused") {
                     let _ = g.store.ack_zcode_reply(&msg, &res.recipients.last().expect("just added").address);
                 }
                 let _ = g.store.send_outcome(&msg.id, &res.recipients.last().expect("just added").state);
@@ -1127,7 +1140,7 @@ impl Daemon {
             if msg.to != self.person || sender != self.person {
                 bail!("a pop-up without a session is only for your own user");
             }
-            let (sent, note) = self.notify(&msg);
+            let (sent, note) = self.notify(&msg, true);
             return Ok((if sent { "notified" } else { "not notified" }.into(), note));
         };
         if person != self.person {
@@ -1225,7 +1238,7 @@ impl Daemon {
                 None => self.deliver_offline(&mut g, remembered.as_ref(), vec![msg.clone()], msg.wake),
             };
             // Only a sender that asked for the pop-up is told of it.
-            let popped = (msg.notify || self.cfg.popups).then(|| self.notify(&msg).1);
+            let popped = (msg.notify || self.cfg.popups).then(|| self.notify(&msg, true).1);
             match popped.filter(|_| msg.notify) {
                 Some(popped) => (state, format!("{note}; {popped}")),
                 None => (state, note),
