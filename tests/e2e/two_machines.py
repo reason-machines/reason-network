@@ -867,6 +867,10 @@ out = [cli("alice", "send", "alice", "--notify", f"{n} tap (e2e test, ignore)") 
 log = shown("alice")
 check("…an agent's taps on its own person stay at one a minute",
       "first tap" in log and "second tap" not in log and "a moment ago" in out[1], (out, log))
+person_says("alice", "approve", "ok")
+out = codex.tool("ask_user", {"question": "Ship it now?", "about": asked, "approval": True}, meta)
+check("…a person's signed answer isn't shown back to them",
+      "signed.)" in out and "alice approved" not in shown("alice"), (out, shown("alice")[-600:]))
 if sys.platform == "darwin":  # only its window has a reply box
     with open(env("alice")["NOTIFY_LOG"] + ".answer", "w") as f:
         f.write("20\nNo, that won't work")

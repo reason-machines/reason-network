@@ -298,9 +298,12 @@ impl Daemon {
         let signed = Box::new(Signed::new(approval, &self.key, team.name(), "approval"));
         let live = self.inner.lock().unwrap().live.contains_key(key);
         let from = if live { key.to_string() } else { self.terminal().await };
-        let sent =
-            self.send(from, &request.from, &said, Some(request.id.clone()), true, false, Some(signed), Vec::new());
-        match sent.await.and_then(went) {
+        let (to, about, by) = (&request.from, Some(request.id.clone()), By::Person { read: true });
+        let sent = self
+            .send_inner(from, to, &said, about, true, false, Some(signed), Vec::new(), None, by, &mut false)
+            .await
+            .and_then(went);
+        match sent {
             Ok(()) => format!(" (Sent to {}, signed.)", request.from),
             Err(e) => {
                 log(&format!("couldn't send {}'s answer to {}: {e:#}", self.person, request.from));
