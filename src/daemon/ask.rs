@@ -252,7 +252,7 @@ impl Daemon {
             let Some(up) = asks.get_mut(&key) else { return };
             let waited = up.waiting > 0;
             if waited {
-                up.answer = Some((answer.clone(), receipt));
+                up.answer = Some((answer.clone(), receipt.clone()));
             } else {
                 asks.remove(&key);
             }
@@ -261,7 +261,7 @@ impl Daemon {
         if waited {
             self.arrived.notify_waiters();
         } else {
-            self.answer_later(&key, &question, &answer);
+            self.answer_later(&key, &question, &answer, &receipt);
         }
     }
 
@@ -399,8 +399,9 @@ impl Daemon {
         "cli:terminal".into()
     }
 
-    /// An answer no call waited for any more: to the session, as a message from its person.
-    fn answer_later(self: &Arc<Self>, key: &str, question: &str, answer: &Answer) {
+    /// An answer no call waited for any more: to the session, as a message from its person. `receipt`: whether it went
+    /// to the teammate who asked.
+    fn answer_later(self: &Arc<Self>, key: &str, question: &str, answer: &Answer, receipt: &str) {
         if matches!(answer, Answer::Unanswered | Answer::Failed(_)) {
             return;
         }
@@ -417,7 +418,7 @@ impl Daemon {
             to,
             via: None,
             reply_to: None,
-            body: format!("Your question \"{}\" (ask_user): {said}", util::one_line(question, 200)),
+            body: format!("Your question \"{}\" (ask_user): {said}{receipt}", util::one_line(question, 200)),
             wake: true,
             notify: false,
             sent_at: util::now_ms(),
@@ -460,9 +461,9 @@ impl Drop for Waiting<'_> {
         let up = asks.remove(self.key).expect("just looked up");
         drop(asks);
         if !up.taken
-            && let Some((answer, _)) = up.answer
+            && let Some((answer, receipt)) = up.answer
         {
-            self.daemon.answer_later(self.key, &up.question, &answer);
+            self.daemon.answer_later(self.key, &up.question, &answer, &receipt);
         }
     }
 }
@@ -995,9 +996,11 @@ mod tests {
             claude_dir: None,
         };
         let address = d.register(None, reg, crate::git::GitInfo::default()).unwrap().address;
-        d.answer_later("codex:1", "ship it?", &Answer::Approved(String::new()));
+        // It says as much as an answer in time: here, that the asker's machine refused it.
+        d.answer_later("codex:1", "ship it?", &Answer::Approved(String::new()), " (Couldn't send it to bob/api: no.)");
         let g = d.inner.lock().unwrap();
-        assert!(g.store.unread(&address).unwrap()[0].body.contains("ship it?"));
+        let body = g.store.unread(&address).unwrap()[0].body.clone();
+        assert!(body.contains("ship it?") && body.ends_with("(Couldn't send it to bob/api: no.)"), "{body}");
         assert_eq!(g.store.counts(util::now_ms()).unwrap(), []);
     }
 

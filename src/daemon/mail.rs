@@ -275,6 +275,7 @@ fn offline_note(r: Option<&Remembered>, now: i64) -> String {
 }
 
 impl Daemon {
+    #[cfg(any(target_os = "macos", test))]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn send(
         self: &Arc<Self>,
