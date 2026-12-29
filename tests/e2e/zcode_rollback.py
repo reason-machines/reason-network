@@ -68,7 +68,7 @@ for custom in (False, True):
     (profile / ".zcode/cli").mkdir(parents=True)
     engine = project / source.name
     shutil.copy2(source, engine)
-    env = {k:v for k,v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "GROK", "REASON_", "TINCAN_"))}
+    env = {k:v for k,v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "COPILOT_HOME", "GROK", "REASON_", "TINCAN_", "XDG_CONFIG_HOME"))}
     env.update(HOME=str(profile), USERPROFILE=str(profile), APPDATA=str(profile / "AppData/Roaming"),
                LOCALAPPDATA=str(profile / "AppData/Local"), PATH="", REASON_NETWORK_NO_SERVICE="1",
                REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_MDNS="1", REASON_NETWORK_NO_TRAY="1")

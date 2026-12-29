@@ -143,6 +143,50 @@ fn refresh_does_not_rewrite_current_wiring() {
 }
 
 #[test]
+fn copilot_home_and_xdg_config_home_move_the_agent_folders() {
+    let home = Home::new();
+    let copilot = home.0.join("copilot-state");
+    let config_home = home.0.join("xdg");
+    let opencode = config_home.join("opencode");
+    fs::create_dir(&copilot).unwrap();
+    fs::create_dir_all(&opencode).unwrap();
+    let run = |args: &[&str]| {
+        let out = home
+            .command(Some("state"))
+            .env("COPILOT_HOME", &copilot)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out
+    };
+
+    run(&["setup", "--no-service"]);
+    assert_eq!(config(&copilot.join("mcp-config.json"))["mcpServers"]["reason-network"]["timeout"], 660000);
+    assert!(copilot.join("hooks/reason-network.json").exists());
+    assert_eq!(config(&opencode.join("opencode.json"))["mcp"]["reason-network"]["enabled"], true);
+    assert!(opencode.join("plugins/reason-network.ts").exists());
+    assert!(!home.0.join(".copilot").exists());
+    assert!(!home.0.join(".config").exists());
+
+    let unchanged = String::from_utf8(run(&["refresh-wiring", "--unchanged"]).stdout).unwrap();
+    assert_eq!(unchanged.lines().collect::<Vec<_>>(), ["copilot", "opencode"]);
+    let mcp = copilot.join("mcp-config.json");
+    fs::write(&mcp, fs::read_to_string(&mcp).unwrap().replace("660000", "1")).unwrap();
+    run(&["refresh-wiring", "copilot", "opencode"]);
+    assert_eq!(config(&mcp)["mcpServers"]["reason-network"]["timeout"], 660000);
+
+    run(&["setup", "--remove", "--no-service"]);
+    assert!(config(&mcp)["mcpServers"].get("reason-network").is_none());
+    assert!(!copilot.join("hooks/reason-network.json").exists());
+    assert!(config(&opencode.join("opencode.json"))["mcp"].get("reason-network").is_none());
+    assert!(!opencode.join("plugins/reason-network.ts").exists());
+    assert!(!home.0.join(".copilot").exists());
+    assert!(!home.0.join(".config").exists());
+}
+
+#[test]
 fn refresh_logs_a_failure_and_continues_with_other_agents() {
     let home = Home::new();
     let failing = home.mcp_config(".cursor/mcp.json", "reason-network");

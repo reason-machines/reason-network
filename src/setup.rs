@@ -110,8 +110,26 @@ fn gemini_dir_in(gemini_cli_home: Option<std::ffi::OsString>, user_home: PathBuf
     gemini_cli_home.filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or(user_home).join(".gemini")
 }
 
+/// Copilot CLI's folder. `COPILOT_HOME` replaces the whole `~/.copilot` path (unset or empty, it is that path).
+fn copilot_home() -> PathBuf {
+    copilot_dir_in(std::env::var_os("COPILOT_HOME"), home())
+}
+
+fn copilot_dir_in(copilot_home: Option<std::ffi::OsString>, user_home: PathBuf) -> PathBuf {
+    copilot_home.filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| user_home.join(".copilot"))
+}
+
+/// opencode reads `$XDG_CONFIG_HOME/opencode` on every platform (unset or empty, `~/.config/opencode`).
 fn opencode_home() -> PathBuf {
-    home().join(".config").join("opencode")
+    opencode_dir_in(std::env::var_os("XDG_CONFIG_HOME"), home())
+}
+
+fn opencode_dir_in(xdg_config_home: Option<std::ffi::OsString>, user_home: PathBuf) -> PathBuf {
+    xdg_config_home
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_home.join(".config"))
+        .join("opencode")
 }
 
 fn command_code_home() -> PathBuf {
@@ -696,7 +714,7 @@ fn gemini(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
 // ---- GitHub Copilot CLI ----
 
 fn copilot(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
-    let dir = home().join(".copilot");
+    let dir = copilot_home();
     if !dir.exists() && agent::find_bin("copilot").is_none() {
         return Ok(None);
     }
@@ -1477,8 +1495,8 @@ const AGENTS: [Agent; 14] = [
         id: "copilot",
         name: "Copilot CLI",
         hint: "sees messages at its next step",
-        installed: || home().join(".copilot").exists() || agent::find_bin("copilot").is_some(),
-        wired: |exe| has(home().join(".copilot/mcp-config.json"), &me(exe)),
+        installed: || copilot_home().exists() || agent::find_bin("copilot").is_some(),
+        wired: |exe| has(copilot_home().join("mcp-config.json"), &me(exe)),
         apply: copilot,
     },
     Agent {
@@ -1635,7 +1653,7 @@ fn wired_for_refresh(a: &Agent, exe: &Path) -> bool {
         "grok" => toml_command(grok_home().join("config.toml")) && (a.wired)(exe),
         "cmd" => json_command(command_code_home().join("mcp.json")) && (a.wired)(exe),
         "cursor" => json_command(home().join(".cursor/mcp.json")),
-        "copilot" => json_command(home().join(".copilot/mcp-config.json")),
+        "copilot" => json_command(copilot_home().join("mcp-config.json")),
         "gemini" => json_command(gemini_home().join("settings.json")),
         "antigravity" => json_command(home().join(".gemini/config/mcp_config.json")) && (a.wired)(exe),
         "opencode" => {
@@ -1871,6 +1889,28 @@ mod tests {
         assert_eq!(gemini_dir_in(Some(set), user.clone()), PathBuf::from("/srv/gemini-state").join(".gemini"));
         // An empty value counts as unset, as it does for Gemini CLI.
         assert_eq!(gemini_dir_in(Some(std::ffi::OsString::new()), user.clone()), user.join(".gemini"));
+    }
+
+    #[test]
+    fn copilot_home_is_the_copilot_folder_itself() {
+        let user = PathBuf::from("/home/alex");
+        assert_eq!(copilot_dir_in(None, user.clone()), user.join(".copilot"));
+        // Unlike `GEMINI_CLI_HOME`, `COPILOT_HOME` replaces the whole `~/.copilot` path.
+        let set = std::ffi::OsString::from("/srv/copilot-state");
+        assert_eq!(copilot_dir_in(Some(set), user.clone()), PathBuf::from("/srv/copilot-state"));
+        assert_eq!(copilot_dir_in(Some(std::ffi::OsString::new()), user.clone()), user.join(".copilot"));
+    }
+
+    #[test]
+    fn xdg_config_home_holds_the_opencode_folder() {
+        let user = PathBuf::from("/home/alex");
+        assert_eq!(opencode_dir_in(None, user.clone()), user.join(".config").join("opencode"));
+        let set = std::ffi::OsString::from("/srv/config");
+        assert_eq!(opencode_dir_in(Some(set), user.clone()), PathBuf::from("/srv/config").join("opencode"));
+        assert_eq!(
+            opencode_dir_in(Some(std::ffi::OsString::new()), user.clone()),
+            user.join(".config").join("opencode")
+        );
     }
 
     /// Makes `link` a symlink to `target`; false where this account may not make one (Windows without developer mode).
