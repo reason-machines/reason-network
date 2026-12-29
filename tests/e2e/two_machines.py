@@ -370,9 +370,13 @@ for _ in range(30):
 _, out = run(lena, "team")
 check("the joined machine connects to the founder's", re.search(r"lou\s+pad\s+(direct|relay)", out) is not None and CUT in out and LONG not in out, out)
 run(lena, "listen", "--as", "notes", "--wait", "0")
-_, out = run(lou, "send", "lena/notes", "hello across a team with a long name")
+for _ in range(10):  # lena/notes is new: lou's machine may not have heard of it yet
+    _, sent = run(lou, "send", "lena/notes", "hello across a team with a long name")
+    if "→ lena/notes" in sent:
+        break
+    time.sleep(1)
 _, out = run(lena, "listen", "--as", "notes", "--wait", "30")
-check("…and a message reaches it", "hello across a team with a long name" in out, out)
+check("…and a message reaches it", "hello across a team with a long name" in out, (sent, out))
 for e in (lena, lou):
     subprocess.run([BIN, "stop"], env=e, capture_output=True)
 

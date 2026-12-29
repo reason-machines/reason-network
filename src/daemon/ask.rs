@@ -463,7 +463,7 @@ impl Drop for Waiting<'_> {
         if !up.taken
             && let Some((answer, receipt)) = up.answer
         {
-            self.daemon.answer_later(self.key, &up.question, &answer, &receipt);
+            self.daemon.answer_later(self.key, &up.asked.question, &answer, &receipt);
         }
     }
 }
