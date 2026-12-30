@@ -25,7 +25,8 @@ shutil.copy2(SOURCE, BIN)
 HOME = DIR / "profile"
 (HOME / ".zcode/cli").mkdir(parents=True)
 STATE = DIR / "network state"
-ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "COPILOT_HOME", "GROK", "REASON_", "TINCAN_", "XDG_CONFIG_HOME"))}
+# Only these variables: setup writes to every agent it finds, and some name their own home (GROK_HOME, …).
+ENV = {k: os.environ[k] for k in ("SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "LANG") if k in os.environ}
 ENV.update(HOME=str(HOME), USERPROFILE=str(HOME), APPDATA=str(HOME / "AppData/Roaming"),
            LOCALAPPDATA=str(HOME / "AppData/Local"), PATH="", REASON_NETWORK_HOME=str(STATE),
            REASON_NETWORK_NO_MDNS="1", REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1",
