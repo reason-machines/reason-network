@@ -3,8 +3,8 @@
     cargo build && [REASON_NETWORK_OLD_BIN=<an older reason-network, e.g. 0.12.6>] \
         env -u CLAUDE_CODE_MESSAGING_SOCKET python3 tests/e2e/names.py
 
-Needs internet for the other machines (iroh relays/discovery). With an older build, it also checks terminals with an
-older engine in the team.
+Needs internet for the other machines (iroh relays/discovery). With a build from before 0.12.7, it also checks terminals
+with an older engine in the team.
 """
 import json, os, re, socket, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -15,6 +15,8 @@ BIN = os.path.join(ROOT, "target", "debug", "reason-network")
 D = tempfile.mkdtemp(prefix="reason-network-names-")
 MACHINE = {"one": "laptop", "two": "desk", "three": "pad", "olga": "oldbox"}
 OLD = os.environ.get("REASON_NETWORK_OLD_BIN")
+if OLD and [int(n) for n in re.findall(r"\d+", subprocess.check_output([OLD, "--version"], text=True))] >= [0, 12, 7]:
+    OLD = None  # It can tell one person's terminals apart, so there is nothing to check with it.
 FAKE_BIN = os.path.join(D, "bin")
 UNEXPECTED = os.path.join(D, "unexpected.log")
 RELAYS_URL = serve_relay_lists({"all": ["sfo1", "iad1", "fra1", "sin1"]}) + "/all.json"
