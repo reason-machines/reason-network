@@ -137,6 +137,7 @@ reason-network listen --as terminal --exec ./wake.sh             # keep listenin
 reason-network link                                            # the invite line again: Join the Reason Network: <link>
 reason-network setup                                           # which agents are on it, and how messages are handled
 reason-network folder ~/personal off                           # sessions in ~/personal stay off the network (on undoes it)
+reason-network folder / off                                    # share nothing but the folders you turn on (folder ~/work on)
 ```
 
 An agent that runs on a schedule, or any other one-off agent teammates shouldn't pick from the list, can start its MCP
