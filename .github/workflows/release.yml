@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 # Read only: the build job runs every dependency's build script, so it gets no token that can change the repository
-# or its releases. Only the release job below can write.
+# or its releases. Only the attest and release jobs below can write.
 permissions:
   contents: read
 
@@ -64,8 +64,30 @@ jobs:
           name: reason-network-${{ matrix.target }}
           path: dist/*
 
-  release:
+  # Says, signed by GitHub, that this workflow built each archive from this commit. A job of its own: the build job runs
+  # dependencies' build scripts, so it must never hold these permissions. The macOS archives a release ends up with are
+  # signed afterwards, so they differ from the ones attested here. A run on a branch only builds: attestations are
+  # public and stay.
+  attest:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/reason-network-*.tar.gz
+            dist/reason-network-*.zip
+
+  release:
+    needs: [build, attest]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
