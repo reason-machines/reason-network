@@ -242,5 +242,11 @@ mod tests {
         used(&mut forged, &bob, &cloud, Some("alex"));
         forged.trust_inviter(&cloud).unwrap();
         assert!(forged.anchors.is_empty(), "not the one that let it in");
+        // Nor by signing its entry too, as if it had let it in: only a machine of the same person is ever followed.
+        let mine = forged.members[&cloud.public().to_string()].body.clone();
+        let entry = Signed::new(Member { ts: mine.ts + 1, ..mine }, &bob, &forged.id, "member");
+        forged.members.insert(cloud.public().to_string(), entry);
+        assert!(forged.trust_inviter(&cloud).is_err());
+        assert!(forged.anchors.is_empty(), "another person's machine");
     }
 }
