@@ -386,6 +386,31 @@ got_back = json.dumps(reply(cx, 4))
 check("…and the message is there at the next check_inbox", "after the wait was cancelled" in got_back, got_back)
 cx.kill()
 
+# A client that skips the MCP handshake names itself in each request's `_meta`. Its session is registered before its first
+# tool call, under the name its tools/list gave; one whose server may serve many sessions waits for a call, as ever.
+nh_dir = os.path.join(D, "no-handshake")
+os.makedirs(nh_dir)
+def without_handshake(name):
+    p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=nh_dir, text=True)
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": name, "version": "1"}}
+    for i, method in enumerate(("server/discover", "tools/list"), 1):
+        rpc(p, {"jsonrpc": "2.0", "id": i, "method": method, "params": {"_meta": meta}})
+        reply(p, i)
+    return p
+nh = [without_handshake("opencode"), without_handshake("zed")]
+for _ in range(20):
+    out = run("who", "no-handshake")
+    if "no-handshake-zed" in out:
+        break
+    time.sleep(0.5)
+check("a client that skips the handshake is listed as the agent it says it is", "no-handshake-zed" in out, out)
+time.sleep(1)
+out = run("who", "no-handshake")
+check("…and none as a nameless agent", "no-handshake-agent" not in out and "opencode" not in out, out)
+for p in nh:
+    p.kill()
+
 # Claude Code's `/clear`: the same process (and MCP server) goes on in a new conversation, which its registry names; the
 # variable the server started with still names the old one.
 clear_dir = os.path.join(D, "clear-proj")
