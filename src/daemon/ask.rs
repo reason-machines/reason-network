@@ -105,9 +105,26 @@ impl Shown {
     }
 }
 
+/// What a pop-up shows, and for how long.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Popup<'a> {
+    pub title: &'a str,
+    /// A teammate's request, shown before the question.
+    pub request: &'a str,
+    pub question: &'a str,
+    /// Who reads the reply, for an open question. None: a yes or no.
+    pub hint: Option<&'a str>,
+    /// Whether a yes or no can come with a note (a reply always has its box).
+    pub note: bool,
+    /// The request's images that can be shown, and how many came with it.
+    pub images: &'a [&'a Path],
+    pub sent: usize,
+    pub secs: u64,
+}
+
 /// How much a panel says it showed: characters of the request and of the question, and which images.
 #[derive(Debug, Default, PartialEq)]
-struct Extent {
+pub(super) struct Extent {
     request: usize,
     question: usize,
     images: Vec<usize>,
@@ -147,7 +164,7 @@ impl Daemon {
         let request = request.map(Shown::of);
         let question = clip(&question, if request.is_some() { 400 } else { 900 });
         let asked = request.as_ref().map_or(String::new(), |r| format!("{} asked: {}", r.message.from, r.text));
-        let popup = if asked.is_empty() { question.clone() } else { format!("{asked}\n\nYour agent asks: {question}") };
+        let shown = if asked.is_empty() { question.clone() } else { format!("{asked}\n\nYour agent asks: {question}") };
         {
             let mut asks = self.asks.lock().unwrap();
             match asks.get_mut(&key) {
@@ -164,16 +181,24 @@ impl Daemon {
                         Some(r) => format!("Reply to your agent and {}", r.message.from),
                         None => "Reply to your agent".to_string(),
                     });
-                    let title = format!("{asker} asks");
-                    let sent = request.as_ref().map_or(0, |r| r.images.len());
-                    let cmd = dialog(&title, &asked, &question, hint.as_deref(), &pictures, sent).ok_or_else(|| {
+                    let popup = Popup {
+                        title: &format!("{asker} asks"),
+                        request: &asked,
+                        question: &question,
+                        hint: hint.as_deref(),
+                        note: true,
+                        images: &pictures,
+                        sent: request.as_ref().map_or(0, |r| r.images.len()),
+                        secs: OPEN_SECS,
+                    };
+                    let cmd = dialog(&popup).ok_or_else(|| {
                         anyhow!(
                             "{} has no screen to ask {} on: ask them in your own session",
                             self.machine,
                             self.person
                         )
                     })?;
-                    let up = Asking { question: popup, asked: same, waiting: 1, answer: None, taken: false };
+                    let up = Asking { question: shown, asked: same, waiting: 1, answer: None, taken: false };
                     asks.insert(key.clone(), up);
                     tokio::spawn(self.clone().pop_up(key.clone(), question, request, reply, cmd));
                 }
@@ -521,7 +546,7 @@ fn picked(path: &Path) -> Result<Attachment> {
 /// of the request and of the question (characters), and which images (positions, with commas), a line each; then the
 /// path of the image the person picked, and what they wrote. Anything else is no answer, and so is a button the pop-up
 /// didn't have: a `reply` box can't approve.
-fn parse(out: &str, reply: bool) -> (Answer, Option<Extent>) {
+pub(super) fn parse(out: &str, reply: bool) -> (Answer, Option<Extent>) {
     // (Only the end is left off: a line that is empty counts.)
     let mut lines = out.trim_end().splitn(6, '\n').map(str::trim);
     let choice = lines.next().unwrap_or_default().to_lowercase();
@@ -559,15 +584,15 @@ pub(super) const EDIT_MENU: &str = r#"function editMenu(app) {
   app.mainMenu = menu
 }"#;
 
-/// A floating panel. An open question (`hint` says who reads the reply) has a reply box, an image picker, Not now (Escape)
-/// and Send (Return); an approval has a note box, No (Escape) and Yes, which only a click presses: a note that says "no",
-/// sent with Return, must not approve. It shows on top without taking the keyboard, so nothing typed elsewhere reaches
-/// it; it gets keys once clicked, in the box. A teammate's request comes first: what doesn't fit is cut from the
-/// question, and only then from the request. Its images show below, and open in the person's own viewer on a click.
-/// Prints what `parse` reads; nothing if it closed unanswered.
+/// A floating panel. An open question (`hint` says who reads the reply) has a reply box, an image picker, Not now
+/// (Escape) and Send (Return); an approval has No (Escape), Yes, which only a click presses, and a note box if the note
+/// is read: a note that says "no", sent with Return, must not approve. It shows on top without taking the keyboard, so
+/// nothing typed elsewhere reaches it; it gets keys once clicked, in the box. A teammate's request comes first: what
+/// doesn't fit is cut from the question, and only then from the request. Its images show below, and open in the
+/// person's own viewer on a click. Prints what `parse` reads; nothing if it closed unanswered.
 #[cfg(target_os = "macos")]
 const PANEL: &str = r#"ObjC.import("Cocoa")
-function run([title, request, question, secs, icon, hint, maxImage, sent, ...paths]) {
+function run([title, request, question, secs, icon, hint, noted, maxImage, sent, ...paths]) {
   const app = $.NSApplication.sharedApplication
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
   editMenu(app)
@@ -623,7 +648,7 @@ function run([title, request, question, secs, icon, hint, maxImage, sent, ...pat
   const pictures = paths.map((p, i) => [i, $.NSImage.alloc.initWithContentsOfFile(p)])
     .filter(([, image]) => !image.isNil() && image.isValid)
   const rows = Math.ceil(pictures.length / 3)
-  const boxed = hint ? 66 : 24
+  const boxed = hint ? 66 : noted ? 24 : 0
   // Said when some of the request's images aren't here to be seen.
   const missing = pictures.length < Number(sent) ? `${pictures.length} of ${sent} images shown` : ""
   const pics = 48 + boxed + 12 + (missing ? 24 : 0)
@@ -659,8 +684,10 @@ function run([title, request, question, secs, icon, hint, maxImage, sent, ...pat
   // Only Return sends it, not leaving the box.
   note.cell.sendsActionOnEndEditing = false
   if (hint) { note.target = target; note.action = "send:"; note.cell.wraps = true; note.cell.scrollable = false }
-  put(note, 86, 48, 330, boxed)
-  panel.initialFirstResponder = note
+  if (boxed) {
+    put(note, 86, 48, 330, boxed)
+    panel.initialFirstResponder = note
+  }
   const button = (name, x, w, action, key) => {
     const b = $.NSButton.buttonWithTitleTargetAction(name, target, action)
     if (key) b.keyEquivalent = key
@@ -686,30 +713,13 @@ function run([title, request, question, secs, icon, hint, maxImage, sent, ...pat
 }"#;
 
 #[cfg(target_os = "macos")]
-fn dialog(
-    title: &str,
-    request: &str,
-    question: &str,
-    hint: Option<&str>,
-    images: &[&Path],
-    sent: usize,
-) -> Option<Command> {
+pub(super) fn dialog(popup: &Popup) -> Option<Command> {
+    let Popup { title, request, question, hint, note, images, sent, secs } = *popup;
     let mut cmd = crate::util::no_window(Command::new(asker_bin("osascript", &["/usr/bin/osascript"])?));
     let icon = icon().map(|p| p.display().to_string()).unwrap_or_default();
-    cmd.args([
-        "-l",
-        "JavaScript",
-        "-e",
-        EDIT_MENU,
-        "-e",
-        PANEL,
-        title,
-        request,
-        question,
-        &OPEN_SECS.to_string(),
-        &icon,
-    ]);
-    cmd.args([hint.unwrap_or_default(), &files::MAX_IMAGE.to_string(), &sent.to_string()]).args(images);
+    cmd.args(["-l", "JavaScript", "-e", EDIT_MENU, "-e", PANEL, title, request, question, &secs.to_string(), &icon]);
+    cmd.args([hint.unwrap_or_default(), if note { "1" } else { "" }]);
+    cmd.args([files::MAX_IMAGE.to_string(), sent.to_string()]).args(images);
     Some(cmd)
 }
 
@@ -756,14 +766,8 @@ fn body(request: &str, question: &str, given: usize, sent: usize) -> String {
 /// (`--wait` and `--action` need libnotify 0.7.10, from 2021; with an older one asking fails, and says so.) It has no
 /// reply box: an open question offers to be answered in the session. It can carry one image, which many desktops draw.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn dialog(
-    title: &str,
-    request: &str,
-    question: &str,
-    hint: Option<&str>,
-    images: &[&Path],
-    sent: usize,
-) -> Option<Command> {
+pub(super) fn dialog(popup: &Popup) -> Option<Command> {
+    let Popup { title, request, question, hint, note: _boxless, images, sent, secs } = *popup;
     use super::notify::{markup, notify_send_at};
     let body = body(request, question, images.len(), sent);
     let mut cmd =
@@ -776,12 +780,13 @@ fn dialog(
     if let Some(image) = images.first() {
         cmd.arg(format!("--hint=string:image-path:{}", image.display()));
     }
-    cmd.arg(format!("--expire-time={}", OPEN_SECS * 1000)).args(["--".into(), markup(title), markup(&body)]);
+    cmd.arg(format!("--expire-time={}", secs * 1000)).args(["--".into(), markup(title), markup(&body)]);
     Some(cmd)
 }
 
 /// The same panel as on macOS: shown on top without taking the keyboard (once clicked into, Return sends a reply but
-/// never approves, and Escape says no or not now), the request first, then its images; prints the same.
+/// never approves, and Escape says no or not now; without a box Return says no), the request first, then its images;
+/// prints the same.
 #[cfg(windows)]
 const PANEL: &str = r#"$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -851,41 +856,31 @@ if ($hint) {
   $b.Controls.AddRange(@($yes, $no))
 }
 $l.Controls.Add($q); if ($drawn.Count) { $l.Controls.Add($pics) }; if ($missing.Text) { $l.Controls.Add($missing) }
-$l.Controls.AddRange(@($for, $note, $b)); $f.Controls.Add($l)
-$f.CancelButton = $no; $f.ActiveControl = $note
+# Without a box the keyboard starts on No: Return must not approve.
+$boxed = $hint -or $env:TINCAN_NOTE
+if ($boxed) { $l.Controls.AddRange(@($for, $note)) }
+$l.Controls.Add($b); $f.Controls.Add($l)
+$f.CancelButton = $no; $f.ActiveControl = if ($boxed) { $note } else { $no }
 $t = New-Object Windows.Forms.Timer; $t.Interval = [int]$env:TINCAN_SECS * 1000; $t.Add_Tick({ $f.Close() }); $t.Start()
 [Windows.Forms.Application]::Run($f)
 if ($script:choice) { "$($script:choice)`n$(& $chars $req $reqShown)`n$(& $chars $ask $askShown)`n$($drawn -join ',')`n$($script:picked)`n$($script:said)" }"#;
 
 #[cfg(windows)]
-fn dialog(
-    title: &str,
-    request: &str,
-    question: &str,
-    hint: Option<&str>,
-    images: &[&Path],
-    sent: usize,
-) -> Option<Command> {
-    panel(PANEL, title, request, question, hint, images, sent)
+pub(super) fn dialog(popup: &Popup) -> Option<Command> {
+    panel(PANEL, popup)
 }
 
 #[cfg(windows)]
-fn panel(
-    script: &str,
-    title: &str,
-    request: &str,
-    question: &str,
-    hint: Option<&str>,
-    images: &[&Path],
-    sent: usize,
-) -> Option<Command> {
+fn panel(script: &str, popup: &Popup) -> Option<Command> {
+    let Popup { title, request, question, hint, note, images, sent, secs } = *popup;
     let powershell = asker_bin("powershell", &[r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"])?;
     let mut cmd = super::notify::powershell_at(powershell, script);
     cmd.env("TINCAN_TITLE", title).env("TINCAN_REQUEST", request).env("TINCAN_QUESTION", question);
     let images: Vec<String> = images.iter().map(|p| p.display().to_string()).collect();
     cmd.env("TINCAN_SENT", sent.to_string())
-        .env("TINCAN_SECS", OPEN_SECS.to_string())
-        .env("TINCAN_HINT", hint.unwrap_or_default());
+        .env("TINCAN_SECS", secs.to_string())
+        .env("TINCAN_HINT", hint.unwrap_or_default())
+        .env("TINCAN_NOTE", if note { "1" } else { "" });
     cmd.env("TINCAN_IMAGES", images.join("\n")).env("TINCAN_MAX_IMAGE", files::MAX_IMAGE.to_string());
     Some(cmd)
 }
@@ -1193,10 +1188,22 @@ mod tests {
                 "20",
                 icon,
             ]);
-            cmd.args(["Reply", "1048576", sent, icon, "/nonexistent.png"]);
+            cmd.args(["Reply", "1", "1048576", sent, icon, "/nonexistent.png"]);
             let (answer, shown) = parse(&show(cmd).await.unwrap(), true);
             assert!(matches!(&answer, Answer::Replied(t, None) if t == want), "{sent}");
             assert_eq!(shown.unwrap().images, [0]);
+        }
+        // A yes or no has a note box only where the note is read.
+        let send = "target.performSelectorWithObject(\"send:\", null)";
+        assert_eq!(script.matches(send).count(), 1);
+        let bare =
+            script.replace(send, "if (note.superview.isNil()) target.performSelectorWithObject(\"approve:\", null)");
+        for (noted, yes) in [("", true), ("1", false)] {
+            let mut cmd = Command::new("/usr/bin/osascript");
+            cmd.args(["-l", "JavaScript", "-e", EDIT_MENU, "-e", &bare, "Join request", "", "Let ann in?", "2", icon]);
+            cmd.args(["", noted, "1048576", "0"]);
+            let (answer, _) = parse(&show(cmd).await.unwrap(), false);
+            assert_eq!(matches!(answer, Answer::Approved(_)), yes, "note {noted:?}");
         }
     }
 
@@ -1213,12 +1220,23 @@ mod tests {
         let run = "[Windows.Forms.Application]::Run($f)";
         assert_eq!(PANEL.matches(run).count(), 1);
         let hint = Some("Reply to your agent and bob/web");
-        let press = async |hint: Option<&str>, act: &str| {
+        let press_in = async |hint: Option<&str>, note: bool, act: &str| {
             let timer = "$d = New-Object Windows.Forms.Timer; $d.Interval = 1000; $d.Add_Tick({ $d.Stop(); ";
             let script = PANEL.replace(run, &format!("{timer}{act} }}); $d.Start()\n{run}"));
-            let cmd = panel(&script, "alex/api asks", "bob/web asked: which?", "Which?", hint, &[&broken, &good], 3);
+            let popup = Popup {
+                title: "alex/api asks",
+                request: "bob/web asked: which?",
+                question: "Which?",
+                hint,
+                note,
+                images: &[&broken, &good],
+                sent: 3,
+                secs: OPEN_SECS,
+            };
+            let cmd = panel(&script, &popup);
             parse(&show(cmd.unwrap()).await.unwrap(), hint.is_some())
         };
+        let press = async |hint: Option<&str>, act: &str| press_in(hint, true, act).await;
         // The image that can't be drawn isn't counted as shown.
         let all = Some(Extent { request: 21, question: 6, images: vec![1] });
         let (answer, shown) = press(hint, "$note.Text = 'the blue one'; $yes.PerformClick()").await;
@@ -1237,6 +1255,10 @@ mod tests {
         assert!(matches!(press(hint, "$note.Text = 'draft'; $no.PerformClick()").await.0, Answer::Unanswered));
         let no_default = "if ($f.AcceptButton) { & $end 'approve' } else { $f.Close() }";
         assert!(matches!(press(None, no_default).await.0, Answer::Unanswered));
+        // Without a note there is no box, and the keyboard starts on No.
+        let bare = "if ($note.Parent -or $f.ActiveControl -ne $no) { $f.Close() } else { $yes.PerformClick() }";
+        assert!(matches!(press_in(None, false, bare).await.0, Answer::Approved(n) if n.is_empty()));
+        assert!(matches!(press_in(None, true, bare).await.0, Answer::Unanswered));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

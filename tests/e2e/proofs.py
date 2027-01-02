@@ -105,3 +105,8 @@ def serve_relay_lists(lists):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Lists)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{server.server_port}"
+
+
+# For a stand-in notifier (sh): the person's answer when it asks whether someone may join. Yes, unless the file named by
+# $JOIN_ANSWER says otherwise.
+ANSWERS_JOINS = 'case "$*" in *"Join request"*) sh "$JOIN_ANSWER" 2>/dev/null || echo approve; exit;; esac\n'

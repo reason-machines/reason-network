@@ -68,11 +68,10 @@ const SECRET_FIELDS: &[&str] = &[
     "content",
 ];
 
-/// What a hidden id or secret becomes, and how much of it is enough to recognize it: 6 hex characters (24 of the
-/// code's ~41 bits), 5 of z-base-32 (25), 8 of anything else.
+/// What a hidden code or secret becomes, and how much of it is enough to recognize it: 6 hex characters, 8 of anything
+/// else.
 const HIDDEN: &str = "[invite]";
 const HIDDEN_HEX: usize = 6;
-const HIDDEN_Z32: usize = 5;
 const HIDDEN_PREFIX: usize = 8;
 
 /// iroh's z-base-32 alphabet (for keys in DNS names), and that length for a key.
@@ -97,9 +96,8 @@ static START: OnceLock<Instant> = OnceLock::new();
 /// Whether the writer thread is still there to wait for.
 static WRITER: AtomicBool = AtomicBool::new(false);
 
-/// Ids and secrets that stand for something guessable (an invite code, its key and secret), in every form a line may
-/// show them in, each with how much of it is hidden: even a short prefix of one would let someone holding the log test
-/// codes offline. Swapped whole when it grows, so a scrub only takes a reference.
+/// Invite codes and their secrets, in every form a line may show them in, each with how much of it is hidden. Swapped
+/// whole when it grows, so a scrub only takes a reference.
 static HIDE: Mutex<Option<Arc<Hidden>>> = Mutex::new(None);
 
 /// Each hidden text, and from how many of its first characters it is hidden.
@@ -162,17 +160,8 @@ pub fn know(ids: &[iroh::EndpointId]) {
     *KNOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(ids));
 }
 
-/// Keeps `id` (an invite code's key) out of the log: its hex and z-base-32 forms, and any prefix of them. Only while
-/// the log is on (the daemon turns it on before it binds or dials anything); a process without it keeps nothing.
-pub fn hide(id: &iroh::EndpointId) {
-    if !collecting() {
-        return;
-    }
-    hide_from(&id.to_string(), HIDDEN_HEX);
-    hide_from(&id.to_z32(), HIDDEN_Z32);
-}
-
-/// Keeps `text` (a code, or a secret that stands for one) and any prefix of it out of the log, while it is on.
+/// Keeps `text` (a code, or its invite's secret) and any prefix of it out of the log. Only while the log is on (the
+/// daemon turns it on before it binds or dials anything); a process without it keeps nothing.
 pub fn hide_text(text: &str) {
     if !collecting() {
         return;
@@ -897,34 +886,20 @@ mod tests {
     }
 
     #[test]
-    fn an_invite_codes_key_secret_and_words_never_show() {
-        let code = "acid-acorn-acre-acid";
-        let id = crate::invite::key(code).public();
-        let secret = crate::invite::secret(code);
-        let (hex, z32) = (id.to_string(), id.to_z32());
+    fn an_invite_codes_words_and_secret_never_show() {
+        crate::invite::meeting("acid-acorn-acre-acid");
+        let secret = crate::team::random_secret();
+        hide_text(&secret);
         let line = format!(
-            "iroh endpoint bound id={} remote_id={} full={hex} PublicKey({}…) dns=_iroh.{z32}.dns.iroh.link \
-             upper={} secret={secret} short={} code {code} or acid acorn acre acid",
-            id.fmt_short(),
-            &hex[..10],
-            &hex[..10],
-            hex[..12].to_uppercase(),
-            &secret[..9]
+            "secret={secret} short={} upper={} code acid-acorn-acre-acid or acid acorn acre acid",
+            &secret[..HIDDEN_HEX],
+            secret[..12].to_uppercase()
         );
         let hide = HIDE.lock().unwrap().clone().unwrap_or_default();
-        // Even as if the invite's id were a teammate's: hidden comes first.
-        let out = scrub_with(&line, &hide, &[(hex.clone(), z32.clone())]).to_ascii_lowercase();
-        // No secret-derived text in a failure message.
-        for gone in [&hex[..HIDDEN_PREFIX], &z32[..HIDDEN_PREFIX], &secret[..HIDDEN_PREFIX], "acid-aco", "acid aco"] {
-            assert!(!out.contains(gone), "a form of the invite's code, id or secret is left");
-        }
-        assert!(
-            out.contains("bound id=[invite]") && out.contains("_iroh.[invite].dns"),
-            "the invite id isn't replaced"
+        assert_eq!(
+            scrub_with(&line, &hide, &[]),
+            "secret=[invite] short=[invite] upper=[invite] code [invite] or [invite]"
         );
-        // From 6 hex characters on, and 5 of z-base-32.
-        let six = scrub_with(&format!("x={} y={} z={}", &hex[..6], &secret[..6], &z32[..5]), &hide, &[]);
-        assert_eq!(six, "x=[invite] y=[invite] z=[invite]", "a short prefix isn't hidden");
     }
 
     #[test]
@@ -1280,7 +1255,7 @@ mod tests {
 
     #[test]
     fn only_a_run_that_starts_with_a_hidden_text_hides_it() {
-        let hide = vec![("ctionybndrfg8ejkm".to_string(), HIDDEN_Z32), ("fedcba0123456789".to_string(), HIDDEN_HEX)];
+        let hide = vec![("ctionybndrfg8ejkm".to_string(), HIDDEN_PREFIX), ("fedcba0123456789".to_string(), HIDDEN_HEX)];
         let line = "established connection; id=ctionybnd remote=fedcba0123 _iroh.ctionybndr.dns PublicKey(fedcba01…) \
                     at 0xfedcba01 in afedcba0123";
         assert_eq!(

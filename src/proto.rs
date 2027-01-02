@@ -226,12 +226,24 @@ pub enum Request {
     Join {
         ticket: String,
         person: String,
+        /// Leave the team this machine is in, once the new one lets it in.
+        #[serde(default)]
+        switch: bool,
         #[serde(default)]
         proof: Option<String>,
+        /// Reason's word on the account's email, for whoever is asked to let this machine in.
+        #[serde(default)]
+        introduction: Option<String>,
     },
     /// Attach or refresh this machine's Reason sign-in proof.
     Proof {
         jws: String,
+        /// The team is this workspace's network (its id): colleagues need nobody's yes to join through this machine.
+        #[serde(default)]
+        workspace: Option<String>,
+        /// The team `workspace` is said of (its id): not another this machine is in by now.
+        #[serde(default)]
+        team: Option<String>,
     },
     Invite {
         #[serde(default)]
@@ -326,11 +338,24 @@ impl Reply {
         let error = format!("{e:#}");
         let code = match e.downcast_ref::<SendError>() {
             Some(send) => send.not_dispatched.then_some("send_not_dispatched"),
+            None if e.is::<NeedsYes>() => Some("needs_yes"),
             None => error_code(&error),
         };
         Reply { id, ok: false, result: None, code: code.map(String::from), error: Some(error) }
     }
 }
+
+/// Someone in the team has to say yes to a join first, and nobody has: why. Asked again later, it may go through.
+#[derive(Debug)]
+pub struct NeedsYes(pub String);
+
+impl std::fmt::Display for NeedsYes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NeedsYes {}
 
 /// A send's failure phase comes from its side effects, never from its error text.
 #[derive(Debug)]
@@ -692,6 +717,11 @@ mod tests {
         );
         let same = "only one of alex's own computers lets this one in as alex (same_account_needs_owner)";
         assert_eq!(reply(same)["code"], "same_account_needs_owner");
+        let asked = serde_json::to_value(Reply::err(7, NeedsYes("alex hasn't answered yet".into()).into())).unwrap();
+        assert_eq!(
+            (asked["code"].as_str(), asked["error"].as_str()),
+            (Some("needs_yes"), Some("alex hasn't answered yet"))
+        );
         // Anything else, and every success, has none.
         assert_eq!(reply("this sign-in proof expired; sign in again").get("code"), None);
         assert_eq!(serde_json::to_value(Reply::ok(7, serde_json::json!(1))).unwrap().get("code"), None);

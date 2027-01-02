@@ -93,6 +93,7 @@ pub async fn onboard(
         sp.stop(crate::shown(&format!("Created team {}. You are {} on {}.", shown_name(&t.name), t.person, t.machine)));
     } else {
         let mut invite = invite;
+        let mut switch = false;
         loop {
             let text: String = match invite.take() {
                 Some(t) => t,
@@ -102,9 +103,15 @@ pub async fn onboard(
                     .interact()?,
             };
             let sp = spinner();
-            sp.start("Joining...");
+            sp.start("Joining: someone in the team may have to say yes on their screen...");
             match link
-                .call::<TeamInfo>(Request::Join { ticket: text.clone(), person: person.clone(), proof: None })
+                .call::<TeamInfo>(Request::Join {
+                    ticket: text.clone(),
+                    person: person.clone(),
+                    switch,
+                    proof: None,
+                    introduction: None,
+                })
                 .await
             {
                 Ok(t) => {
@@ -119,13 +126,11 @@ pub async fn onboard(
                 }
                 Err(e) if e.to_string().starts_with("already in team") => {
                     let why = e.to_string();
-                    sp.error(crate::shown(&format!("You're {}.", why.split(". To switch").next().unwrap_or(&why))));
+                    sp.error(crate::shown(&format!("You're {}.", why.split(". To leave").next().unwrap_or(&why))));
                     if !confirm("Leave it and join this team instead?").initial_value(false).interact()? {
                         return Err(anyhow!("not joined; you're still in your old team"));
                     }
-                    let pid = crate::daemon_pid();
-                    link.call::<String>(Request::Leave { force: false }).await?;
-                    crate::wait_exit(pid).await;
+                    switch = true;
                     invite = Some(text);
                 }
                 Err(e) if e.to_string().contains("already in this team") => {
@@ -264,7 +269,7 @@ pub async fn show_link(new: bool) -> Result<String> {
     note(
         title,
         format!(
-            "Send it as the invite line, Join the Reason Network: <link>: whoever pastes it to their agent joins.\nIt works for everyone until `{CLI} link --new`."
+            "Send it as the invite line, Join the Reason Network: <link>: whoever pastes it to their agent asks to join.\nYou or a teammate say yes in a pop-up. It works for everyone until `{CLI} link --new`."
         ),
     )?;
     Ok(l.url)
@@ -278,8 +283,8 @@ pub async fn show_code(me: bool) -> Result<()> {
     note(
         format!("Invite code: {}", i.code),
         format!(
-            "On {who}: {unix}\n(on Windows: {windows})\n(or `{AGENT_NAME} join {}` if it's there already)\nWorks once, within {}h, while this machine is online.",
-            i.code, i.hours
+            "On {who}: {unix}\n(on Windows: {windows})\n(or `{AGENT_NAME} join {}` if it's there already)\nWorks once, within {}h, while this machine is online: say yes in the pop-up here.\nIf this machine has no screen: `{AGENT_NAME} join {}`",
+            i.code, i.hours, i.ticket
         ),
     )?;
     Ok(())

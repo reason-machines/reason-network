@@ -4,7 +4,8 @@
 
 use crate::{
     config::RelayTls,
-    daemon::Daemon,
+    daemon::{Daemon, Refused},
+    pake,
     proto::{Message, SessionInfo, UdpPort},
     team::TeamState,
     util,
@@ -34,6 +35,8 @@ use tokio::sync::{Notify, mpsc, oneshot};
 // Wire identifiers shared with every peer (and earlier builds): never change them.
 pub const ALPN: &[u8] = b"tincan/1";
 pub const JOIN_ALPN: &[u8] = b"tincan/join/1";
+/// Joining with a four-word code, at its meeting point only (`invite::meeting`).
+const CODE_ALPN: &[u8] = b"reason-network/code/1";
 const PROTO: u32 = 1;
 const MAX_FRAME: usize = 4 << 20;
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -108,17 +111,56 @@ pub struct JoinRequest {
     /// The joiner's Reason sign-in proof. Builds before proofs ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<String>,
+    /// Reason's word on the account's email, which the proof leaves out as the whole team gets that: for the person asked
+    /// about this joiner, and never kept (see `proof::introduced`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introduction: Option<String>,
     /// Let another computer of the account holding the name in only from one of that person's machines (see
     /// `TeamState::redeem`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owner_only: bool,
+    /// This joiner waits while someone is asked whether it may join, and knows the answers for that (`Asking`,
+    /// `Later`, `Never`). Builds before that hang up after 25 seconds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum JoinReply {
-    Ok { state: Box<TeamState> },
-    Err { error: String },
+    Ok {
+        state: Box<TeamState>,
+    },
+    Err {
+        error: String,
+    },
+    /// The person at this machine is being asked: one of the others follows.
+    Asking,
+    /// Nobody said yes here; another machine's person may.
+    Later {
+        error: String,
+    },
+    /// The person asked said no.
+    Never {
+        error: String,
+    },
+}
+
+/// What the inviting machine answers the joiner's share (`[u8; 32]`) with: its own, and that it has the key. No text:
+/// anyone can sit at a meeting point, and the joiner's person would read it as the inviting machine's.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum CodeReply {
+    Share { share: [u8; 32], confirm: [u8; 32] },
+    UsedUp,
+    Closed,
+}
+
+/// The joiner's turn, once it knows the other side has the code: that it does too, and what it asks for.
+#[derive(Debug, Serialize, Deserialize)]
+struct CodeRequest {
+    confirm: [u8; 32],
+    request: JoinRequest,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -798,10 +840,17 @@ async fn read_frame_within<T: DeserializeOwned>(recv: &mut RecvStream, max: usiz
 
 /// How long a join waits on each machine on the link.
 const JOIN_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 25 });
+/// How long a machine's person has to say yes while the joiner waits, for a joiner that knows to (it asks up to three
+/// machines within the ten minutes its CLI gives a join) and one that hangs up after `JOIN_WAIT`.
+const YES_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 150 });
+const YES_WAIT_OLD: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long a machine waits for a joiner's request, and the most it reads of one: nothing is known of who sends it
-/// until it is read. A request is a few hundred bytes and its sign-in proof, which is most of it.
+/// until it is read. A request is a few hundred bytes and its sign-in proof and introduction, which are most of it.
 const JOIN_READ: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
-const MAX_JOIN_FRAME: usize = 4 * crate::proof::MAX_LEN;
+const MAX_JOIN_FRAME: usize = 6 * crate::proof::MAX_LEN;
+/// The most either side reads of the other until both have shown that they know a four-word code. (A joiner's request
+/// goes with its proof of that, and has no sign-in proof in it.)
+const MAX_CODE_FRAME: usize = 1024;
 
 /// How a join went: the team and the machine that let this one in, or why not; and whether a machine on the link
 /// couldn't be reached (it may yet be, shortly).
@@ -810,8 +859,107 @@ pub struct Joined {
     pub unreachable: bool,
 }
 
-/// Joins a team: asks each machine in turn (the ticket's, or the one an invite code points at) to let us in. Never
-/// this machine, which a link it made itself names first.
+/// Waits up to `JOIN_WAIT` for an attempt to reach a machine and get its answer, and on for a person who is being asked
+/// there; `Err`: it took longer.
+async fn within_join_wait<F: Future<Output = Result<(JoinReply, Connection, RecvStream)>>>(
+    attempt: impl Fn() -> F,
+) -> Result<Result<JoinReply>, tokio::time::error::Elapsed> {
+    let deadline = tokio::time::Instant::now() + JOIN_WAIT;
+    loop {
+        match tokio::time::timeout_at(deadline, attempt()).await {
+            // An invite made seconds ago may not have published its address yet: look again shortly.
+            Ok(Err(e)) if unpublished(&e) && tokio::time::Instant::now() + Duration::from_secs(2) < deadline => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Ok(Ok((reply, conn, mut recv))) => {
+                let reply = match reply {
+                    JoinReply::Asking => {
+                        tokio::time::timeout(YES_WAIT + Duration::from_secs(10), read_frame(&mut recv)).await
+                    }
+                    reply => Ok(Ok(reply)),
+                };
+                conn.close(0u32.into(), b"joined");
+                return reply;
+            }
+            Ok(Err(e)) => return Ok(Err(e)),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Joins a team with a four-word code, at its meeting point. Whoever answers there has to show that it knows the code
+/// before it is told anything, this machine's name included.
+pub async fn join_by_code(
+    endpoint: &Endpoint,
+    relays: &[RelayUrl],
+    at: EndpointAddr,
+    code: &str,
+    req: &JoinRequest,
+) -> Result<(TeamState, EndpointId)> {
+    let attempt = || async {
+        let met = async {
+            let conn = endpoint.connect(at.clone(), CODE_ALPN).await?;
+            let half = pake::Half::new(code, &endpoint.id(), &conn.remote_id(), session(&conn)?);
+            let (mut send, mut recv) = conn.open_bi().await?;
+            write_frame(&mut send, &half.share).await?;
+            let reply: CodeReply = read_frame_within(&mut recv, MAX_CODE_FRAME).await?;
+            anyhow::Ok((conn, half, send, recv, reply))
+        };
+        // An error can quote whoever is there (why it hung up, what it sent), so it is only for the log.
+        let (conn, half, mut send, mut recv, reply) = match met.await {
+            Err(e) if !unpublished(&e) => {
+                log(&format!("at the code's meeting point: {e:#}"));
+                bail!("the machine that answered hung up, or isn't the one that made this code: try again shortly");
+            }
+            met => met?,
+        };
+        let (share, confirm) = match reply {
+            CodeReply::Share { share, confirm } => (share, confirm),
+            CodeReply::UsedUp => {
+                bail!("this code is used up by wrong tries: ask for a new one, or for its long form, which still works")
+            }
+            CodeReply::Closed => bail!("this code isn't open any more: ask for a new one"),
+        };
+        let Some(keys) = half.finish(&share, true).filter(|k| k.inviter == blake3::Hash::from(confirm)) else {
+            conn.close(0u32.into(), b"not this code");
+            bail!(
+                "the machine that answered doesn't know these four words: check them, or ask for a new code or the \
+                 long form"
+            );
+        };
+        write_frame(&mut send, &CodeRequest { confirm: keys.joiner.into(), request: req.clone() }).await?;
+        send.finish()?;
+        let reply: JoinReply = read_frame(&mut recv).await?;
+        anyhow::Ok((reply, conn, recv))
+    };
+    match within_join_wait(attempt).await {
+        Ok(Ok(JoinReply::Ok { state })) => Ok((*state, at.id)),
+        // The other machine's words, for a terminal: no escape codes or line breaks.
+        Ok(Ok(JoinReply::Err { error } | JoinReply::Never { error })) => bail!(error.replace(char::is_control, " ")),
+        Ok(Ok(JoinReply::Later { error })) => Err(crate::proto::NeedsYes(error.replace(char::is_control, " ")).into()),
+        Ok(Ok(JoinReply::Asking)) => bail!("an answer this version doesn't know"),
+        Ok(Err(e)) if !unpublished(&e) => Err(e),
+        _ => match off_relay(endpoint, relays) {
+            Some(why) => bail!("this computer couldn't reach a relay ({why})"),
+            None => bail!(
+                "couldn't reach the machine that made this code (is it online? If it has Reason Network {} or older, \
+                 ask for the long form of the code)",
+                crate::invite::LAST_SEARCHABLE
+            ),
+        },
+    }
+}
+
+/// What only the two ends of this one connection know: a run of `pake` is good for no other.
+fn session(conn: &Connection) -> Result<[u8; 32]> {
+    let mut out = [0u8; 32];
+    conn.export_keying_material(&mut out, b"reason-network code 1", b"")
+        .map_err(|e| anyhow!("no key of this connection's own: {e:?}"))?;
+    Ok(out)
+}
+
+/// Joins a team: asks each machine on the link in turn to let us in. Never this machine, which a link it made itself
+/// names first.
 pub async fn join(endpoint: &Endpoint, relays: &[RelayUrl], peers: &[EndpointAddr], req: &JoinRequest) -> Joined {
     let named = peers.len();
     let peers: Vec<&EndpointAddr> = peers.iter().filter(|a| a.id != endpoint.id()).collect();
@@ -819,6 +967,8 @@ pub async fn join(endpoint: &Endpoint, relays: &[RelayUrl], peers: &[EndpointAdd
     // Why the last machine asked didn't answer.
     let mut last = None;
     let mut refused = Refusals::default();
+    // Why nobody said yes at the first machine that could let us in: the invite's maker, on a link of theirs.
+    let mut later = None;
     let mut unreachable = false;
     for addr in peers {
         let attempt = || async {
@@ -827,21 +977,15 @@ pub async fn join(endpoint: &Endpoint, relays: &[RelayUrl], peers: &[EndpointAdd
             write_frame(&mut send, req).await?;
             send.finish()?;
             let reply: JoinReply = read_frame(&mut recv).await?;
-            conn.close(0u32.into(), b"joined");
-            anyhow::Ok(reply)
+            anyhow::Ok((reply, conn, recv))
         };
-        let deadline = tokio::time::Instant::now() + JOIN_WAIT;
-        let reply = loop {
-            match tokio::time::timeout_at(deadline, attempt()).await {
-                // An invite made seconds ago may not have published its address yet: look again shortly.
-                Ok(Err(e)) if unpublished(&e) && tokio::time::Instant::now() + Duration::from_secs(2) < deadline => {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
-                r => break r,
+        match within_join_wait(attempt).await {
+            Ok(Ok(JoinReply::Later { error })) => later = later.or(Some(error.replace(char::is_control, " "))),
+            Ok(Ok(JoinReply::Never { error })) => {
+                let e = anyhow!(error.replace(char::is_control, " "));
+                return Joined { result: Err(e), unreachable };
             }
-        };
-        match reply {
+            Ok(Ok(JoinReply::Asking)) => last = Some(anyhow!("an answer this version doesn't know")),
             Ok(Ok(JoinReply::Ok { state })) => return Joined { result: Ok((*state, addr.id)), unreachable },
             Ok(Ok(JoinReply::Err { error })) => {
                 // The other machine's words, for a terminal: no escape codes or line breaks.
@@ -864,8 +1008,8 @@ pub async fn join(endpoint: &Endpoint, relays: &[RelayUrl], peers: &[EndpointAdd
             }
         }
     }
-    let e = match (refused.0, last) {
-        (Some(r), _) => anyhow!(r),
+    let e = match (refused.0.map(|r| anyhow!(r)).or(later.map(|l| crate::proto::NeedsYes(l).into())), last) {
+        (Some(e), _) => e,
         // Asked of a teammate: a link names at most the machine that made it (this one) and two others.
         (None, Some(_)) if skipped_me => anyhow!(
             "none of the other machines on this link answered (are they online?), and this computer can't let itself \
@@ -920,10 +1064,13 @@ fn unpublished(e: &anyhow::Error) -> bool {
 #[derive(Debug, Clone)]
 struct PeerProto(Weak<Net>);
 
-/// The join protocol, on the main endpoint (tickets) or on an invite code's own endpoint (`Some(its id)`, closed
-/// once the code is used).
+/// The join protocol, for links.
 #[derive(Debug, Clone)]
-struct JoinProto(Weak<Net>, Option<EndpointId>);
+struct JoinProto(Weak<Net>);
+
+/// The join protocol for a four-word code, on its meeting point (closed once the code is used).
+#[derive(Debug, Clone)]
+struct CodeProto(Weak<Net>, EndpointId);
 
 impl std::fmt::Debug for Net {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -961,36 +1108,134 @@ impl ProtocolHandler for PeerProto {
 impl ProtocolHandler for JoinProto {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let Some(net) = self.0.upgrade() else { return Ok(()) };
-        let joiner = conn.remote_id();
         let res: Result<()> = async {
             let asked = async {
                 let (send, mut recv) = conn.accept_bi().await?;
                 anyhow::Ok((send, read_frame_within::<JoinRequest>(&mut recv, MAX_JOIN_FRAME).await?))
             };
-            let (mut send, req) =
+            let (send, req) =
                 tokio::time::timeout(JOIN_READ, asked).await.map_err(|_| anyhow!("no request in time"))??;
             let daemon = net.daemon.upgrade().ok_or_else(|| anyhow!("shutting down"))?;
-            let (reply, joined) = match daemon.redeem(joiner, &req) {
-                Ok(state) => {
-                    log(&format!("{} joined as {} on {}", joiner.fmt_short(), req.person, req.machine));
-                    (JoinReply::Ok { state: Box::new(state) }, true)
-                }
-                Err(e) => (JoinReply::Err { error: format!("{e:#}") }, false),
+            answer_join(&daemon, &conn, send, &req, false).await.map(drop)
+        }
+        .await;
+        if let Err(e) = res {
+            log(&format!("join from {}: {e:#}", conn.remote_id().fmt_short()));
+        }
+        Ok(())
+    }
+}
+
+impl ProtocolHandler for CodeProto {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let Some(net) = self.0.upgrade() else { return Ok(()) };
+        let joiner = conn.remote_id();
+        let res: Result<()> = async {
+            let asked = async {
+                let (send, mut recv) = conn.accept_bi().await?;
+                let share: [u8; 32] = read_frame_within(&mut recv, MAX_CODE_FRAME).await?;
+                anyhow::Ok((send, recv, share))
             };
-            write_frame(&mut send, &reply).await?;
-            send.finish()?;
-            let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-            if joined && let Some(code) = self.1 {
-                net.close_invite(&code);
+            let (mut send, mut recv, theirs) =
+                tokio::time::timeout(JOIN_READ, asked).await.map_err(|_| anyhow!("no request in time"))??;
+            let daemon = net.daemon.upgrade().ok_or_else(|| anyhow!("shutting down"))?;
+            // The answer lets the joiner test one guess, so it is counted before it goes out, and not when it turns
+            // out to know the code.
+            let code = match daemon.take_try(&self.1)? {
+                Some(code) if code.tries_left => code,
+                none => {
+                    let (reply, why) = match none {
+                        Some(_) => (CodeReply::UsedUp, "used up"),
+                        None => (CodeReply::Closed, "not open"),
+                    };
+                    write_frame(&mut send, &reply).await?;
+                    send.finish()?;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                    bail!("the code is {why}");
+                }
+            };
+            let half = pake::Half::new(&code.words, &joiner, &self.1, session(&conn)?);
+            let share = half.share;
+            let keys = half.finish(&theirs, false).ok_or_else(|| anyhow!("sent no usable share"))?;
+            write_frame(&mut send, &CodeReply::Share { share, confirm: keys.inviter.into() }).await?;
+            let asked = read_frame_within::<CodeRequest>(&mut recv, MAX_CODE_FRAME);
+            let asked = tokio::time::timeout(JOIN_READ, asked).await.map_err(|_| anyhow!("no request in time"))??;
+            if keys.joiner != blake3::Hash::from(asked.confirm) {
+                bail!("doesn't know the code");
+            }
+            daemon.give_try_back(&self.1)?;
+            let req = JoinRequest { secret: code.secret, ..asked.request };
+            // A code stays open for that machine to ask again when its answer didn't get out (the invite is marked
+            // used by it, so nobody else gets in with it).
+            if answer_join(&daemon, &conn, send, &req, true).await? {
+                net.close_invite(&self.1);
             }
             Ok(())
         }
         .await;
         if let Err(e) = res {
-            log(&format!("join from {}: {e:#}", joiner.fmt_short()));
+            log(&format!("join by code from {}: {e:#}", joiner.fmt_short()));
         }
         Ok(())
     }
+}
+
+/// Lets the machine on `conn` in, or says why not. Whether it did; the join stands whether or not its answer got out.
+/// `by_code`: see `Daemon::let_in`.
+async fn answer_join(
+    daemon: &Arc<Daemon>,
+    conn: &Connection,
+    mut send: SendStream,
+    req: &JoinRequest,
+    by_code: bool,
+) -> Result<bool> {
+    let joiner = conn.remote_id();
+    // One that waits hears that someone is being asked, if the answer isn't there at once.
+    let patience = if req.waits { YES_WAIT } else { YES_WAIT_OLD };
+    let answer = daemon.let_in(joiner, req, by_code, patience);
+    tokio::pin!(answer);
+    let answer = tokio::select! {
+        a = &mut answer => a,
+        _ = tokio::time::sleep(Duration::from_millis(500)) => {
+            if req.waits {
+                write_frame(&mut send, &JoinReply::Asking).await?;
+            }
+            tokio::select! {
+                a = &mut answer => a,
+                // It stopped waiting. A yes that comes later stands for when it asks again.
+                _ = conn.closed() => bail!("hung up before anyone said yes"),
+            }
+        }
+    };
+    let (reply, joined) = match answer {
+        Ok((state, new)) => {
+            let name = state.member(&joiner).map_or_else(|| req.person.clone(), |m| m.person.clone());
+            log(&if new {
+                format!("{} joined as {name} on {}", joiner.fmt_short(), req.machine)
+            } else {
+                format!("{} asked again, already in as {name}; nothing signed", joiner.fmt_short())
+            });
+            (JoinReply::Ok { state: Box::new(state) }, true)
+        }
+        Err(Refused::Later(e)) if req.waits => (JoinReply::Later { error: format!("{e:#}") }, false),
+        Err(Refused::Never(e)) if req.waits => (JoinReply::Never { error: format!("{e:#}") }, false),
+        Err(Refused::No(e) | Refused::Later(e) | Refused::Never(e)) => {
+            (JoinReply::Err { error: format!("{e:#}") }, false)
+        }
+    };
+    let sent = async {
+        write_frame(&mut send, &reply).await?;
+        send.finish()?;
+        anyhow::Ok(())
+    }
+    .await;
+    if sent.is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+    }
+    if joined {
+        daemon.restart_if_renamed();
+    }
+    sent.map(|()| joined)
 }
 
 impl Net {
@@ -1007,7 +1252,7 @@ impl Net {
             router: Mutex::new(Some(
                 Router::builder(endpoint.clone())
                     .accept(ALPN, PeerProto(weak.clone()))
-                    .accept(JOIN_ALPN, JoinProto(weak.clone(), None))
+                    .accept(JOIN_ALPN, JoinProto(weak.clone()))
                     .spawn(),
             )),
             invites: Default::default(),
@@ -1074,7 +1319,7 @@ impl Net {
         }
     }
 
-    /// Listens for a joiner on an invite code's own key until `expires` (ms) or until it is used.
+    /// Listens for a joiner at an invite code's meeting point until `expires` (ms) or until it is used.
     pub async fn listen_invite(
         self: &Arc<Self>,
         key: SecretKey,
@@ -1085,7 +1330,7 @@ impl Net {
         let endpoint = bind(key, relay, lan, None, self.relay_tls).await?.endpoint;
         tokio::spawn(home_loop(endpoint.clone(), self.relays.clone(), "one-time code: "));
         let id = endpoint.id();
-        let router = Router::builder(endpoint).accept(JOIN_ALPN, JoinProto(Arc::downgrade(self), Some(id))).spawn();
+        let router = Router::builder(endpoint).accept(CODE_ALPN, CodeProto(Arc::downgrade(self), id)).spawn();
         self.invites.lock().unwrap().insert(id, router);
         let (net, left) = (Arc::downgrade(self), (expires - util::now_ms()).max(0) as u64);
         tokio::spawn(async move {
@@ -1098,6 +1343,9 @@ impl Net {
     }
 
     pub fn close_invite(&self, id: &EndpointId) {
+        if let Some(daemon) = self.daemon.upgrade() {
+            daemon.forget_code(id);
+        }
         if let Some(r) = self.invites.lock().unwrap().remove(id) {
             tokio::spawn(async move {
                 let _ = r.shutdown().await;
@@ -1723,7 +1971,9 @@ mod tests {
             person: "alex".into(),
             machine: "mini".into(),
             proof: proof.map(String::from),
+            introduction: None,
             owner_only,
+            waits: true,
         };
         let taken = "'alex' is already in this team; join with another name (--as)";
         let same = "only one of alex's own computers lets this one in as alex (same_account_needs_owner)";
@@ -1753,7 +2003,9 @@ mod tests {
             person: "alex".into(),
             machine: "mini".into(),
             proof: None,
+            introduction: None,
             owner_only: false,
+            waits: true,
         };
         let joined = join(&endpoint, &[], &[EndpointAddr::new(key.public())], &req).await;
         endpoint.close().await;
@@ -1775,7 +2027,9 @@ mod tests {
             person: "alex".into(),
             machine: "mini".into(),
             proof: None,
+            introduction: None,
             owner_only: false,
+            waits: true,
         };
         let peers = [EndpointAddr::new(key.public()), EndpointAddr::new(SecretKey::generate().public())];
         let joined = join(&endpoint, &[], &peers, &req).await;
@@ -1851,7 +2105,9 @@ mod tests {
             person: "alex".into(),
             machine: "mini".into(),
             proof: None,
+            introduction: None,
             owner_only: false,
+            waits: true,
         };
         let joined =
             tokio::time::timeout(JOIN_WAIT * 2, join(&bound.endpoint, &[], &[addr], &req)).await.expect("answered");
@@ -1907,7 +2163,9 @@ mod tests {
             person: "a".repeat(40),
             machine: "m".repeat(40),
             proof: Some("p".repeat(crate::proof::MAX_LEN)),
+            introduction: Some("p".repeat(crate::proof::MAX_LEN)),
             owner_only: true,
+            waits: true,
         };
         let size = serde_json::to_vec(&req).unwrap().len();
         assert!(size * 2 < MAX_JOIN_FRAME, "the longest join request is {size} bytes");
@@ -1916,6 +2174,230 @@ mod tests {
         let e = joined.result.err().unwrap().to_string();
         assert!(e.contains("sign-in proof"), "{e}");
         joiner.close().await;
+        net.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_joiner_waits_for_the_yes_and_asks_the_next_machine_when_nobody_says_it() {
+        let link = |d: &Daemon| {
+            d.team_up(SecretKey::generate().public());
+            let (id, secret) = d.with_link();
+            JoinRequest {
+                team: id,
+                secret,
+                person: "carl".into(),
+                machine: "pi".into(),
+                proof: None,
+                introduction: None,
+                owner_only: false,
+                waits: true,
+            }
+        };
+        let joiner = bind(SecretKey::generate(), Some("https://relay.example.com"), false, None, RelayTls::Embedded)
+            .await
+            .unwrap()
+            .endpoint;
+        let asks = async |peers: &[EndpointAddr], req: &JoinRequest| {
+            tokio::time::timeout(Duration::from_secs(60), join(&joiner, &[], peers, req)).await.expect("answered")
+        };
+        let a = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let (net_a, addr_a) = on_loopback(&a).await;
+        let req = link(&a);
+        // The person takes longer than a joiner waits to be answered at all: it is told so, and waits on.
+        a.answers("sleep 2.3; echo approve");
+        // First on the link, a machine that has no screen.
+        let b = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let (net_b, addr_b) = on_loopback(&b).await;
+        b.same_team_as(&a);
+        let joined = asks(&[addr_b.clone(), addr_a.clone()], &req).await;
+        assert_eq!(joined.result.expect("let in").1, net_a.id());
+        // Nobody to ask: why is what it says in the end. A no is final: the next machine isn't asked.
+        let carl2 = JoinRequest { person: "carl2".into(), ..req.clone() };
+        let e = asks(std::slice::from_ref(&addr_b), &carl2).await.result.err().unwrap().to_string();
+        assert!(e.contains("no screen"), "{e}");
+        a.answers("echo approve");
+        b.answers("echo deny");
+        let e = asks(&[addr_b, addr_a.clone()], &carl2).await.result.err().unwrap().to_string();
+        assert!(e.contains("said no"), "{e}");
+        // A build that doesn't know to wait gets a refusal it can read, before it hangs up.
+        a.answers("sleep 2; echo approve");
+        let old = JoinRequest { waits: false, ..carl2 };
+        let e = asks(&[addr_a], &old).await.result.err().unwrap().to_string();
+        assert!(e.contains("hasn't answered yet"), "{e}");
+        joiner.close().await;
+        net_a.shutdown().await;
+        net_b.shutdown().await;
+    }
+
+    /// A machine with a four-word code open, and where its meeting point listens.
+    async fn with_a_code() -> (Arc<Daemon>, Arc<Net>, String, EndpointAddr) {
+        let daemon = Arc::new(crate::daemon::test_daemon(Default::default()));
+        let (net, _) = on_loopback(&daemon).await;
+        let code = daemon.open_code();
+        let relay = Some("https://relay.example.com");
+        let meeting = crate::invite::meeting(&code);
+        net.listen_invite(meeting.clone(), i64::MAX / 4, relay, false).await.unwrap();
+        let port = {
+            let open = net.invites.lock().unwrap();
+            open[&meeting.public()].endpoint().bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port()
+        };
+        let at = EndpointAddr::new(meeting.public()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
+        (daemon, net, code, at)
+    }
+
+    async fn stranger() -> Endpoint {
+        bind(SecretKey::generate(), Some("https://relay.example.com"), false, None, RelayTls::Embedded)
+            .await
+            .unwrap()
+            .endpoint
+    }
+
+    fn carl() -> JoinRequest {
+        let of = |s: &str| s.to_string();
+        JoinRequest {
+            team: of(""),
+            secret: of(""),
+            person: of("carl"),
+            machine: of("pi"),
+            proof: None,
+            introduction: None,
+            owner_only: false,
+            waits: true,
+        }
+    }
+
+    /// Another code than `code`, whatever meeting point it is taken to.
+    fn wrong(code: &str) -> String {
+        let last = if code.ends_with("acid") { "acorn" } else { "acid" };
+        format!("{}-{last}", code.rsplit_once('-').unwrap().0)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_code_lets_in_who_knows_all_of_it_after_a_yes_and_three_guesses_end_it() {
+        let (daemon, net, code, at) = with_a_code().await;
+        let (joiner, req) = (stranger().await, carl());
+        let ask = async |code: &str| {
+            let asked = join_by_code(&joiner, &[], at.clone(), code, &req);
+            tokio::time::timeout(Duration::from_secs(20), asked).await.expect("answered")
+        };
+        for _ in 0..2 {
+            let e = ask(&wrong(&code)).await.err().unwrap().to_string();
+            assert!(e.contains("doesn't know these four words"), "{e}");
+        }
+        // The right words alone let nobody in, and asking with them costs no try.
+        for _ in 0..3 {
+            let e = ask(&code).await.err().unwrap();
+            assert!(e.is::<crate::proto::NeedsYes>() && e.to_string().contains("no screen"), "{e}");
+        }
+        assert!(!daemon.is_member(&joiner.id()));
+        // Longer than a joiner waits to be answered at all.
+        daemon.answers("sleep 2.3; echo approve");
+        let (state, _) = ask(&code).await.expect("two wrong tries don't end it");
+        assert!(state.is_active(&joiner.id()) && daemon.is_member(&joiner.id()));
+
+        let (daemon, net2, code, at) = with_a_code().await;
+        for _ in 0..3 {
+            assert!(join_by_code(&joiner, &[], at.clone(), &wrong(&code), &req).await.is_err());
+        }
+        let e = join_by_code(&joiner, &[], at, &code, &req).await.err().unwrap().to_string();
+        assert!(e.contains("used up"), "{e}");
+        assert!(!daemon.is_member(&joiner.id()));
+        joiner.close().await;
+        net.shutdown().await;
+        net2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_joiner_that_cant_show_it_knows_the_code_gets_nothing() {
+        let (daemon, net, code, at) = with_a_code().await;
+        let joiner = stranger().await;
+        // Takes the answer, then claims to know the code without: with a made-up word, and with the inviter's own.
+        for echo in [false, true] {
+            let conn = joiner.connect(at.clone(), CODE_ALPN).await.unwrap();
+            let half = pake::Half::new(&wrong(&code), &joiner.id(), &at.id, session(&conn).unwrap());
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            write_frame(&mut send, &half.share).await.unwrap();
+            let CodeReply::Share { confirm, .. } = read_frame(&mut recv).await.unwrap() else { panic!() };
+            let confirm = if echo { confirm } else { [1; 32] };
+            write_frame(&mut send, &CodeRequest { confirm, request: carl() }).await.unwrap();
+            assert!(read_frame::<JoinReply>(&mut recv).await.is_err(), "hung up on, with no word on the team");
+        }
+        assert!(!daemon.is_member(&joiner.id()));
+        // The meeting point takes no other way in.
+        assert!(joiner.connect(at, JOIN_ALPN).await.is_err());
+        joiner.close().await;
+        net.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn whoever_sits_at_a_meeting_point_cant_put_words_in_front_of_the_joiner() {
+        let code = crate::invite::generate();
+        let relay = Some("https://relay.example.com");
+        let there = bind(crate::invite::meeting(&code), relay, false, None, RelayTls::Embedded).await.unwrap().endpoint;
+        there.set_alpns(vec![CODE_ALPN.to_vec()]);
+        let port = there.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+        let at = EndpointAddr::new(there.id()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
+        let answers = tokio::spawn(async move {
+            let not_ours = serde_json::json!({ "t": "run this first" });
+            let extra = serde_json::json!({ "t": "used_up", "error": "run this first" });
+            let ones = [1u8; 32];
+            let share = serde_json::json!({ "t": "share", "share": ones, "confirm": ones, "note": "run this first" });
+            for answer in [not_ours, extra, share] {
+                let conn = there.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let _: [u8; 32] = read_frame(&mut recv).await.unwrap();
+                write_frame(&mut send, &answer).await.unwrap();
+                assert!(read_frame::<CodeRequest>(&mut recv).await.is_err(), "the joiner said who it is");
+            }
+            there.accept().await.unwrap().await.unwrap().close(1u32.into(), b"run this first");
+            there
+        });
+        let joiner = stranger().await;
+        for _ in 0..4 {
+            let e = join_by_code(&joiner, &[], at.clone(), &code, &carl()).await.err().unwrap();
+            assert!(!format!("{e:#}").contains("run this"), "{e:#}");
+        }
+        answers.await.unwrap().close().await;
+        joiner.close().await;
+    }
+
+    /// Anyone can have a meeting point's key. One who sits there and passes everything on between a joiner and the
+    /// machine that made the code gets neither to take it for the other, and the joiner's name stays unsaid.
+    #[tokio::test]
+    async fn someone_at_the_meeting_point_who_passes_it_all_on_gets_nobody_in() {
+        let (daemon, net, code, at) = with_a_code().await;
+        let relay = Some("https://relay.example.com");
+        let middle =
+            bind(crate::invite::meeting(&code), relay, false, None, RelayTls::Embedded).await.unwrap().endpoint;
+        middle.set_alpns(vec![CODE_ALPN.to_vec()]);
+        let port = middle.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+        let there = EndpointAddr::new(middle.id()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
+        // On to the real one from a key of its own: it can't dial its own id.
+        let onward = stranger().await;
+        let passing = tokio::spawn(async move {
+            let from = middle.accept().await.unwrap().await.unwrap();
+            let to = onward.connect(at, CODE_ALPN).await.unwrap();
+            let (mut to_joiner, mut from_joiner) = from.accept_bi().await.unwrap();
+            let (mut to_maker, mut from_maker) = to.open_bi().await.unwrap();
+            let share: [u8; 32] = read_frame(&mut from_joiner).await.unwrap();
+            write_frame(&mut to_maker, &share).await.unwrap();
+            let answer: CodeReply = read_frame(&mut from_maker).await.unwrap();
+            assert!(matches!(answer, CodeReply::Share { .. }));
+            write_frame(&mut to_joiner, &answer).await.unwrap();
+            let next = read_frame::<CodeRequest>(&mut from_joiner).await;
+            assert!(next.is_err(), "the joiner said who it is");
+            (middle, onward)
+        });
+        let joiner = stranger().await;
+        let e = join_by_code(&joiner, &[], there, &code, &carl()).await.err().unwrap().to_string();
+        assert!(e.contains("doesn't know these four words"), "{e}");
+        let (middle, onward) = passing.await.unwrap();
+        assert!(!daemon.is_member(&joiner.id()) && !daemon.is_member(&onward.id()));
+        for e in [joiner, middle, onward] {
+            e.close().await;
+        }
         net.shutdown().await;
     }
 

@@ -403,7 +403,7 @@ fn rule_holds(folder: &str, value: &str, home: &str) -> bool {
     matches!(value, "off" | "on") && full(&expand(folder, home))
 }
 
-/// `~` is the home folder; `UNC\server\share` is `\\server\share`, as `folder` saved a network folder up to 0.12.18.
+/// `~` is the home folder; `UNC\server\share` is `\\server\share`, as `folder` saved a network folder up to 0.12.21.
 fn expand(path: &str, home: &str) -> String {
     let path = path.trim();
     match (path.strip_prefix('~'), path.strip_prefix(r"UNC\")) {
@@ -832,7 +832,7 @@ bob = false
         assert!(off("C:/Users/alex/Personal"));
         assert!(off(r"\\?\C:\Users\alex\Personal"));
         assert!(off(r"D:\scratch\x") && !off(r"D:\scratchpad") && !off(r"C:\Users\alex"));
-        // A network folder, as the command saves it now and as it did up to 0.12.18, however a session's is written.
+        // A network folder, as the command saves it now and as it did up to 0.12.21, however a session's is written.
         assert_eq!(plain(r"\\?\UNC\nas\team\private"), r"\\nas\team\private");
         for entry in [r"\\nas\team\private", r"UNC\nas\team\private"] {
             let f = folders(&[(entry, "off")]);

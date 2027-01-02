@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 const ISSUER: &str = "https://reasonmachines.com/network";
 const AUDIENCE: &str = "reason-network";
 const TYPE: &str = "reason-network-proof";
+/// The type of an introduction, not a proof's: a proof is kept by the whole team, and no build takes one for the other.
+const INTRODUCTION: &str = "reason-network-introduction";
 /// Refused before decoding. A proof Reason signs with a 4096-bit key is at most about 1.6 KB: the signature is 512
 /// bytes (683 in base64url), the header with a 64-character key id about 130, and the claims (a 40-character name, an
 /// email of at most 254, the 64-digit endpoint) at most about 790. Even an 8192-bit key, the most `ring` takes, stays
@@ -48,6 +50,10 @@ pub struct Proof {
     /// The account's name in teams: 1 to 40 of `a-z`, `0-9` and `-`.
     pub name: String,
     pub email: String,
+    /// The workspace (its id) whose member the account is, with a verified email at its company's domain. Only on a proof
+    /// for that workspace's network (see `Daemon::colleague`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     /// The machine's endpoint id, as the engine prints it.
     pub endpoint: String,
     /// Issued and expires, in seconds since the epoch.
@@ -155,6 +161,24 @@ fn verify_with(jws: &str, endpoint: &EndpointId, now: i64, keys: &[(String, Key)
         bail!("this sign-in proof's name isn't a valid name");
     }
     Ok(p)
+}
+
+/// The email Reason vouches for in `jws`, an introduction for a joiner on the machine `endpoint` signed in as the account
+/// `sub`. None unless it is for them, and still good.
+pub fn introduced(jws: &str, endpoint: &EndpointId, sub: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Introduction {
+        iss: String,
+        aud: String,
+        sub: String,
+        email: String,
+        endpoint: String,
+        exp: i64,
+    }
+    let claims = verify_signed(jws, INTRODUCTION, "introduction", MAX_LEN).ok()?;
+    let i: Introduction = serde_json::from_slice(&claims).ok()?;
+    let theirs = i.iss == ISSUER && i.aud == AUDIENCE && i.sub == sub && i.endpoint == endpoint.to_string();
+    (theirs && i.exp > crate::util::now_ms() / 1000).then_some(i.email)
 }
 
 /// The claims of `jws`, a compact JWS of type `typ` (a `what`, in errors) that one of Reason's keys signed, unparsed.

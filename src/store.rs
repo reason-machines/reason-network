@@ -562,6 +562,13 @@ impl Store {
         Ok(self.db.query_row("SELECT recipient FROM sent_receipts WHERE id = ?1", [id], |r| r.get(0)).optional()?)
     }
 
+    /// Whether `sender`, a session here, sent message `id` to a session of `person`'s, as its receipt says.
+    pub fn was_sent(&self, id: &str, sender: &str, person: &str) -> Result<bool> {
+        let sent = "SELECT recipient FROM sent_receipts WHERE id = ?1 AND sender = ?2";
+        let to: Option<String> = self.db.query_row(sent, [id, sender], |r| r.get(0)).optional()?;
+        Ok(to.is_some_and(|to| to.split_once('/').is_some_and(|(p, _)| p == person)))
+    }
+
     fn observe_reply(&self, message: &Message) -> Result<()> {
         // A notice names the message it is about as the one it answers, but the mail was dropped, not replied to.
         if message.from_agent.as_deref() == Some(NOTICE_AGENT) {

@@ -7,7 +7,7 @@ Needs internet (iroh relays/discovery).
 """
 import json, os, re, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from proofs import TRUST, proof, serve_relay_lists
+from proofs import ANSWERS_JOINS, TRUST, proof, serve_relay_lists
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NEW = os.path.join(ROOT, "target", "debug", "reason-network")
@@ -18,7 +18,8 @@ UNEXPECTED = os.path.join(D, "unexpected.log")
 # Reason's relay list, served here for this build (debug): never the real one. The older build has no list.
 RELAYS_URL = serve_relay_lists({"all": ["sfo1", "iad1", "fra1", "sin1"]}) + "/all.json"
 # alex and nina run this build, olga the older one.
-WHO = {"alex": (NEW, "laptop"), "olga": (OLD, "oldbox"), "nina": (NEW, "desk"), "nina2": (NEW, "pad"), "nina3": (NEW, "tab"), "mal": (NEW, "evil")}
+WHO = {"alex": (NEW, "laptop"), "olga": (OLD, "oldbox"), "nina": (NEW, "desk"), "nina2": (NEW, "pad"), "nina3": (NEW, "tab"), "mal": (NEW, "evil"),
+       "cody": (NEW, "cbox"), "colin": (OLD, "coldbox"), "cora": (NEW, "corner"), "cleo": (NEW, "clap")}
 results = []
 
 
@@ -29,7 +30,7 @@ def check(name, ok, detail=""):
 
 def env(who):
     e = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
-    e.update(HOME=os.path.join(D, "home"), PATH=FAKE_BIN + os.pathsep + os.environ["PATH"], CLAUDE_CONFIG_DIR=os.path.join(D, "claude"),
+    e.update(HOME=os.path.join(D, "home"), PATH=FAKE_BIN + os.pathsep + os.environ["PATH"], DBUS_SESSION_BUS_ADDRESS="test", CLAUDE_CONFIG_DIR=os.path.join(D, "claude"),
              REASON_NETWORK_HOME=os.path.join(D, who), REASON_NETWORK_MACHINE=WHO[who][1], REASON_NETWORK_NO_MDNS="1",
              REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1",
              REASON_NETWORK_TRUST_KEYS=TRUST, REASON_NETWORK_RELAYS_URL=RELAYS_URL)
@@ -65,7 +66,7 @@ os.makedirs(FAKE_BIN)
 os.makedirs(os.path.join(D, "home"))
 for name in ("open", "xdg-open", "osascript", "notify-send"):
     with open(os.path.join(FAKE_BIN, name), "w") as f:
-        f.write(f'#!/bin/sh\nprintf "{name} %s\\n" "$*" >> {UNEXPECTED}\n')
+        f.write(f'#!/bin/sh\n{ANSWERS_JOINS}printf "{name} %s\\n" "$*" >> {UNEXPECTED}\n')
     os.chmod(os.path.join(FAKE_BIN, name), 0o755)
 
 try:
@@ -177,6 +178,46 @@ try:
     out = until("alex", ["team"], lambda o: re.search(r"olga\s+oldbox\s+(direct|relay)", o))
     check("after both restart, people stay verified", "alex (verified)" in out and "nina (verified)" in out
           and re.search(r"olga\s+oldbox\s+(direct|relay)", out) is not None, out)
+
+    # Four-word codes: this build looks for the machine that made one elsewhere than older builds do. Each way that ends
+    # in an error (this build's says what to ask for), and the code's long form works.
+    def one_time(who):
+        out = cli(who, "invite", "--code")
+        code = re.search(r"(?:One-time|Invite) code for [^:]*: ([a-z]+(?:-[a-z]+){3})", out)
+        long = re.search(r"long form\s+instead: .* join (\S+)", out)
+        return (code.group(1), long.group(1)) if code and long else ("", out)
+    from concurrent.futures import ThreadPoolExecutor
+    (new_code, new_long), (old_code, old_long) = one_time("alex"), one_time("olga")
+    check("both builds make a code and its long form", bool(new_code and old_code), (new_long, old_long))
+    with ThreadPoolExecutor() as both:
+        a = both.submit(cli, "colin", "join", new_code, "--as", "colin", "--no-setup")
+        b = both.submit(cli, "cody", "join", old_code, "--as", "cody", "--no-setup")
+        # (How it says so is up to it: some name no address, some a machine that isn't online.)
+        check("an older build can't join with this build's code", "Joined" not in a.result() and "Error" in a.result(), a.result())
+        check("this build can't join with an older one's code, and says to ask for the long form",
+              "Joined" not in b.result() and "ask for the long form" in b.result(), b.result())
+    out = cli("colin", "join", new_long if reads_rn1 else new_long.replace("rn1-", "tincan1"), "--as", "colin", "--no-setup")
+    check("…but with its long form it does", "Joined team mixed as colin on coldbox." in out, out)
+    out = cli("cody", "join", old_long, "--as", "cody", "--no-setup")
+    check("…and so does this build with the older one's", "Joined team mixed as cody on cbox." in out, out)
+    # A code outlives a restart of the machine that made it. One from before an upgrade doesn't: it could be searched.
+    code = one_time("alex")[0]
+    _, before = one_time("colin")
+    for w in ("alex", "colin"):
+        cli(w, "stop")
+    WHO["colin"] = (NEW, "coldbox")
+    for w in ("alex", "colin"):
+        cli(w, "team")
+    out = cli("cora", "join", code, "--as", "cora", "--no-setup")
+    check("a code still works after its machine restarts", "Joined team mixed as cora on corner." in out, out)
+    out = cli("cleo", "join", before, "--as", "cleo", "--no-setup")
+    check("an upgrade ends the unused codes made before it", "Joined" not in out and "already used" in out, out)
+    check("…and says so in the log", "ended the one-time codes" in logged("colin"), logged("colin")[-1500:])
+    check("the upgraded machine is still in the team", "colin" in cli("colin", "team") and "alex (verified)" in cli("colin", "team"))
+    for w in ("cody", "colin", "cora"):
+        cli(w, "leave")
+    for w in ("cody", "colin", "cora", "cleo"):
+        cli(w, "stop")
 
     # This build's MCP server for a Claude Code session on the older machine: with no inbox to push into yet, it tells
     # the daemon so, which an older daemon can't read. That mustn't hold up the pushes after it.

@@ -425,8 +425,9 @@ impl Daemon {
         }
         let machines = self.machines();
         if let (Some(net), Some(team)) = (self.net(), self.team_state()) {
+            let active: HashMap<_, _> = team.active().map(|m| (m.endpoint, m)).collect();
             for (id, rem) in net.remotes() {
-                let Some(m) = team.member(&id).filter(|m| m.active) else { continue };
+                let Some(m) = active.get(&id) else { continue };
                 if !rem.online && !all {
                     continue;
                 }
@@ -509,8 +510,9 @@ impl Daemon {
             }
         }
         let Some(team) = &g.team else { return out };
+        let active: HashMap<_, _> = team.active().map(|m| (m.endpoint, m)).collect();
         for (id, rem) in remotes {
-            let Some(m) = team.member(id).filter(|m| m.active) else { continue };
+            let Some(m) = active.get(id) else { continue };
             let names: HashSet<&str> = rem.presence.sessions.iter().map(|s| s.name.as_str()).collect();
             for s in &rem.presence.sessions {
                 out.push(Cand {
