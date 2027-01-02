@@ -7,7 +7,8 @@ import base64, json, os, re, socket, sqlite3, subprocess, tempfile, threading, t
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, "target", "debug", "reason-network")
 D = tempfile.mkdtemp(prefix="reason-network-hooks-")
-env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "COPILOT_HOME", "XDG_CONFIG_HOME"))}
+# Only these variables: setup writes to every agent it finds, and some name their own home (GROK_HOME, …).
+env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "LANG", "USER") if k in os.environ}
 env.update(REASON_NETWORK_HOME=os.path.join(D, "home"), REASON_NETWORK_NO_MDNS="1", REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_MACHINE="box")
 env["REASON_NETWORK_CODEX_BIN"] = os.path.join(D, "none")  # never this machine's Codex: mail would go into it
 # A Claude Code setup of our own (never this machine's real sessions, which Reason Network could deliver into).

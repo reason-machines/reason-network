@@ -747,6 +747,16 @@ fn copilot(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         return Ok(None);
     }
     let mut r = Report { agent: "Copilot CLI", ..Default::default() };
+    copilot_in(&dir, exe, remove, dry, &mut r)?;
+    // Setup up to 0.12.21 wrote to the default folder whatever `COPILOT_HOME` said.
+    let default = copilot_dir_in(None, home());
+    if remove && dir != default && has(default.join("mcp-config.json"), &me(exe)) {
+        copilot_in(&default, exe, true, dry, &mut r)?;
+    }
+    Ok(Some(r))
+}
+
+fn copilot_in(dir: &Path, exe: &Path, remove: bool, dry: bool, r: &mut Report) -> Result<()> {
     let mcp_path = dir.join("mcp-config.json");
     let mut v = read_json(&mcp_path)?;
     let servers = obj(obj(&mut v)?.entry("mcpServers").or_insert_with(|| json!({})))?;
@@ -761,7 +771,7 @@ fn copilot(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     }
     r.write_json(&mcp_path, &v, dry)?;
 
-    drop_legacy_file(&dir.join("hooks").join(format!("{LEGACY_NAME}.json")), exe, dry, &mut r)?;
+    drop_legacy_file(&dir.join("hooks").join(format!("{LEGACY_NAME}.json")), exe, dry, r)?;
     let hooks_path = dir.join("hooks").join(format!("{AGENT_NAME}.json"));
     if remove {
         if hooks_path.exists() {
@@ -782,7 +792,7 @@ fn copilot(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         }});
         r.write_json(&hooks_path, &v, dry)?;
     }
-    Ok(Some(r))
+    Ok(())
 }
 
 fn command_code(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
@@ -832,6 +842,16 @@ fn opencode(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         return Ok(None);
     }
     let mut r = Report { agent: "opencode", ..Default::default() };
+    opencode_in(&dir, exe, remove, dry, &mut r)?;
+    // As for Copilot CLI: setup up to 0.12.21 didn't look at `XDG_CONFIG_HOME`.
+    let default = opencode_dir_in(None, home());
+    if remove && dir != default && has(default.join("opencode.json"), &me(exe)) {
+        opencode_in(&default, exe, true, dry, &mut r)?;
+    }
+    Ok(Some(r))
+}
+
+fn opencode_in(dir: &Path, exe: &Path, remove: bool, dry: bool, r: &mut Report) -> Result<()> {
     let path = dir.join("opencode.json");
     if dir.join("opencode.jsonc").exists() && !path.exists() {
         r.notes.push(if remove {
@@ -858,7 +878,7 @@ fn opencode(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         }
         r.write_json(&path, &v, dry)?;
     }
-    drop_legacy_file(&dir.join("plugins").join(format!("{LEGACY_NAME}.ts")), exe, dry, &mut r)?;
+    drop_legacy_file(&dir.join("plugins").join(format!("{LEGACY_NAME}.ts")), exe, dry, r)?;
     let plugin = dir.join("plugins").join(format!("{AGENT_NAME}.ts"));
     if remove {
         if plugin.exists() {
@@ -871,7 +891,7 @@ fn opencode(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
         let code = include_str!("opencode-plugin.ts").replace("__ENGINE_EXE__", &js_engine_path(exe));
         r.write(&plugin, &code, dry)?;
     }
-    Ok(Some(r))
+    Ok(())
 }
 
 // ---- pi ----

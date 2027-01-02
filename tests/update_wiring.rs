@@ -355,3 +355,40 @@ fn an_update_adds_zcodes_hooks_only_from_the_engine_the_entry_belongs_to() {
     refresh(Some("state"));
     assert_eq!(config(&path)["hooks"]["events"]["PostToolUse"][0]["hooks"][0]["args"][3], "--network-home");
 }
+
+#[test]
+fn remove_also_cleans_the_default_folder_an_older_setup_wrote_to() {
+    let home = Home::new();
+    // The agents' folders, so that setup without the variables takes both for installed.
+    fs::create_dir_all(home.0.join(".copilot")).unwrap();
+    fs::create_dir_all(home.0.join(".config/opencode")).unwrap();
+    let out = home.run(&["setup", "--no-service"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let copilot = home.0.join(".copilot/mcp-config.json");
+    let opencode = home.0.join(".config/opencode/opencode.json");
+    assert!(config(&copilot)["mcpServers"].get("reason-network").is_some());
+    assert!(config(&opencode)["mcp"].get("reason-network").is_some());
+
+    let remove = || {
+        fs::create_dir_all(home.0.join("moved/opencode")).unwrap();
+        let out = home
+            .command(Some("state"))
+            .env("COPILOT_HOME", home.0.join("moved"))
+            .env("XDG_CONFIG_HOME", home.0.join("moved"))
+            .args(["setup", "--remove", "--no-service"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    remove();
+    assert!(config(&copilot)["mcpServers"].get("reason-network").is_none());
+    assert!(!home.0.join(".copilot/hooks/reason-network.json").exists());
+    assert!(config(&opencode)["mcp"].get("reason-network").is_none());
+    assert!(!home.0.join(".config/opencode/plugins/reason-network.ts").exists());
+
+    // Another install's entry there isn't this one's to remove.
+    let other = json!({ "mcpServers": { "reason-network": { "command": "/other/reason-network", "args": ["mcp"] } } });
+    fs::write(&copilot, other.to_string()).unwrap();
+    remove();
+    assert_eq!(config(&copilot), other);
+}
