@@ -22,7 +22,7 @@ mod mac {
     };
     use tokio::sync::mpsc as amsc;
     use tray_icon::{
-        TrayIcon, TrayIconBuilder,
+        TrayIcon, TrayIconBuilder, TrayIconEvent,
         menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
     };
 
@@ -55,6 +55,8 @@ mod mac {
             app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
             app.finishLaunching();
 
+            // Nobody reads the icon's own events (the pointer moving over it is one each): dropped, or they pile up.
+            TrayIconEvent::set_event_handler(Some(|_| {}));
             let tray = TrayIconBuilder::new()
                 .with_tooltip("Reason")
                 .with_autosave_name("com.reasonmachines.network.tray")
