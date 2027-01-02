@@ -199,6 +199,7 @@ impl Daemon {
             let Some(key) = session_key(s) else { continue };
             let text = |k: &str| s[k].as_str().filter(|v| !v.is_empty()).map(str::to_string);
             let title = text("title").map(|t| crate::team::without_tickets(&t));
+            let over = !s["finished_at"].is_null();
             seen.insert(key.clone());
             if !self.inner.lock().unwrap().live.contains_key(&key) {
                 let git = GitInfo { root: None, repo: text("repo"), branch: text("branch") };
@@ -219,15 +220,15 @@ impl Daemon {
                     name,
                     claude_dir: None,
                 };
-                // Quietly: its mail goes out below, once it is known whether it has finished, when not all mail starts it.
-                self.register_quiet(None, reg, git)?;
+                // Quietly: its mail goes out below.
+                self.register_listed(reg, git, over)?;
             }
             let mut g = self.inner.lock().unwrap();
             if let Some(l) = g.live.get_mut(&key) {
                 // Seen just now: keeps it from being pruned like a session whose hooks went quiet.
                 l.last_hook = Some(now);
                 l.doing = title;
-                l.finished = !s["finished_at"].is_null();
+                l.finished = over;
                 let status = if s["status"].as_str() == Some("running") { "busy" } else { "idle" };
                 if l.status.as_ref().is_none_or(|(st, _)| st != status) {
                     l.status = Some((status.to_string(), now));
