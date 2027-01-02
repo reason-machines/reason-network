@@ -1111,7 +1111,7 @@ async fn a_send_says_stored_when_a_tick_handed_its_message_over_first() {
         let msg = message();
         t.daemon.inner.lock().unwrap().store.outbox_add(&laptop.to_string(), &msg, None).unwrap();
         t.daemon.anchor_flush(&net).unwrap();
-        assert_eq!(offers(&mut frames), [msg.id.clone()]);
+        assert_eq!(offers(&mut frames), std::slice::from_ref(&msg.id));
         let stored = Wire::Anchored { target: laptop, id: msg.id.clone(), state: "stored".into(), note: String::new() };
         let said = if answered_first {
             net.test_receive(anchor, stored).await;
@@ -1136,4 +1136,27 @@ async fn a_send_says_stored_when_a_tick_handed_its_message_over_first() {
     assert!(state == "queued" && note.contains("didn't take it") && note.contains("anchor is full"), "{state}: {note}");
     endpoint.close().await;
     other.close().await;
+}
+
+#[tokio::test]
+async fn a_send_from_the_anchor_itself_says_stored_when_a_tick_kept_its_message_first() {
+    let t = team(true);
+    learn(&t);
+    let laptop = t.laptop.public();
+    let ends = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(t.daemon.key.clone());
+    let endpoint = ends.bind_addr("127.0.0.1:0").unwrap().bind().await.unwrap();
+    let net = Net::isolated(&t.daemon, endpoint.clone());
+    for ticked in [true, false] {
+        let msg = message();
+        t.daemon.inner.lock().unwrap().store.outbox_add(&laptop.to_string(), &msg, None).unwrap();
+        if ticked {
+            t.daemon.anchor_flush(&net).unwrap();
+        }
+        let (state, note) = net.send_anchor(laptop, "laptop", &msg).await.expect("an answer");
+        let want = ("stored", "stored here, your anchor; it goes to laptop once that is online");
+        assert_eq!((state.as_str(), note.as_str()), want, "{ticked}");
+        let g = t.daemon.inner.lock().unwrap();
+        assert!(g.store.anchor_pending_meta().unwrap().iter().any(|held| held.id == msg.id));
+    }
+    endpoint.close().await;
 }
