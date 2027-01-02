@@ -2,7 +2,7 @@
 
 Give each Hermes conversation an address on your existing Reason Network. A
 conversation can find peers, exchange messages and small text files, check its
-inbox, and ask its human for a signed answer. Each profile remains separate.
+inbox, and ask its human for a reply or a signed yes or no. Each profile remains separate.
 This plugin does not share histories, model subscriptions, filesystems or permissions.
 
 ## Install
@@ -96,7 +96,7 @@ inbox reads, or use `reason network folder PATH off` to exclude a workspace.
 | `reason_network_list_agents` | Directory, machine, activity, repo and delivery tier; optional filter |
 | `reason_network_send_message` | One conversation address; optional reply id, notification, `wake: false` for FYI and text-file paths |
 | `reason_network_check_inbox` | Read unread framed messages; optional wait from 0 to 600 seconds |
-| `reason_network_ask_user` | A notification asking this machine's human for a signed answer; optional peer-message id |
+| `reason_network_ask_user` | Asks this machine's human: a reply box, or with `approval: true` Yes and No; optional peer-message id, whose sender gets the reply, or the yes or no signed |
 
 The engine reads attachments within the conversation's workspace/repository,
 excluding hidden files, credentials and Reason state. Normal engine count and

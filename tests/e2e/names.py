@@ -8,7 +8,7 @@ older engine in the team.
 """
 import json, os, re, socket, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from proofs import TRUST, proof, serve_relay_lists
+from proofs import ANSWERS_JOINS, TRUST, proof, serve_relay_lists
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, "target", "debug", "reason-network")
@@ -30,7 +30,7 @@ def check(name, ok, detail=""):
 
 def env(who, **extra):
     e = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
-    e.update(HOME=os.path.join(D, "home"), PATH=FAKE_BIN + os.pathsep + os.environ["PATH"], CLAUDE_CONFIG_DIR=os.path.join(D, "claude"),
+    e.update(HOME=os.path.join(D, "home"), PATH=FAKE_BIN + os.pathsep + os.environ["PATH"], DBUS_SESSION_BUS_ADDRESS="test", CLAUDE_CONFIG_DIR=os.path.join(D, "claude"),
              REASON_NETWORK_HOME=os.path.join(D, who), REASON_NETWORK_MACHINE=MACHINE[who], REASON_NETWORK_NO_MDNS="1",
              REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1",
              REASON_NETWORK_TRUST_KEYS=TRUST, REASON_NETWORK_RELAYS_URL=RELAYS_URL,
@@ -107,7 +107,7 @@ os.makedirs(os.path.join(D, "claude", "sessions"))
 os.makedirs(PROJ)
 for name in ("open", "xdg-open", "osascript", "notify-send", "codex"):
     with open(os.path.join(FAKE_BIN, name), "w") as f:
-        f.write(f'#!/bin/sh\nprintf "{name} %s\\n" "$*" >> {UNEXPECTED}\n')
+        f.write(f'#!/bin/sh\n{ANSWERS_JOINS}printf "{name} %s\\n" "$*" >> {UNEXPECTED}\n')
     os.chmod(os.path.join(FAKE_BIN, name), 0o755)
 
 try:

@@ -1,5 +1,5 @@
 //! The local API between the daemon and its clients (`reason network mcp`, the CLI, hooks): one JSON object per line
-//! over `~/.Reason Network/Reason Network.sock`. Requests carry an `id` and get a [`Reply`] with the same id; a connection that
+//! over `~/.reason/network/network.sock`. Requests carry an `id` and get a [`Reply`] with the same id; a connection that
 //! registered sessions also receives [`Event`]s for them.
 
 use serde::{Deserialize, Serialize};
@@ -95,6 +95,10 @@ pub struct HookCall {
     /// app-server and files. Unset: the default home. Older hooks leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_home: Option<String>,
+    /// A Codex hook that named no transcript (an ephemeral thread, such as the Codex app's title threads): it never
+    /// puts a session on the network, but serves one its MCP server registered. Older hooks leave it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_transcript: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,7 +143,7 @@ pub enum Request {
         /// Also pop it up on the person's screen. With it, `to` may be your own user.
         #[serde(default)]
         notify: bool,
-        /// Small text files carried in the message (the client reads them from the sender's paths).
+        /// Small text files and images carried in the message (the client reads them from the sender's paths).
         #[serde(default)]
         files: Vec<Attachment>,
     },
@@ -163,6 +167,9 @@ pub enum Request {
         /// A teammate's message the question is about: shown with it, and sent the answer, signed.
         #[serde(default)]
         about: Option<String>,
+        /// An open question, answered in a reply box: never an approval. Clients from before it ask for a yes or no.
+        #[serde(default)]
+        reply: bool,
     },
     /// The client gave up on this session's `Inbox` or `Ask` wait (the agent cancelled it): end it, and push what it
     /// was waiting for the usual way.
@@ -188,6 +195,19 @@ pub enum Request {
         agent: String,
         cwd: String,
     },
+    /// `mcp --no-register`, said on its connection before anything else: every session this connection registers, or
+    /// finds through `Attach` or `AntigravitySession`, is unlisted. So is every session of the agent process `pid` it
+    /// serves, once it says which, that the agent's hooks or Claude Code's registry make known while the connection
+    /// lasts: a server several sessions share never registers one that calls no tool. An unlisted session is one like
+    /// any other, with its own name and mailbox, but is in no directory: not in `Who` here, not in a group (`*`,
+    /// `repo:`), and not among the sessions teammates' machines hear of, which get its name only (as an offline
+    /// session's), so a reply still finds it. The mark is the session's: kept for as long as the session is
+    /// remembered, and gone once a server without the flag registers or finds it. An older daemon refuses the request,
+    /// and then the server registers nothing.
+    Unlisted {
+        #[serde(default)]
+        pid: Option<u32>,
+    },
     /// For agents that give their MCP servers no session id, only their hooks (Gemini): the session id the hooks of
     /// agent process `pid` registered, if any.
     Linked {
@@ -206,12 +226,24 @@ pub enum Request {
     Join {
         ticket: String,
         person: String,
+        /// Leave the team this machine is in, once the new one lets it in.
+        #[serde(default)]
+        switch: bool,
         #[serde(default)]
         proof: Option<String>,
+        /// Reason's word on the account's email, for whoever is asked to let this machine in.
+        #[serde(default)]
+        introduction: Option<String>,
     },
     /// Attach or refresh this machine's Reason sign-in proof.
     Proof {
         jws: String,
+        /// The team is this workspace's network (its id): colleagues need nobody's yes to join through this machine.
+        #[serde(default)]
+        workspace: Option<String>,
+        /// The team `workspace` is said of (its id): not another this machine is in by now.
+        #[serde(default)]
+        team: Option<String>,
     },
     Invite {
         #[serde(default)]
@@ -230,7 +262,7 @@ pub enum Request {
     },
     /// Local delivery health, without message contents.
     Diagnostics,
-    /// Delivery progress for this session's own outgoing messages; never returns their bodies.
+    /// Delivery progress for messages sent from this machine, by any of its sessions; never returns their bodies.
     DeliveryStatus {
         from: String,
         ids: Vec<String>,
@@ -312,11 +344,24 @@ impl Reply {
         let error = format!("{e:#}");
         let code = match e.downcast_ref::<SendError>() {
             Some(send) => send.not_dispatched.then_some("send_not_dispatched"),
+            None if e.is::<NeedsYes>() => Some("needs_yes"),
             None => error_code(&error),
         };
         Reply { id, ok: false, result: None, code: code.map(String::from), error: Some(error) }
     }
 }
+
+/// Someone in the team has to say yes to a join first, and nobody has: why. Asked again later, it may go through.
+#[derive(Debug)]
+pub struct NeedsYes(pub String);
+
+impl std::fmt::Display for NeedsYes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NeedsYes {}
 
 /// A send's failure phase comes from its side effects, never from its error text.
 #[derive(Debug)]
@@ -351,6 +396,13 @@ pub fn error_code(error: &str) -> Option<&'static str> {
     }
 }
 
+/// Whose own machines an invite is for, when that is why it was refused (as every build says it). It is another
+/// machine's text, so it only counts if it is a name as `slug` writes them.
+pub fn invited_person(error: &str) -> Option<String> {
+    let name = error.strip_prefix("this invite is for ")?.strip_suffix("'s own machines")?;
+    (!name.is_empty() && crate::util::slug(name) == name).then(|| name.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -372,6 +424,19 @@ pub struct Approval {
     pub request: String,
     pub note: String,
     pub at: i64,
+    /// The request's images, when it had any. Left out otherwise: an engine from before images checks the signature over
+    /// the fields it knows, and never sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<SeenImages>,
+}
+
+/// Which of a request's images the pop-up showed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeenImages {
+    /// How many came with the request.
+    pub sent: usize,
+    /// The BLAKE3 hash (hex) of each image file it showed.
+    pub shown: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,13 +466,23 @@ pub struct Message {
     pub files: Vec<Attachment>,
 }
 
-/// A small text file carried in a message.
+impl Message {
+    /// Whether its id is one an engine makes: a ULID, as written (one id, in one case).
+    pub fn has_id(&self) -> bool {
+        ulid::Ulid::from_string(&self.id).is_ok_and(|u| u.to_string() == self.id)
+    }
+}
+
+/// A small text file or image carried in a message.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
     pub name: String,
     /// The text: on the wire, in the outbox and while held. Empty once it is saved in the recipient's inbox folder.
     #[serde(default)]
     pub content: String,
+    /// A PNG or JPEG image, its `content` in base64. Only for engines that say they take images (`files::IMAGES`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image: bool,
     /// Where it is saved on this computer: only in what the daemon tells its own clients, never taken from a peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -422,6 +497,8 @@ pub struct Registered {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Directory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_warning: Option<String>,
     pub team: Option<String>,
     pub person: String,
     pub machine: String,
@@ -549,6 +626,10 @@ pub struct SessionInfo {
     pub tier: Tier,
     pub unread: u32,
     pub is_me: bool,
+    /// A Reason session's id in Reason, so a teammate can open it there (`https://reason.bot/agents/<id>`). It opens
+    /// nothing by itself: Reason checks who asks. Older engines leave it out, and ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -560,7 +641,8 @@ pub struct SendResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Recipient {
     pub address: String,
-    /// `pushed`, `queued` or `inbox`.
+    /// What became of it: `delivered`, `pushed`, `queued`, `held`, `retry`, `refused` or `accepted`, and
+    /// `notified` or `not notified` for a pop-up to the person.
     pub state: String,
     pub note: String,
 }
@@ -594,6 +676,13 @@ mod tests {
         // Without one, nothing new goes to an older daemon.
         let v = serde_json::to_value(Request::Hook(HookCall { codex_home: None, ..h })).unwrap();
         assert!(v.get("codex_home").is_none());
+    }
+
+    #[test]
+    fn a_no_register_server_says_so_in_a_request_older_clients_never_send() {
+        let said = serde_json::to_value(Request::Unlisted { pid: Some(7) }).unwrap();
+        assert_eq!(said, serde_json::json!({"op": "unlisted", "pid": 7}));
+        assert!(matches!(serde_json::from_str(r#"{"op":"unlisted"}"#).unwrap(), Request::Unlisted { pid: None }));
     }
 
     #[test]
@@ -637,9 +726,24 @@ mod tests {
         );
         let same = "only one of alex's own computers lets this one in as alex (same_account_needs_owner)";
         assert_eq!(reply(same)["code"], "same_account_needs_owner");
+        let asked = serde_json::to_value(Reply::err(7, NeedsYes("alex hasn't answered yet".into()).into())).unwrap();
+        assert_eq!(
+            (asked["code"].as_str(), asked["error"].as_str()),
+            (Some("needs_yes"), Some("alex hasn't answered yet"))
+        );
         // Anything else, and every success, has none.
         assert_eq!(reply("this sign-in proof expired; sign in again").get("code"), None);
         assert_eq!(serde_json::to_value(Reply::ok(7, serde_json::json!(1))).unwrap().get("code"), None);
+    }
+
+    #[test]
+    fn an_invite_for_someones_own_machines_says_whose_in_a_plain_name() {
+        let said = |name: &str| invited_person(&format!("this invite is for {name}'s own machines"));
+        assert_eq!(said("alex-2").as_deref(), Some("alex-2"));
+        for bad in ["", "Alex", "alex smith", "alex-", "alex\u{1b}[2J", "a".repeat(41).as_str()] {
+            assert_eq!(said(bad), None, "{bad:?}");
+        }
+        assert_eq!(invited_person("this invite is for a different team"), None);
     }
 
     #[test]

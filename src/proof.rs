@@ -12,11 +12,13 @@ use serde::{Deserialize, Serialize};
 const ISSUER: &str = "https://reasonmachines.com/network";
 const AUDIENCE: &str = "reason-network";
 const TYPE: &str = "reason-network-proof";
+/// The type of an introduction, not a proof's: a proof is kept by the whole team, and no build takes one for the other.
+const INTRODUCTION: &str = "reason-network-introduction";
 /// Refused before decoding. A proof Reason signs with a 4096-bit key is at most about 1.6 KB: the signature is 512
 /// bytes (683 in base64url), the header with a 64-character key id about 130, and the claims (a 40-character name, an
 /// email of at most 254, the 64-digit endpoint) at most about 790. Even an 8192-bit key, the most `ring` takes, stays
 /// under 2.3 KB.
-const MAX_LEN: usize = 4096;
+pub(crate) const MAX_LEN: usize = 4096;
 /// A proof issued further ahead than this is refused (a broken clock, or worse).
 const MAX_SKEW_SECS: i64 = 86_400;
 /// The smallest RSA key trusted, in bits.
@@ -48,6 +50,10 @@ pub struct Proof {
     /// The account's name in teams: 1 to 40 of `a-z`, `0-9` and `-`.
     pub name: String,
     pub email: String,
+    /// The workspace (its id) whose member the account is, with a verified email at its company's domain. Only on a proof
+    /// for that workspace's network (see `Daemon::colleague`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     /// The machine's endpoint id, as the engine prints it.
     pub endpoint: String,
     /// Issued and expires, in seconds since the epoch.
@@ -87,10 +93,10 @@ struct Jwk {
     e: String,
 }
 
-type Key = RsaPublicKeyComponents<Vec<u8>>;
+pub(crate) type Key = RsaPublicKeyComponents<Vec<u8>>;
 
 /// An RSA public key from its base64url modulus and exponent, if it is one of at least `MIN_BITS`.
-fn key(n: &str, e: &str) -> Option<Key> {
+pub(crate) fn key(n: &str, e: &str) -> Option<Key> {
     let decode = |v: &str| BASE64URL_NOPAD.decode(v.trim_end_matches('=').as_bytes()).ok();
     let strip = |v: Vec<u8>| v.into_iter().skip_while(|b| *b == 0).collect::<Vec<u8>>();
     let (n, e) = (strip(decode(n)?), strip(decode(e)?));
@@ -157,13 +163,45 @@ fn verify_with(jws: &str, endpoint: &EndpointId, now: i64, keys: &[(String, Key)
     Ok(p)
 }
 
+/// The email Reason vouches for in `jws`, an introduction for a joiner on the machine `endpoint` signed in as the account
+/// `sub`. None unless it is for them, and still good.
+pub fn introduced(jws: &str, endpoint: &EndpointId, sub: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Introduction {
+        iss: String,
+        aud: String,
+        sub: String,
+        email: String,
+        endpoint: String,
+        exp: i64,
+    }
+    let claims = verify_signed(jws, INTRODUCTION, "introduction", MAX_LEN).ok()?;
+    let i: Introduction = serde_json::from_slice(&claims).ok()?;
+    let theirs = i.iss == ISSUER && i.aud == AUDIENCE && i.sub == sub && i.endpoint == endpoint.to_string();
+    (theirs && i.exp > crate::util::now_ms() / 1000).then_some(i.email)
+}
+
 /// The claims of `jws`, a compact JWS of type `typ` (a `what`, in errors) that one of Reason's keys signed, unparsed.
 /// What else they must say is the caller's to check.
 pub fn verify_signed(jws: &str, typ: &str, what: &str, max_len: usize) -> Result<Vec<u8>> {
     signed_claims(jws, typ, what, max_len, trusted())
 }
 
-fn signed_claims(jws: &str, typ: &str, what: &str, max_len: usize, keys: &[(String, Key)]) -> Result<Vec<u8>> {
+/// The key id in the header of a compact JWS, whoever signed it: `None` unless the header is one `signed_claims` would
+/// read (exactly `alg`, `kid` and `typ`).
+pub(crate) fn key_id(jws: &str) -> Option<String> {
+    let header = BASE64URL_NOPAD.decode(jws.trim().split('.').next()?.as_bytes()).ok()?;
+    Some(serde_json::from_slice::<Header>(&header).ok()?.kid)
+}
+
+/// The claims of `jws` as `verify_signed` gives them, for the keys `keys` in place of Reason's proof keys.
+pub(crate) fn signed_claims(
+    jws: &str,
+    typ: &str,
+    what: &str,
+    max_len: usize,
+    keys: &[(String, Key)],
+) -> Result<Vec<u8>> {
     let bad = || anyhow!("this {what} is damaged");
     if jws.len() > max_len {
         bail!("this {what} is too long");

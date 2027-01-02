@@ -2,13 +2,15 @@
 
     cargo build && python3 tests/e2e/hooks.py
 """
-import base64, json, os, re, socket, sqlite3, subprocess, tempfile, threading, time
+import base64, json, os, re, shutil, socket, sqlite3, subprocess, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, "target", "debug", "reason-network")
 D = tempfile.mkdtemp(prefix="reason-network-hooks-")
-env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
+# Only these variables: setup writes to every agent it finds, and some name their own home (GROK_HOME, …).
+env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "LANG", "USER") if k in os.environ}
 env.update(REASON_NETWORK_HOME=os.path.join(D, "home"), REASON_NETWORK_NO_MDNS="1", REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_MACHINE="box")
+env["REASON_NETWORK_CODEX_BIN"] = os.path.join(D, "none")  # never this machine's Codex: mail would go into it
 # A Claude Code setup of our own (never this machine's real sessions, which Reason Network could deliver into).
 CLAUDE = os.path.join(D, "claude")
 os.makedirs(os.path.join(CLAUDE, "sessions"))
@@ -35,6 +37,10 @@ def hook(agent, event, payload):
 proj = os.path.join(D, "proj")
 os.makedirs(proj)
 run("init", "hooks", "--as", "alex", "--no-setup")
+
+# The address the group-send error suggests works in a terminal that has sent nothing yet.
+out = run("send", "*", "hi", "--from", "alex/terminal")
+check("--from <you>/terminal works before the terminal has sent anything", "isn't registered" not in out and "not registered" not in out, out)
 
 cmd_home = os.path.join(D, "cmd-home")
 cmd_bin = os.path.join(D, "cmd-bin")
@@ -238,7 +244,8 @@ run("stop")
 run("who")
 time.sleep(2)
 out = run("who")
-check("live Reason sessions are listed with their title, finished ones aren't",
+# This list also holds sessions others started, so the finished ones aren't taken from it (the relay's are: below).
+check("live Reason sessions are listed with their title, finished ones of the CLI's own list aren't",
       "fix-flaky-billing-reason" in out and "↳ Fix flaky billing test" in out and "Something finished" not in out, out)
 out = run("send", "fix-flaky-billing-reason", "reason: the billing test is flaky on main too")
 time.sleep(1)
@@ -257,6 +264,77 @@ while time.time() < deadline and open(reason_log).read().count("second try neede
     time.sleep(1)
 check("a Reason push that fails is retried at a later sync", first == 0 and open(reason_log).read().count("second try needed") == 1,
       f"first={first} log={open(reason_log).read()[-300:]}")
+
+# Installed by the Reason CLI, the engine keeps the CLI's relay running, which lists the sessions this person started:
+# one that wrote to someone here stays between its replies, idle, and the others go offline when they finish.
+managed_home = os.path.join(D, "managed")
+managed_bin = os.path.join(managed_home, ".reason", "bin", "reason-network")
+os.makedirs(os.path.dirname(managed_bin))
+shutil.copy(BIN, managed_bin)
+relay_reason, relay_log = os.path.join(D, "relay-reason.sh"), os.path.join(D, "relay-reason.log")
+finished = {"status": "exit", "finished_at": "2026-10-01T00:00:00Z"}
+working = {"status": "running", "finished_at": None, "is_archived": False}
+relay_list = os.path.join(D, "relay-list.json")
+def relay_lists(waiting_there):
+    with open(relay_list + ".new", "w") as f:
+        json.dump({"type": "sessions", "items": [
+            dict(working, session_id="m-1", title="Working now"),
+            dict(waiting_there, session_id="m-2", title="Waiting there", is_archived=False),
+            dict(finished, session_id="m-3", title="Never wrote", is_archived=False),
+        ]}, f)
+        f.write("\n")
+    os.replace(relay_list + ".new", relay_list)
+relay_lists(working)
+with open(relay_reason, "w") as f:
+    f.write(f"""#!/bin/sh
+if [ "$1 $2" = "network __relay" ]; then while cat {relay_list}; do sleep 1; done; exit 0; fi
+if [ "$1 $2" = "session send" ]; then printf '%s\\n' "$*" >> {relay_log}; exit 0; fi
+exit 1
+""")
+os.chmod(relay_reason, 0o755)
+managed_env = dict(HOME=managed_home, USERPROFILE=managed_home, PATH="/usr/bin:/bin", REASON_NETWORK_HOME=os.path.join(D, "managed-network"),
+                   REASON_NETWORK_MACHINE="managed", REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_REASON_BIN=relay_reason,
+                   REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+def managed(*args, **env):
+    r = subprocess.run([managed_bin, *args], env=dict(managed_env, **env), capture_output=True, text=True, timeout=30)
+    return (r.stdout + r.stderr).strip()
+def relay_sent():
+    return open(relay_log).read() if os.path.exists(relay_log) else ""
+managed("init", "managed", "--as", "mia", "--no-setup")
+managed("stop")
+managed_cfg = os.path.join(managed_env["REASON_NETWORK_HOME"], "config.toml")
+with open(managed_cfg) as f:
+    text = f.read()
+with open(managed_cfg, "w") as f:
+    f.write(text.replace("reason = false", "reason = true"))
+# As one of the person's own agents here, which are shown the finished ones too.
+own_agent = dict(REASON_NETWORK_AGENT="codex", REASON_NETWORK_SESSION="own")
+def managed_rows(**env):
+    try:
+        return {s["reason_session"]: s["status"] for s in json.loads(managed("who", "--json", **env))["sessions"] if s.get("reason_session")}
+    except (ValueError, KeyError):
+        return {}
+managed("who")
+time.sleep(3)
+rows = managed_rows()
+check("Reason sessions at work are listed, a finished one that never wrote to anyone isn't", rows == {"m-1": "busy", "m-2": "busy"}, rows)
+managed("listen", "--as", "terminal", "--wait", "1")
+out = managed("send", "mia/terminal", "--from", "mia/waiting-there-reason", "which branch?")
+relay_lists(finished)
+time.sleep(3)
+rows = managed_rows(**own_agent)
+check("one that wrote to someone stays when it finishes, idle", rows == {"m-1": "busy", "m-2": "idle"}, f"{rows} {out}")
+rows = managed_rows()
+check("…and only the person's own agents are shown it", rows == {"m-1": "busy"}, rows)
+out = managed("send", "*", "deploying at 5", "--from", "mia/terminal")
+time.sleep(2)
+sent = relay_sent()
+check("a group message reaches the working Reason session, and waits for the idle one instead of starting it",
+      "session send m-1 " in sent and "m-2" not in sent and "doesn't start a finished Reason session" in out, out + sent)
+out = managed("send", "waiting-there-reason", "go on, please")
+time.sleep(2)
+check("a message to the idle one alone starts it", "session send m-2 " in relay_sent() and "go on, please" in relay_sent(), out + relay_sent())
+managed("stop")
 
 # A Claude session that was open before Reason Network was set up: no restart needed. It's on the team at once, gets
 # messages through its own socket, and replies with the CLI.
@@ -338,6 +416,10 @@ link = run("link")
 ticket = re.search(r"#(rn1-[A-Za-z0-9_-]+)", link).group(1)
 secret = base64.urlsafe_b64decode(ticket[4:] + "=" * (-len(ticket[4:]) % 4))[16:32].hex()
 check("link still prints the invite line", "Join the Reason Network: https://reasonmachines.com/network/join/#rn1-" in link, link)
+r = subprocess.run([BIN, "invite", "--hours", "2"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+check("invite --hours alone is refused, with no link", r.returncode != 0 and "--hours" in r.stderr and "rn1-" not in r.stdout + r.stderr, r.stdout + r.stderr)
+r = subprocess.run([BIN, "invite"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+check("…and invite without it still prints the link", r.returncode == 0 and "#rn1-" in r.stdout, r.stdout + r.stderr)
 invite = re.search(r"Join the Reason Network: \S+", link).group(0)
 # A first prompt that is the pasted invite line: the session's title, or its task, is made from it.
 pasted = os.path.join(D, "pasted-transcript.jsonl")
@@ -377,6 +459,31 @@ rpc(cx, {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "
 got_back = json.dumps(reply(cx, 4))
 check("…and the message is there at the next check_inbox", "after the wait was cancelled" in got_back, got_back)
 cx.kill()
+
+# A client that skips the MCP handshake names itself in each request's `_meta`. Its session is registered before its first
+# tool call, under the name its tools/list gave; one whose server may serve many sessions waits for a call, as ever.
+nh_dir = os.path.join(D, "no-handshake")
+os.makedirs(nh_dir)
+def without_handshake(name):
+    p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=nh_dir, text=True)
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": name, "version": "1"}}
+    for i, method in enumerate(("server/discover", "tools/list"), 1):
+        rpc(p, {"jsonrpc": "2.0", "id": i, "method": method, "params": {"_meta": meta}})
+        reply(p, i)
+    return p
+nh = [without_handshake("opencode"), without_handshake("zed")]
+for _ in range(20):
+    out = run("who", "no-handshake")
+    if "no-handshake-zed" in out:
+        break
+    time.sleep(0.5)
+check("a client that skips the handshake is listed as the agent it says it is", "no-handshake-zed" in out, out)
+time.sleep(1)
+out = run("who", "no-handshake")
+check("…and none as a nameless agent", "no-handshake-agent" not in out and "opencode" not in out, out)
+for p in nh:
+    p.kill()
 
 # Claude Code's `/clear`: the same process (and MCP server) goes on in a new conversation, which its registry names; the
 # variable the server started with still names the old one.
@@ -521,8 +628,106 @@ def push_case(name, when):
     p.kill()
     proc.kill()
 
+# A write into the inbox is not the delivery where Claude Code writes down what it takes from it (a `queue-operation`
+# entry in the conversation's transcript): the server confirms a push once the transcript shows its id. One the inbox
+# takes and Claude Code never writes down stays unread, and its receipt never says it was handed to the agent. So too for
+# the daemon's own post, into a session that has no server (yet): the first moments of one that is resumed.
+def recorded_case(sid, server):
+    proj = os.path.join(D, sid)
+    os.makedirs(proj)
+    sock = os.path.join(D, f"{sid[-3:]}.sock")
+    os.makedirs(os.path.join(CLAUDE, "projects", "p"), exist_ok=True)
+    transcript = os.path.join(CLAUDE, "projects", "p", f"{sid}.jsonl")
+    def record(text):
+        with open(transcript, "a") as f:
+            f.write(json.dumps({"type": "queue-operation", "operation": "enqueue", "sessionId": sid, "content": text}) + "\n")
+    # What its user typed in a turn: this Claude Code writes such entries.
+    record("earlier, typed by its user")
+    frames, records = [], [True]
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(sock)
+    srv.listen(8)
+    def serve_inbox():
+        while True:
+            c, _ = srv.accept()
+            data = c.makefile().read()
+            frames.append(data)
+            for line in data.splitlines():
+                if records[0] and json.loads(line).get("type") == "user":
+                    record(json.loads(line)["message"]["content"])
+    threading.Thread(target=serve_inbox, daemon=True).start()
+    proc = subprocess.Popen(["sleep", "300"])
+    with open(os.path.join(CLAUDE, "sessions", f"{proc.pid}.json"), "w") as f:
+        json.dump({"pid": proc.pid, "sessionId": sid, "cwd": proj, "kind": "interactive", "messagingSocketPath": sock}, f)
+    def start_server():
+        p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env=dict(env, CLAUDE_PID=str(proc.pid), CLAUDE_CODE_SESSION_ID=sid), cwd=proj, text=True)
+        rpc(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}}})
+        reply(p, 1)
+        rpc(p, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        rpc(p, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}}})
+        reply(p, 2)
+        return p
+    if server:
+        p = start_server()
+    else:
+        # The daemon finds it in the registry.
+        end = time.time() + 15
+        while f"{sid}-claude" not in run("who") and time.time() < end:
+            time.sleep(0.3)
+    def read(out):
+        db = sqlite3.connect(f"file:{os.path.join(env['REASON_NETWORK_HOME'], 'network.db')}?mode=ro", uri=True, timeout=10)
+        row = db.execute("SELECT read_at FROM messages WHERE id = ?", (re.search(r"message id (\S+)", out).group(1),)).fetchone()
+        db.close()
+        return bool(row and row[0])
+    out = run("send", f"{sid}-claude", "push the transcript shows")
+    how = "push" if server else "direct"
+    check(f"{how}: one Claude Code's transcript shows is read and handed to the agent",
+          (PENDING in out or not server) and handed_off(out, 8) and read(out) and "the transcript shows" in "".join(frames), out)
+    records[0] = False
+    out = run("send", f"{sid}-claude", "push written and never taken")
+    time.sleep(6)
+    check(f"{how}: one written into the inbox that Claude Code's transcript never shows is not read, nor called handed over",
+          (PENDING in out or not server) and "never taken" in "".join(frames) and not read(out) and not handed_off(out), out)
+    if server:
+        p.kill()
+        proc.kill()
+        return
+    # Its server comes up while the lost one is still looked for, and pushes it once that is given up (90 s).
+    records[0] = True
+    p = start_server()
+    sent = time.time()
+    def later():
+        while not read(out) and time.time() < sent + 110:
+            time.sleep(0.5)
+        check("direct: one that was lost is pushed by the server the session has by then, and read",
+              read(out) and "".join(frames).count("never taken") == 2, "".join(frames))
+        p.kill()
+        proc.kill()
+    return later
+
+lost_then_pushed = recorded_case("push-dir", False)
 for name, when in [("b", "before"), ("c", "after-call"), ("n", "after-list-now"), ("l", "after-list-later")]:
     push_case(name, when)
+recorded_case("push-rec", True)
+lost_then_pushed()
+
+# An uninstall stops the daemon also where no service runs it (a container, WSL): no service manager is on this PATH.
+# Only these variables, and no `claude` (setup looks for one in /opt/homebrew/bin and the like too), so nothing of
+# whoever runs the test is used.
+lone_home = os.path.join(D, "lone-home")
+os.makedirs(lone_home)
+lone_env = dict(HOME=lone_home, USERPROFILE=lone_home, PATH=os.path.join(D, "no-commands"), REASON_NETWORK_HOME=os.path.join(D, "lone"),
+                REASON_NETWORK_MACHINE="lone", REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+def lone(*args):
+    return subprocess.run([BIN, *args], env=lone_env, capture_output=True, text=True, timeout=30)
+def lone_up():
+    with socket.socket(socket.AF_UNIX) as s:
+        return s.connect_ex(os.path.join(D, "lone", "network.sock")) == 0
+lone("init", "lone", "--as", "lee", "--no-setup")
+was_up = lone_up()
+r = lone("setup", "--remove")
+check("setup --remove stops a daemon that no service runs", was_up and r.returncode == 0 and not lone_up(), f"up before: {was_up} {r.stdout}{r.stderr}")
 
 # An agent's MCP server outlives daemon restarts without collecting zombies or storming restarts.
 mcp = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
@@ -537,6 +742,56 @@ check("an MCP server collects no zombies across daemon restarts", not mine, f"{l
 starts = open(os.path.join(env["REASON_NETWORK_HOME"], "daemon.log")).read().count("already running")
 check("…and doesn't race to start daemons", starts <= 3, f"{starts} duplicate starts")
 mcp.kill()
+
+# The Codex app runs short ephemeral threads of its own (naming a chat, for one) beside the chats people have: they keep no
+# rollout, so their hooks name no transcript. Never a session anyone can reach, nor a name taken from the chats that are.
+titles = os.path.join(D, "titles")
+os.makedirs(titles)
+eph = lambda event: hook("codex", event, {"session_id": "ephemeral-1", "cwd": titles, "transcript_path": None, "hook_event_name": event})
+eph_out = "".join(eph(event) for event in ("session-start", "user-prompt-submit", "post-tool-use", "stop"))
+out = run("who", "titles")
+check("a Codex ephemeral thread's hooks put no session on the network", "titles-codex" not in out and eph_out == "", out + eph_out)
+rollout = os.path.join(titles, "rollout-durable-1.jsonl")
+open(rollout, "w").close()
+intro = hook("codex", "session-start", {"session_id": "durable-1", "cwd": titles, "transcript_path": rollout, "hook_event_name": "SessionStart"})
+eph("post-tool-use")
+out = run("who", "titles")
+check("…while a chat with a rollout there is on it, by the folder's own name",
+      "alex/titles-codex." in intro and out.count("titles-codex") == 1 and "titles-codex-2" not in out, out + intro)
+eph("session-end")
+# A thread whose hooks named no transcript still gets its tools: its MCP server registers it as it always did (a
+# --ephemeral `codex exec` run calls tools too), and is never refused. A thread that calls a tool is listed, as before.
+eph3 = lambda event: hook("codex", event, {"session_id": "ephemeral-3", "cwd": titles, "transcript_path": None, "hook_event_name": event})
+eph3("session-start")
+ex = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=titles, text=True)
+rpc(ex, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "codex-mcp-client", "version": "1"}}})
+reply(ex, 1)
+rpc(ex, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+rpc(ex, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}, "_meta": {"sessionId": "ephemeral-3", "threadId": "ephemeral-3"}}})
+eph_listing = json.dumps(reply(ex, 2))
+eph3("user-prompt-submit")
+out = run("who", "titles")
+check("…yet one whose hooks named no transcript still registers through its MCP server, and list_team answers",
+      '"isError": true' not in eph_listing and "titles-codex" in eph_listing and out.count("titles-codex") == 2, out + eph_listing)
+# Its hooks still serve it once it is a session: mail to it comes at its next tool call, as to any Codex thread.
+eph3_name = next((n for n in re.findall(r"titles-codex[-\w]*", out) if n != "titles-codex"), "")
+sent = run("send", eph3_name or "titles-codex-2", "ephemeral: look at PR 34")
+shown = eph3("post-tool-use")
+check("…and mail to it is printed by its post-tool-use hook, sent as reaching it at its next tool call",
+      eph3_name != "" and "next tool call" in sent and "PR 34" in shown, f"{eph3_name!r}\n{sent}\n{shown}\n{out}")
+ex.kill()
+ex.wait(timeout=5)
+
+# Removing what was never set up makes no files. Only these variables: setup writes to every agent it finds, and some
+# name their own home (GROK_HOME, …), so nothing of whoever runs the test may reach it.
+bare = os.path.join(D, "bare-home")
+for agent_dir in (".codex", ".grok", ".cursor"):
+    os.makedirs(os.path.join(bare, agent_dir))
+bare_env = dict(HOME=bare, USERPROFILE=bare, PATH="/usr/bin:/bin", REASON_NETWORK_HOME=os.path.join(D, "bare-network"),
+                REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+r = subprocess.run([BIN, "setup", "--remove", "--no-service"], env=bare_env, capture_output=True, text=True, timeout=30)
+made = [os.path.join(d, f) for a in (".codex", ".grok", ".cursor") for d, _, fs in os.walk(os.path.join(bare, a)) for f in fs]
+check("setup --remove makes no config for agents that were never wired", r.returncode == 0 and not made, f"{made} {r.stdout}{r.stderr}")
 
 # The daemon being down never breaks the agent.
 run("stop")

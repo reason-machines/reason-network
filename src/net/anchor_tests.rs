@@ -50,11 +50,8 @@ async fn anchor_frames_require_the_current_connections_matching_capability() {
         ("anchor", "anchor-mail", Wire::Anchor { target: peer, msg: msg.clone() }),
         ("anchor-mail", "anchor", Wire::Forward { source: net.me, msg: msg.clone() }),
     ] {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        net.links.lock().unwrap().insert(
-            peer,
-            Link { id: 1, tx, conn: conn.clone(), dialer: net.me, since: Instant::now(), presence_seen: false },
-        );
+        let (link, mut rx) = net.test_link(conn.clone(), false);
+        net.links.lock().unwrap().insert(peer, link);
         net.remote.lock().unwrap().insert(
             peer,
             Remote {
@@ -83,10 +80,12 @@ async fn anchor_frames_require_the_current_connections_matching_capability() {
         let sent = rx.try_recv().expect("the current connection advertised the matching capability");
         assert_eq!(serde_json::to_value(sent).unwrap(), serde_json::to_value(&frame).unwrap());
         if feature == "anchor" {
-            let tx = net.links.lock().unwrap()[&peer].tx.clone();
+            let mail = net.links.lock().unwrap()[&peer].mail.clone();
+            let (answers, _) = mpsc::channel(1);
             net.on_wire(
                 peer,
-                &tx,
+                &answers,
+                &mail,
                 Wire::Anchored { target: peer, id: msg.id.clone(), state: "retry".into(), note: "full".into() },
             )
             .await
@@ -109,18 +108,8 @@ async fn anchor_frames_require_the_current_connections_matching_capability() {
         // A retry can become due before the replacement connection has announced its engine's capabilities.
         net.anchor_sent.lock().unwrap().get_mut(&(peer, msg.id.clone())).unwrap().0 =
             Instant::now() - Duration::from_secs(31);
-        let (replacement, mut replacement_rx) = mpsc::unbounded_channel();
-        net.links.lock().unwrap().insert(
-            peer,
-            Link {
-                id: 2,
-                tx: replacement,
-                conn: conn.clone(),
-                dialer: net.me,
-                since: Instant::now(),
-                presence_seen: false,
-            },
-        );
+        let (replacement, mut replacement_rx) = net.test_link(conn.clone(), false);
+        net.links.lock().unwrap().insert(peer, replacement);
         net.anchor_send(peer, &msg.id, frame);
         assert!(
             matches!(replacement_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
@@ -128,6 +117,25 @@ async fn anchor_frames_require_the_current_connections_matching_capability() {
         );
         net.anchor_sent.lock().unwrap().clear();
     }
+    // Every question is answered, also one the anchor knows nothing about, and a link with no room for more is sent none:
+    // that isn't a try, so it goes as soon as there is room.
+    let (answers, mut answered) = mpsc::channel(1);
+    let (link, mut rx) = net.test_link(conn.clone(), true);
+    let mail = link.mail.clone();
+    net.links.lock().unwrap().insert(peer, link);
+    let ask = Wire::AnchorQuery { target: peer, id: msg.id.clone() };
+    net.on_wire(peer, &answers, &mail, ask.clone()).await.unwrap();
+    assert!(matches!(answered.try_recv(), Ok(Wire::Anchored { id, state, .. }) if id == msg.id && state == "none"));
+    net.remote.lock().unwrap().get_mut(&peer).unwrap().presence.features = vec!["anchor-receipts".into()];
+    for n in 0..LINK_QUEUE / 2 {
+        assert!(net.anchor_send(peer, &n.to_string(), ask.clone()));
+    }
+    assert!(!net.anchor_ready(peer, &msg.id, "anchor-receipts") && !net.anchor_send(peer, &msg.id, ask.clone()));
+    assert!(!net.anchor_sent.lock().unwrap().contains_key(&(peer, msg.id.clone())));
+    rx.try_recv().unwrap();
+    let none = Wire::Anchored { target: peer, id: "0".into(), state: "none".into(), note: String::new() };
+    net.on_wire(peer, &answers, &mail, none).await.unwrap();
+    assert!(net.anchor_send(peer, &msg.id, ask));
     let presence = Wire::Presence {
         presence: Presence {
             features: vec!["anchor".into()],

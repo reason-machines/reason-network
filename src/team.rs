@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
-use iroh::{EndpointAddr, EndpointId, SecretKey, Signature};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -163,6 +163,14 @@ impl TeamState {
         self.link.as_ref().map(|l| l.body.secret.as_str())
     }
 
+    /// Whether the team link still lets someone in: `redeem` refuses it once it has expired or the machine that
+    /// made it has left the team.
+    pub fn link_usable(&self) -> bool {
+        self.link_secret()
+            .and_then(|s| self.invites.get(&hash(s)))
+            .is_some_and(|i| self.is_active(&i.by) && i.body.expires > util::now_ms())
+    }
+
     /// Replaces the team link: the old one stops working.
     pub fn new_link(&mut self, key: &SecretKey) {
         let now = util::now_ms();
@@ -172,9 +180,7 @@ impl TeamState {
             let expired = Invite { expires: now, ts: next_ts(inv.ts), ..inv };
             self.invites.insert(old, Signed::new(expired, key, &self.id, "invite"));
         }
-        let mut raw = [0u8; 16];
-        getrandom::fill(&mut raw).expect("system randomness");
-        let secret = HEXLOWER.encode(&raw);
+        let secret = random_secret();
         let body =
             Invite { hash: hash(&secret), expires: i64::MAX / 4, person: None, used_by: None, ts: now, reusable: true };
         self.invites.insert(body.hash.clone(), Signed::new(body, key, &self.id, "invite"));
@@ -188,23 +194,36 @@ impl TeamState {
         TeamState { link: None, invites: BTreeMap::new(), ..self.clone() }
     }
 
-    /// Whether `endpoint` may be an active machine of `person`, on `signer`'s word: one of the person's machines vouches
-    /// for it, nobody else has the name, or Reason says it belongs to the account that holds the name.
-    fn may_take(&self, person: &str, endpoint: &EndpointId, signer: &EndpointId) -> bool {
-        self.active().any(|m| m.endpoint == *signer && m.person == person)
-            || !self.active().any(|m| m.person == person && m.endpoint != *endpoint)
-            || self.signed_proof(endpoint).is_some_and(|p| self.same_account(person, &p, endpoint))
+    /// Whether `e`'s machine may be an active one of the person it names, on its signer's word: one of the person's
+    /// machines vouches for it, nobody else has the name, or Reason says it is the person's. Reason's word is enough
+    /// whoever else has the name, or who is in would depend on whom a machine heard of first; two accounts with one name
+    /// are told apart by what they are called. This goes by the names entries were signed with, as older builds' does;
+    /// what a machine is then called is read from them and the proofs (`active`).
+    fn may_take(&self, e: &Signed<Member>, admitted: &HashSet<EndpointId>) -> bool {
+        let Member { person, endpoint, .. } = &e.body;
+        let holds = |m: &Member| m.person == *person && m.active && admitted.contains(&m.endpoint);
+        self.entry(&e.by).is_some_and(holds)
+            || !self.members.values().any(|m| m.body.endpoint != *endpoint && holds(&m.body))
+            || self.signed_proof(endpoint).is_some_and(|p| p.name == *person)
     }
 
-    /// Whether `p` (the proof of `endpoint`) is for `person`, and from the Reason account another of `person`'s machines
+    /// Whether `p` (the proof of `endpoint`) is for `person`, and from the Reason account another machine in the team
     /// holds the name with. Expiry doesn't count here: who holds a name mustn't change as time passes.
     pub fn same_account(&self, person: &str, p: &Proof, endpoint: &EndpointId) -> bool {
         p.name == person
-            && self.active().any(|m| {
-                m.person == person
-                    && m.endpoint != *endpoint
+            && self.entries().any(|m| {
+                m.endpoint != *endpoint
                     && self.signed_proof(&m.endpoint).is_some_and(|q| q.name == person && q.sub == p.sub)
             })
+    }
+
+    /// Whether this machine, or one of the Reason account `sub`, was in the team and is out.
+    pub fn was_in(&self, endpoint: &EndpointId, sub: &str) -> bool {
+        self.members
+            .values()
+            .map(|m| m.body.endpoint)
+            .filter(|e| !self.is_active(e))
+            .any(|e| e == *endpoint || self.signed_proof(&e).is_some_and(|p| p.sub == sub))
     }
 
     /// The machine's sign-in proof, if it has one that verifies now.
@@ -217,9 +236,9 @@ impl TeamState {
         proof::verify_ignoring_expiry(self.attestations.get(&endpoint.to_string())?, endpoint).ok()
     }
 
-    /// Whether the machine carries a proof, good now, for the name it goes by.
+    /// Whether the machine carries a proof, good now (which then names it, see `active`).
     pub fn has_proof(&self, endpoint: &EndpointId) -> bool {
-        self.member(endpoint).is_some_and(|m| self.proof(endpoint).is_some_and(|p| p.name == m.person))
+        self.proof(endpoint).is_some()
     }
 
     /// Verified people: each name an active machine has a proof for, good now, with the Reason account it belongs to.
@@ -250,6 +269,13 @@ impl TeamState {
         &self.meta.body.name
     }
 
+    /// The team's own relay, if it has one. Any member's machine can sign any text there, and it is kept as signed so
+    /// that every build has the same state: text that is no relay address (`relay_url`) counts as none here, where it
+    /// is used, and the team is on the default relays.
+    pub fn relay(&self) -> Option<&str> {
+        self.meta.body.relay.as_deref().filter(|r| relay_url(r).is_some())
+    }
+
     /// The name as it is shown: see `shown_name`.
     pub fn shown_name(&self) -> String {
         shown_name(self.name())
@@ -267,7 +293,13 @@ impl TeamState {
         self
     }
 
-    pub fn member(&self, id: &EndpointId) -> Option<&Member> {
+    /// The machine under the name it goes by (see `active`); one that is out, under the name it was signed out with.
+    pub fn member(&self, id: &EndpointId) -> Option<Member> {
+        self.active().find(|m| m.endpoint == *id).or_else(|| self.entry(id).cloned())
+    }
+
+    /// The machine's entry, as it was signed.
+    pub fn entry(&self, id: &EndpointId) -> Option<&Member> {
         self.members.get(&id.to_string()).map(|m| &m.body)
     }
 
@@ -278,29 +310,94 @@ impl TeamState {
 
     /// Each admitted machine, with how many admissions it is from the founder.
     fn admission_depths(&self) -> HashMap<EndpointId, usize> {
-        let mut depths = HashMap::new();
-        loop {
-            let before = depths.len();
-            for a in self.admissions.values() {
-                let e = a.body.endpoint;
-                let depth = if a.by == e { (e == self.founder).then_some(0) } else { depths.get(&a.by).map(|d| d + 1) };
-                if let Some(d) = depth.filter(|_| !depths.contains_key(&e)) {
-                    depths.insert(e, d);
-                }
-            }
-            if depths.len() == before {
-                return depths;
+        let mut let_in: HashMap<EndpointId, Vec<EndpointId>> = HashMap::new();
+        let mut next = Vec::new();
+        for a in self.admissions.values() {
+            match a.body.endpoint {
+                e if a.by != e => let_in.entry(a.by).or_default().push(e),
+                e if e == self.founder => next.push((e, 0)),
+                _ => {}
             }
         }
+        let mut depths = HashMap::new();
+        while let Some((e, depth)) = next.pop() {
+            depths.insert(e, depth);
+            next.extend(let_in.remove(&e).into_iter().flatten().map(|e| (e, depth + 1)));
+        }
+        depths
     }
 
     pub fn is_active(&self, id: &EndpointId) -> bool {
-        self.member(id).is_some_and(|m| m.active) && self.admitted().contains(id)
+        self.entry(id).is_some_and(|m| m.active) && self.admitted().contains(id)
     }
 
-    pub fn active(&self) -> impl Iterator<Item = &Member> {
+    /// The entries of the machines in the team, as they were signed.
+    fn entries(&self) -> impl Iterator<Item = &Member> {
         let admitted = self.admitted();
         self.members.values().map(|m| &m.body).filter(move |m| m.active && admitted.contains(&m.endpoint))
+    }
+
+    /// The machines in the team, each under the name it goes by. Any member can sign any machine's entry, so the name in
+    /// it is only that member's word. With a proof, the name is the proof's. Without one it is the entry's, unless an
+    /// account holds that name with a proof and the machine isn't known to be that person's (see `theirs`): then its key
+    /// is added to it, so it isn't taken for them. (So too for each machine of two accounts with one name, and for one
+    /// whose name ends in another's key, as if it were that one.) Read from what the state holds, never from the order it
+    /// came in, so every machine with the same state sees the same names.
+    pub fn active(&self) -> impl Iterator<Item = Member> + use<> {
+        let mut up: Vec<Member> = self.entries().cloned().collect();
+        let proofs: HashMap<EndpointId, Proof> = self
+            .members
+            .values()
+            .filter_map(|e| Some((e.body.endpoint, self.signed_proof(&e.body.endpoint)?)))
+            .collect();
+        // The names machines in the team hold with a proof, each with its account.
+        let held: HashSet<(&str, &str)> =
+            up.iter().filter_map(|m| proofs.get(&m.endpoint)).map(|p| (p.name.as_str(), p.sub.as_str())).collect();
+        let alone = |p: &Proof| {
+            held.contains(&(p.name.as_str(), p.sub.as_str())) && held.iter().filter(|(n, _)| *n == p.name).count() == 1
+        };
+        // The machines that go by such a name as that person's, with the name. Their signed-in machines that have left
+        // count too: the ones they let in are still theirs.
+        let mut theirs: HashMap<EndpointId, String> =
+            proofs.iter().filter(|(_, p)| alone(p)).map(|(id, p)| (*id, p.name.clone())).collect();
+        // A machine without a proof goes with them if one of them signed it in under that name. Each waits under the
+        // machines that would make it theirs, so each is looked at once, however long a chain they make.
+        let mut waiting: HashMap<EndpointId, Vec<&Member>> = HashMap::new();
+        let unproven: HashMap<EndpointId, &Member> =
+            up.iter().filter(|m| !proofs.contains_key(&m.endpoint)).map(|m| (m.endpoint, m)).collect();
+        for e in self.members.values().chain(self.admissions.values()) {
+            if let Some(m) = unproven.get(&e.body.endpoint).filter(|m| m.person == e.body.person) {
+                waiting.entry(e.by).or_default().push(m);
+            }
+        }
+        let mut next: Vec<EndpointId> = theirs.keys().copied().collect();
+        while let Some(id) = next.pop() {
+            for m in waiting.remove(&id).unwrap_or_default() {
+                if theirs.get(&id) == Some(&m.person) && !theirs.contains_key(&m.endpoint) {
+                    theirs.insert(m.endpoint, m.person.clone());
+                    next.push(m.endpoint);
+                }
+            }
+        }
+        let mut keys: HashMap<String, usize> = HashMap::new();
+        for m in &up {
+            *keys.entry(m.endpoint.fmt_short().to_string()).or_default() += 1;
+        }
+        for m in &mut up {
+            if let Some(p) = proofs.get(&m.endpoint) {
+                m.person.clone_from(&p.name);
+            }
+            let short = m.endpoint.fmt_short().to_string();
+            let anothers = |key: &str| keys.get(key).is_some_and(|n| *n > usize::from(key == short));
+            if !theirs.contains_key(&m.endpoint) && held.iter().any(|(n, _)| *n == m.person)
+                || m.person.rsplit_once('-').is_some_and(|(_, end)| anothers(end))
+            {
+                // The whole key where another's starts the same (one can be made to); no signed name is that long.
+                let key = if anothers(&short) { m.endpoint.to_string() } else { short };
+                m.person = format!("{:.50}-{key}", m.person);
+            }
+        }
+        up.into_iter()
     }
 
     pub fn people(&self) -> Vec<String> {
@@ -310,9 +407,13 @@ impl TeamState {
         p
     }
 
+    /// Signs the machine in as `person`'s, or out. Out, the entry keeps the name it has: the one a machine goes by
+    /// (`active`) can be longer than an entry's may be, and then nobody would take the news.
     pub fn put_member(&mut self, key: &SecretKey, endpoint: EndpointId, person: &str, machine: &str, active: bool) {
-        let ts = next_ts(self.member(&endpoint).map_or(0, |m| m.ts));
-        let body = Member { endpoint, person: person.into(), machine: machine.into(), active, ts };
+        let cur = self.entry(&endpoint);
+        let ts = next_ts(cur.map_or(0, |m| m.ts));
+        let person = cur.filter(|_| !active).map_or(person, |m| m.person.as_str()).to_string();
+        let body = Member { endpoint, person, machine: machine.into(), active, ts };
         let entry = Signed::new(body, key, &self.id, "member");
         if active && !self.admissions.contains_key(&endpoint.to_string()) {
             self.admissions.insert(endpoint.to_string(), entry.clone());
@@ -339,13 +440,34 @@ impl TeamState {
         self.invites.insert(body.hash.clone(), Signed::new(body, key, &self.id, "invite"));
     }
 
+    /// Ends every unused one-time invite `key`'s machine made; whether there was one. Marked as used by that machine,
+    /// not as expired: an expired one is dropped after a week (`prune_invites`), and a teammate that was away brings it
+    /// back as it was.
+    pub fn end_one_time_invites(&mut self, key: &SecretKey) -> bool {
+        let now = util::now_ms();
+        let open = |i: &&mut Signed<Invite>| {
+            i.by == key.public() && !i.body.reusable && i.body.used_by.is_none() && i.body.expires > now
+        };
+        let mut any = false;
+        for i in self.invites.values_mut().filter(open) {
+            let ended = Invite { used_by: Some(key.public()), ts: next_ts(i.body.ts), ..i.body.clone() };
+            *i = Signed::new(ended, key, &self.id, "invite");
+            any = true;
+        }
+        any
+    }
+
     pub fn invite_unused(&self, secret: &str) -> bool {
         self.invites.get(&hash(secret)).is_some_and(|i| i.body.used_by.is_none() && i.body.expires > util::now_ms())
     }
 
+    /// Who made the one-time invite `secret` is for; none for the team link, or no invite.
+    pub fn one_time_by(&self, secret: &str) -> Option<EndpointId> {
+        self.invites.get(&hash(secret)).filter(|i| !i.body.reusable).map(|i| i.by)
+    }
+
     /// Checks that `secret` admits `person` (with the joiner's verified sign-in proof, if any), and marks the invite
-    /// used by `joiner`. `owner_only`: another computer of the account holding the name is let in only by one of that
-    /// person's machines (which every build takes), not on its proof (which builds before proofs don't).
+    /// used by `joiner`; false: it was in already. `owner_only`: see `admits`.
     pub fn redeem(
         &mut self,
         key: &SecretKey,
@@ -354,20 +476,45 @@ impl TeamState {
         joiner: EndpointId,
         proof: Option<&Proof>,
         owner_only: bool,
-    ) -> Result<()> {
-        let h = hash(secret);
-        let signed = self.invites.get(&h).ok_or_else(|| anyhow!("unknown invite"))?;
+    ) -> Result<bool> {
+        let Some(inv) = self.admits(&key.public(), secret, person, joiner, proof, owner_only)? else {
+            return Ok(false);
+        };
+        if !inv.reusable {
+            let used = Invite { used_by: Some(joiner), ts: next_ts(inv.ts), ..inv };
+            self.invites.insert(hash(secret), Signed::new(used, key, &self.id, "invite"));
+        }
+        Ok(true)
+    }
+
+    /// The invite that `secret` admits `person` with, at the machine `me`; none if `joiner` got in with it before.
+    /// `owner_only`: another computer of the account holding the name is let in only by one of that person's machines
+    /// (which every build takes), not on its proof (which builds before proofs don't).
+    pub fn admits(
+        &self,
+        me: &EndpointId,
+        secret: &str,
+        person: &str,
+        joiner: EndpointId,
+        proof: Option<&Proof>,
+        owner_only: bool,
+    ) -> Result<Option<Invite>> {
+        let signed = self.invites.get(&hash(secret)).ok_or_else(|| anyhow!("unknown invite"))?;
         let (inv, signer) = (signed.body.clone(), signed.by);
         if !self.is_active(&signer) {
             bail!("this invite was made by a machine that has left the team; ask for a new one");
         }
         match inv.used_by {
-            // A retry by a machine that got in with it (its first reply was lost) is fine; anyone else isn't.
-            Some(u) if u == joiner && self.is_active(&joiner) => return Ok(()),
+            // A retry by a machine that got in with it (its first reply was lost) is fine, and signs nothing again:
+            // the first time did. Anyone else isn't.
+            Some(u) if u == joiner && self.is_active(&joiner) => return Ok(None),
             Some(_) => bail!("this invite was already used; ask for a new one"),
             None => {}
         }
-        if inv.expires <= util::now_ms() {
+        // The team's link is the one the state names. Its invite entry doesn't decide it: a machine that was away, or
+        // that replaced the link at the same moment as another, still carries the entry of a link that was replaced.
+        let replaced = inv.reusable && self.link_secret() != Some(secret);
+        if replaced || inv.expires <= util::now_ms() {
             bail!(if inv.reusable {
                 "this team link was replaced; ask for the new one"
             } else {
@@ -376,27 +523,33 @@ impl TeamState {
         }
         match &inv.person {
             Some(p) if p != person => bail!("this invite is for {p}'s own machines"),
-            // Only a person's own machines can add another of theirs (see `may_take`).
-            Some(p) if self.member(&key.public()).is_none_or(|m| &m.person != p) => {
+            // Only a person's own machines can add another of theirs (see `may_take`), on an invite one of theirs made.
+            Some(p) if self.member(&signer).is_none_or(|m| m.person != *p) => {
+                bail!("this invite for {p}'s own machines wasn't made by one of them")
+            }
+            Some(p) if self.member(me).is_none_or(|m| m.person != *p) => {
                 bail!("only one of {p}'s machines can let this one in; try again while one is online")
             }
             Some(_) => {}
             // Another computer of the account that holds the name may join under it.
             None if proof.is_some_and(|p| self.same_account(person, p, &joiner)) => {
-                if owner_only && self.member(&key.public()).is_none_or(|m| m.person != person) {
+                if owner_only && self.member(me).is_none_or(|m| m.person != person) {
                     bail!("only one of {person}'s own computers lets this one in as {person} ({SAME_ACCOUNT})")
                 }
             }
-            None if self.active().any(|m| m.person == person && m.endpoint != joiner) => {
+            // Also a name nobody goes by now: one another account has a proof for, and for a joiner without a proof one
+            // that only an entry has, which the others would refuse it for (`may_take`).
+            None if self.active().any(|m| m.person == person && m.endpoint != joiner)
+                || self.entries().filter(|m| m.endpoint != joiner).any(|m| {
+                    self.signed_proof(&m.endpoint).is_some_and(|q| q.name == person)
+                        || m.person == person && proof.is_none_or(|p| p.name != person)
+                }) =>
+            {
                 bail!("'{person}' is already in this team; join with another name (--as)")
             }
             None => {}
         }
-        if !inv.reusable {
-            let used = Invite { used_by: Some(joiner), ts: next_ts(inv.ts), ..inv };
-            self.invites.insert(h, Signed::new(used, key, &self.id, "invite"));
-        }
-        Ok(())
+        Ok(Some(inv))
     }
 
     /// Merges another copy of the state; true if anything changed.
@@ -416,29 +569,31 @@ impl TeamState {
                 self.attest(&id, jws);
             }
         }
-        // Then admissions: they decide who may sign everything else. One admission can vouch for the signer of
-        // another, so repeat until nothing new lands.
-        loop {
-            let admitted = self.admitted();
-            let mut added = false;
-            for (k, a) in &other.admissions {
-                if self.admissions.contains_key(k)
-                    || *k != a.body.endpoint.to_string()
-                    || !a.body.active
-                    || !plausible(a.body.ts)
-                {
-                    continue;
-                }
-                let vouched = if a.by == a.body.endpoint { a.by == self.founder } else { admitted.contains(&a.by) };
-                if vouched && a.verify(&self.id, "member") {
-                    self.admissions.insert(k.clone(), a.clone());
-                    added = true;
-                }
+        // Then admissions: they decide who may sign everything else. One whose signer isn't admitted yet waits for that
+        // signer's own, so each is looked at once, however long a chain they make.
+        let admitted = self.admitted();
+        let mut vouched = Vec::new();
+        let mut waiting: HashMap<EndpointId, Vec<&Signed<Member>>> = HashMap::new();
+        for (k, a) in &other.admissions {
+            let e = a.body.endpoint;
+            if self.admissions.contains_key(k) || *k != e.to_string() || !a.body.active || !plausible(a.body.ts) {
+                continue;
             }
-            if !added {
-                break;
+            if a.by == e {
+                // Only the founder lets itself in.
+                vouched.extend((e == self.founder).then_some(a));
+            } else if admitted.contains(&a.by) {
+                vouched.push(a);
+            } else {
+                waiting.entry(a.by).or_default().push(a);
             }
-            changed = true;
+        }
+        while let Some(a) = vouched.pop() {
+            if a.verify(&self.id, "member") {
+                self.admissions.insert(a.body.endpoint.to_string(), a.clone());
+                vouched.extend(waiting.remove(&a.body.endpoint).unwrap_or_default());
+                changed = true;
+            }
         }
         let depths = self.admission_depths();
         let admitted: HashSet<EndpointId> = depths.keys().copied().collect();
@@ -462,7 +617,7 @@ impl TeamState {
             }
             // A person's name belongs to their machines: a machine can't take a name another active machine has,
             // unless a machine of that person vouches for it (adding another of their own machines).
-            if e.body.active && !self.may_take(&e.body.person, &e.body.endpoint, &e.by) {
+            if e.body.active && !self.may_take(e, &admitted) {
                 continue;
             }
             if admitted.contains(&e.by) && e.verify(&self.id, "member") {
@@ -505,9 +660,9 @@ impl TeamState {
             if *key == entry.by.to_string()
                 && admitted.contains(&entry.by)
                 && plausible(entry.body.ts)
-                && entry.verify(&self.id, "anchor")
                 && (entry.body.endpoint.is_none() || entry.body.authority.is_none())
                 && newer(entry.body.ts, &entry.sig, self.anchors.get(key).map(|e| (e.body.ts, e.sig.as_str())))
+                && entry.verify(&self.id, "anchor")
             {
                 self.anchors.insert(key.clone(), entry.clone());
                 changed = true;
@@ -540,11 +695,31 @@ impl TeamState {
         Ok(s)
     }
 
-    /// Drops invites that expired more than a week ago.
+    /// Drops invites that expired more than a week ago. A replaced team link's expired entry stays: it is all that
+    /// keeps a build from before `redeem` asked which link is the team's from taking the link back from a machine
+    /// that was away when it was replaced.
     pub fn prune_invites(&mut self) {
         let cutoff = util::now_ms() - 7 * 86_400_000;
-        self.invites.retain(|_, i| i.body.expires > cutoff);
+        self.invites.retain(|_, i| i.body.reusable || i.body.expires > cutoff);
     }
+}
+
+/// `url` as a relay's address, if it is one: what `relay` takes.
+pub fn relay_url(url: &str) -> Option<RelayUrl> {
+    url.parse::<RelayUrl>().ok()
+}
+
+/// An invite's secret, for a link: nobody can find it from its hash, which the team state holds.
+pub fn random_secret() -> String {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).expect("system randomness");
+    HEXLOWER.encode(&raw)
+}
+
+/// Whether `secret` can go in a link (see `Ticket::encode`): 16 bytes, in hex. The team link's is signed by a
+/// member's machine, like the relay.
+pub fn fits_a_link(secret: &str) -> bool {
+    HEXLOWER.decode(secret.as_bytes()).is_ok_and(|b| b.len() == 16)
 }
 
 pub fn hash(secret: &str) -> String {
@@ -644,12 +819,12 @@ fn holds_ticket(word: &str) -> bool {
 }
 
 /// Characters that show as nothing (Unicode's default-ignorable ones, a zero-width space or a direction mark among
-/// them), and a Markdown escape's `\`.
+/// them), and a Markdown escape's `\`: what a message drops (`util::hidden`), and the joiners and selectors it keeps
+/// for emoji and scripts, which a link has none of.
 fn unseen(c: char) -> bool {
-    matches!(c, '\\' | '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
-        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
-        | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{1BCA0}'..='\u{1BCA3}'
-        | '\u{E0000}'..='\u{E0FFF}')
+    util::hidden(c)
+        || matches!(c, '\\' | '\u{034F}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}')
+        || matches!(c, '\u{200C}'..='\u{200D}' | '\u{FE00}'..='\u{FE0F}')
 }
 
 /// What a ticket starts with. The payload after it is shared with every peer (and earlier builds): never change it.
@@ -815,6 +990,7 @@ mod tests {
             request: "please rename billing".into(),
             note: "ok".into(),
             at: 1,
+            images: None,
         };
         let signed = Signed::new(approval, &k, "acme", "approval");
         assert!(signed.verify("acme", "approval"));
@@ -825,6 +1001,9 @@ mod tests {
             |a: &mut crate::proto::Approval| a.asker = "mallory/api".into(),
             |a: &mut crate::proto::Approval| a.approved = false,
             |a: &mut crate::proto::Approval| a.request = "drop the table".into(),
+            |a: &mut crate::proto::Approval| {
+                a.images = Some(crate::proto::SeenImages { sent: 1, shown: vec!["0".repeat(64)] })
+            },
         ] {
             let mut forged = signed.clone();
             change(&mut forged.body);
@@ -833,10 +1012,8 @@ mod tests {
         let mut wrong = signed.clone();
         wrong.by = key().public();
         assert!(!wrong.verify("acme", "approval"));
-    }
-
-    fn random_secret() -> String {
-        crate::invite::secret(&crate::invite::generate())
+        // Without images it is signed as before there were any, so an older engine still verifies it.
+        assert!(!serde_json::to_string(&signed).unwrap().contains("images"));
     }
 
     #[test]
@@ -911,6 +1088,38 @@ mod tests {
         s.put_member(&b, d.public(), "sam", "nuc", true);
         let sd = TeamState::verified(&s).unwrap();
         assert!(sd.is_active(&d.public()) && sd.is_active(&b.public()) && !sd.is_active(&f.public()));
+    }
+
+    /// Any member can sign a long chain of admissions, each machine letting in the next, and every teammate merges it.
+    #[test]
+    fn a_long_chain_of_admissions_is_merged_whole_and_quickly() {
+        let keys: Vec<SecretKey> = (0..400).map(|_| key()).collect();
+        let mut s = TeamState::found("vibes", "alex", "m0", &keys[0]);
+        assert!(s.attest(&keys[0].public(), &proof("u_alex", "alex", &keys[0])));
+        let mut peer = TeamState::verified(&s).unwrap();
+        for (i, k) in keys.windows(2).enumerate() {
+            s.put_member(&k[0], k[1].public(), "alex", &format!("m{}", i + 1), true);
+        }
+        let start = std::time::Instant::now();
+        assert!(peer.merge(&s).unwrap() && !peer.merge(&s).unwrap());
+        let newcomer = TeamState::verified(&s).unwrap();
+        // Half a second in a debug build; over a minute when each link cost a walk over all of them.
+        assert!(start.elapsed().as_secs() < 20, "took {:?}", start.elapsed());
+        for t in [&peer, &newcomer] {
+            let depths = t.admission_depths();
+            assert!(keys.iter().enumerate().all(|(i, k)| depths.get(&k.public()) == Some(&i)));
+            assert_eq!(t.active().filter(|m| m.person == "alex").count(), keys.len());
+        }
+
+        // A bad signature or a gap in the chain leaves out everyone after it.
+        let mut forged = s.clone();
+        let link = forged.admissions.get_mut(&keys[200].public().to_string()).unwrap();
+        link.sig = "00".repeat(64);
+        let kept = TeamState::verified(&forged).unwrap();
+        assert_eq!((kept.active().count(), kept.admissions.len()), (200, 200));
+        s.admissions.remove(&keys[200].public().to_string());
+        let kept = TeamState::verified(&s).unwrap();
+        assert_eq!((kept.active().count(), kept.admissions.len()), (200, 200));
     }
 
     #[test]
@@ -996,8 +1205,23 @@ mod tests {
         assert!(s.redeem(&a, &open, "alex", b.public(), None, false).is_err());
         let mine = random_secret();
         s.invite(&a, &mine, 24, Some("alex".into()));
-        assert!(s.redeem(&a, &mine, "alice", b.public(), None, false).is_err());
+        let e = s.redeem(&a, &mine, "alice", b.public(), None, false).unwrap_err().to_string();
+        assert_eq!(crate::proto::invited_person(&e).as_deref(), Some("alex"), "{e}");
         s.redeem(&a, &mine, "alex", b.public(), None, false).unwrap();
+    }
+
+    #[test]
+    fn an_invite_for_alexs_own_machines_counts_only_if_one_of_them_made_it() {
+        let (a, b, c) = (key(), key(), key());
+        let mut s = TeamState::found("vibes", "alex", "mbp", &a);
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        s.put_member(&a, b.public(), "bob", "xps", true);
+        // bob's machine, modified, makes one for alex's machines and has a key of his ask alex's machine with it.
+        let forged = random_secret();
+        s.invite(&b, &forged, 24, Some("alex".into()));
+        let err = s.redeem(&a, &forged, "alex", c.public(), None, false).unwrap_err().to_string();
+        assert!(err.contains("wasn't made by one of them"), "{err}");
+        assert!(s.entry(&c.public()).is_none());
     }
 
     #[test]
@@ -1315,6 +1539,57 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_team_link_stays_replaced_when_its_expired_entry_is_gone() {
+        let (a, b, d) = (key(), key(), key());
+        let mut s = TeamState::found("vibes", "alex", "mbp", &a);
+        let link = s.link_secret().unwrap().to_string();
+        s.redeem(&a, &link, "alice", b.public(), None, false).unwrap();
+        s.put_member(&a, b.public(), "alice", "xps", true);
+        // b's copy: b was offline when the link was replaced.
+        let stale = s.clone();
+        s.new_link(&a);
+        // Eight days on, the replaced link's expired entry is as old as the invites that are dropped.
+        let h = hash(&link);
+        let old = s.invites[&h].body.clone();
+        let aged = Invite { expires: util::now_ms() - 8 * 86_400_000, ts: next_ts(old.ts), ..old };
+        s.invites.insert(h.clone(), Signed::new(aged, &a, &s.id, "invite"));
+        s.prune_invites();
+        assert!(s.invites[&h].body.expires <= util::now_ms(), "kept: it is all an earlier build goes by");
+        // An earlier build dropped it, and b comes back with the link's first entry.
+        s.invites.remove(&h);
+        assert!(s.merge(&stale).unwrap());
+        assert!(s.invites[&h].body.expires > util::now_ms());
+        let err = s.redeem(&a, &link, "dee", d.public(), None, false).unwrap_err().to_string();
+        assert_eq!(err, "this team link was replaced; ask for the new one");
+        let fresh = s.link_secret().unwrap().to_string();
+        s.redeem(&a, &fresh, "dee", d.public(), None, false).unwrap();
+    }
+
+    #[test]
+    fn two_machines_replacing_the_team_link_at_once_leave_one_link() {
+        let (a, b, d) = (key(), key(), key());
+        let mut on_a = TeamState::found("vibes", "alex", "mbp", &a);
+        let first = on_a.link_secret().unwrap().to_string();
+        on_a.put_member(&a, b.public(), "alice", "xps", true);
+        let mut on_b = on_a.clone();
+        on_a.new_link(&a);
+        on_b.new_link(&b);
+        let made: Vec<String> = [&on_a, &on_b].iter().map(|s| s.link_secret().unwrap().to_string()).collect();
+        on_a.merge(&on_b.clone()).unwrap();
+        on_b.merge(&on_a.clone()).unwrap();
+        let link = on_a.link_secret().unwrap().to_string();
+        assert_eq!(on_b.link_secret(), Some(link.as_str()));
+        let lost = made.iter().find(|s| **s != link).expect("two links were made");
+        for s in [&mut on_a, &mut on_b] {
+            for gone in [&first, lost] {
+                let err = s.redeem(&a, gone, "dee", d.public(), None, false).unwrap_err().to_string();
+                assert_eq!(err, "this team link was replaced; ask for the new one");
+            }
+            s.redeem(&a, &link, "dee", d.public(), None, false).unwrap();
+        }
+    }
+
+    #[test]
     fn links_are_rn1_and_tincan1_links_still_work() {
         let t = Ticket {
             team: "00112233445566778899aabbccddeeff".into(),
@@ -1357,11 +1632,12 @@ mod tests {
         );
         assert!(!s.attest(&b.public(), &forged));
         assert_eq!(s.verified_people().into_iter().collect::<Vec<_>>(), [("alex".into(), "u_alex".into())]);
-        // A proof for a name the machine doesn't go by doesn't verify the person.
+        // With a proof, the machine goes by the proof's name, whatever name its entry has.
         let mut other = s.clone();
         other.attestations.insert(b.public().to_string(), proof("u_x", "bob", &b));
         assert!(s.merge(&other).unwrap());
-        assert!(!s.verified_people().contains_key("alice") && !s.verified_people().contains_key("bob"));
+        assert_eq!(s.member(&b.public()).unwrap().person, "bob");
+        assert!(!s.verified_people().contains_key("alice") && s.verified_people().contains_key("bob"));
         // Peers drop proofs that don't verify.
         let mut bad = s.clone();
         bad.attestations.insert(a.public().to_string(), forged.clone());
@@ -1421,6 +1697,503 @@ mod tests {
         let e = key();
         let err = s.redeem(&a, &link, "alice", e.public(), Some(&p("u_alice", "alice", &e)), false).unwrap_err();
         assert!(err.to_string().contains("already in this team"), "{err}");
+    }
+
+    #[test]
+    fn a_teammate_cannot_take_a_verified_name_by_renaming_its_machine() {
+        let (a, b, c) = (key(), key(), key());
+        let mut s = TeamState::found("vibes", "alex", "mbp", &a);
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        s.put_member(&a, b.public(), "bob", "xps", true);
+        // bob's machine, modified, renames alex's machine, then lets in a key of its own as alex.
+        let mut evil = s.clone();
+        evil.put_member(&b, a.public(), "alex-old", "mbp", true);
+        evil.put_member(&b, c.public(), "alex", "mbp", true);
+        s.merge(&evil).unwrap();
+        let alex: Vec<_> = s.active().filter(|m| m.person == "alex").map(|m| m.endpoint).collect();
+        assert_eq!(alex, [a.public()], "alex's name stays on alex's machine");
+        assert!(s.verified_people().contains_key("alex"));
+        // Taking alex's machine out still works, and so does a new name its proof backs.
+        let mut out = s.clone();
+        out.put_member(&b, a.public(), "alex", "mbp", false);
+        assert!(s.clone().merge(&out).unwrap());
+        let mut renamed = s.clone();
+        let mut claims = crate::proof::tests::claims("u_alex", "alexa", &a.public());
+        claims["iat"] = (claims["iat"].as_i64().unwrap() + 1).into();
+        let later =
+            crate::proof::tests::sign_with(crate::proof::tests::signer(), crate::proof::tests::header(), claims);
+        assert!(renamed.attest(&a.public(), &later));
+        renamed.put_member(&b, a.public(), "alexa", "mbp", true);
+        let mut t = s.clone();
+        t.merge(&renamed).unwrap();
+        assert_eq!(t.member(&a.public()).unwrap().person, "alexa");
+    }
+
+    #[test]
+    fn a_verified_name_cannot_be_renamed_through_an_inactive_entry() {
+        let (a, b) = (key(), key());
+        let mut s = TeamState::found("vibes", "alex", "mbp", &a);
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        s.put_member(&a, b.public(), "bob", "xps", true);
+        // bob's machine, modified, renames alex's machine while it is out, then brings it back under the new name.
+        let mut out = s.clone();
+        sign_out(&mut out, &b, a.public(), "x");
+        s.merge(&out).unwrap();
+        let mut back = s.clone();
+        back.put_member(&b, a.public(), "alex-old", "mbp", true);
+        s.merge(&back).unwrap();
+        // Back in, it is still alex's machine, under alex's name.
+        assert_eq!(s.member(&a.public()).unwrap().person, "alex");
+        assert!(s.active().all(|m| m.person != "alex-old"));
+    }
+
+    #[test]
+    fn a_removal_lands_whatever_name_it_is_signed_with() {
+        let (f, b, k, d, a, c) = (key(), key(), key(), key(), key(), key());
+        let mut s = TeamState::found("vibes", "fred", "box", &f);
+        s.put_member(&f, b.public(), "bob", "xps", true);
+        s.put_member(&f, k.public(), "carol", "lap", true);
+        s.put_member(&f, d.public(), "dave", "nuc", true);
+        s.put_member(&f, a.public(), "alex", "mbp", true);
+        let (mut carol, mut dave) = (s.clone(), s.clone());
+        // alex signs in after joining; dave hears of it, carol hears bob's rename of alex's machine first.
+        let mut alexs = s.clone();
+        alexs.attest(&a.public(), &proof("u_alex", "alex", &a));
+        dave.merge(&alexs).unwrap();
+        let mut evil = s.clone();
+        evil.put_member(&b, a.public(), "alex-old", "mbp", true);
+        evil.put_member(&b, c.public(), "alex", "mbp", true);
+        carol.merge(&evil).unwrap();
+        carol.merge(&alexs).unwrap();
+        // carol takes alex's machine out, under the name she has for it (as `remove` does): everyone takes that.
+        let seen = carol.member(&a.public()).unwrap().clone();
+        sign_out(&mut carol, &k, a.public(), &seen.person);
+        dave.merge(&carol).unwrap();
+        alexs.merge(&carol).unwrap();
+        assert!(!dave.is_active(&a.public()) && !alexs.is_active(&a.public()));
+    }
+
+    /// alex's machine is `a`, alex's name proven; bob's is `b`. A rename to `alexa` with its newer proof, the proof alone,
+    /// bob's rename to `third` (stamped later than the legitimate one), and taking alex's machine out and in again.
+    fn rename_race() -> (TeamState, SecretKey, [TeamState; 5]) {
+        let (a, b) = (key(), key());
+        let mut s = TeamState::found("vibes", "alex", "mbp", &a);
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        s.put_member(&a, b.public(), "bob", "xps", true);
+        let signed = |person: &str, active: bool, dt: i64| {
+            let mut e = s.clone();
+            let ts = s.member(&a.public()).unwrap().ts + dt;
+            let body = Member { endpoint: a.public(), person: person.into(), machine: "mbp".into(), active, ts };
+            e.members.insert(a.public().to_string(), Signed::new(body, &b, &s.id, "member"));
+            e
+        };
+        let mut claims = crate::proof::tests::claims("u_alex", "alexa", &a.public());
+        claims["iat"] = (claims["iat"].as_i64().unwrap() + 1).into();
+        let newer =
+            crate::proof::tests::sign_with(crate::proof::tests::signer(), crate::proof::tests::header(), claims);
+        let mut proof_only = s.clone();
+        proof_only.attest(&a.public(), &newer);
+        let mut renamed = signed("alexa", true, 14);
+        renamed.attest(&a.public(), &newer);
+        let events =
+            [proof_only, signed("third", true, 15), signed("alex", false, 12), signed("alex", true, 13), renamed];
+        (s, a, events)
+    }
+
+    #[test]
+    fn a_newer_proof_opens_no_window_for_another_name() {
+        let (s, a, [proof_only, third, _, _, renamed]) = rename_race();
+        // The new proof first, then bob's rename, then the legitimate one; and the other way round.
+        let (mut x, mut y) = (s.clone(), s.clone());
+        for e in [&proof_only, &third, &renamed] {
+            x.merge(e).unwrap();
+        }
+        for e in [&renamed, &third, &proof_only] {
+            y.merge(e).unwrap();
+        }
+        assert_eq!(x.member(&a.public()).unwrap().person, "alexa");
+        assert_eq!(y.members, x.members);
+    }
+
+    #[test]
+    fn a_proof_arriving_after_a_rename_names_the_machine_as_everywhere_else() {
+        let (a, b) = (key(), key());
+        let mut s = TeamState::found("vibes", "alex", "mbp", &a);
+        s.put_member(&a, b.public(), "bob", "xps", true);
+        let mut proven = s.clone();
+        proven.attest(&a.public(), &proof("u_alex", "alex", &a));
+        let mut renamed = s.clone();
+        renamed.put_member(&b, a.public(), "other", "mbp", true);
+        // One teammate has alex's proof before bob's rename arrives, the other only after.
+        let (mut early, mut late) = (proven.clone(), s.clone());
+        early.merge(&renamed).unwrap();
+        late.merge(&renamed).unwrap();
+        late.merge(&proven).unwrap();
+        assert_eq!(early.members, late.members);
+        assert_eq!(late.member(&a.public()).unwrap().person, "alex");
+        assert!(late.verified_people().contains_key("alex"));
+    }
+
+    #[test]
+    fn a_newcomer_sees_a_renamed_machine_under_its_proofs_name() {
+        let (a, b) = (key(), key());
+        let mut s = TeamState::found("vibes", "alex", "mbp", &a);
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        s.put_member(&a, b.public(), "bob", "xps", true);
+        s.put_member(&b, a.public(), "other", "mbp", true);
+        let newcomer = TeamState::verified(&s).unwrap();
+        assert_eq!(newcomer.member(&a.public()).unwrap().person, "alex");
+        assert!(newcomer.has_proof(&a.public()) && newcomer.verified_people().contains_key("alex"));
+    }
+
+    #[test]
+    fn a_rename_race_ends_the_same_in_every_order() {
+        let (s, a, events) = rename_race();
+        let mut orders: Vec<Vec<usize>> = vec![vec![]];
+        for _ in 0..events.len() {
+            orders = orders
+                .iter()
+                .flat_map(|o| (0..events.len()).filter(|i| !o.contains(i)).map(|i| [&o[..], &[i]].concat()))
+                .collect();
+        }
+        let ends: Vec<TeamState> = orders
+            .iter()
+            .map(|o| {
+                let mut x = s.clone();
+                for &i in o {
+                    x.merge(&events[i]).unwrap();
+                }
+                x
+            })
+            .collect();
+        assert_eq!(ends.len(), 120);
+        for (x, o) in ends.iter().zip(&orders) {
+            assert_eq!(x.members, ends[0].members, "order {o:?}");
+            assert_eq!(x.member(&a.public()).unwrap().person, x.proof(&a.public()).unwrap().name, "order {o:?}");
+        }
+    }
+
+    /// Who goes by `person`, in endpoint order.
+    fn holders(s: &TeamState, person: &str) -> Vec<EndpointId> {
+        let mut v: Vec<_> = s.active().filter(|m| m.person == person).map(|m| m.endpoint).collect();
+        v.sort();
+        v
+    }
+
+    /// fred's team, with bob, carol and dave in it.
+    fn four(f: &SecretKey, b: &SecretKey, k: &SecretKey, d: &SecretKey) -> TeamState {
+        let mut s = TeamState::found("vibes", "fred", "box", f);
+        s.put_member(f, b.public(), "bob", "xps", true);
+        s.put_member(f, k.public(), "carol", "lap", true);
+        s.put_member(f, d.public(), "dave", "nuc", true);
+        s
+    }
+
+    /// `id`'s machine taken out by `by`, signed with `person` (as a modified build may sign it).
+    fn sign_out(s: &mut TeamState, by: &SecretKey, id: EndpointId, person: &str) {
+        let m = s.entry(&id).unwrap().clone();
+        let body = Member { person: person.into(), active: false, ts: next_ts(m.ts), ..m };
+        s.members.insert(id.to_string(), Signed::new(body, by, &s.id, "member"));
+    }
+
+    #[test]
+    fn a_rename_without_the_proof_doesnt_hand_a_verified_name_over() {
+        let (f, b, k, d, a, c) = (key(), key(), key(), key(), key(), key());
+        let mut s = four(&f, &b, &k, &d);
+        s.put_member(&f, a.public(), "alex", "mbp", true);
+        let mut carol = s.clone();
+        // alex signs in after joining. bob's machine, modified, sends carol a rename of alex's machine and a key of its
+        // own as alex, leaving the proof out; carol hears of the proof only later.
+        let mut alexs = s.clone();
+        alexs.attest(&a.public(), &proof("u_alex", "alex", &a));
+        let mut evil = s.clone();
+        evil.put_member(&b, a.public(), "alex-old", "mbp", true);
+        evil.put_member(&b, c.public(), "alex", "mbp", true);
+        carol.merge(&evil).unwrap();
+        carol.merge(&alexs).unwrap();
+        assert!(!holders(&carol, "alex").contains(&c.public()), "bob's key isn't alex");
+        assert_eq!(holders(&carol, "alex"), [a.public()]);
+        // bob's key is still in the team, as it is for older builds, under a name that isn't alex's.
+        let shown = carol.member(&c.public()).unwrap().person;
+        assert_eq!(shown, format!("alex-{}", c.public().fmt_short()));
+        assert!(carol.is_active(&c.public()) && !carol.verified_people().contains_key(&shown));
+    }
+
+    #[test]
+    fn a_teammate_away_at_a_join_isnt_shown_another_key_under_the_name() {
+        let (f, b, k, d, a, c) = (key(), key(), key(), key(), key(), key());
+        let s = four(&f, &b, &k, &d);
+        let mut carol = s.clone();
+        let mut freds = s.clone();
+        freds.attest(&a.public(), &proof("u_alex", "alex", &a));
+        freds.put_member(&f, a.public(), "alex", "mbp", true);
+        // bob passes fred's news on to carol without the proof, renamed, with a key of his own as alex.
+        let mut evil = freds.clone();
+        evil.attestations.clear();
+        evil.put_member(&b, a.public(), "alex-old", "mbp", true);
+        evil.put_member(&b, c.public(), "alex", "mbp", true);
+        carol.merge(&evil).unwrap();
+        carol.merge(&freds).unwrap();
+        assert!(!holders(&carol, "alex").contains(&c.public()));
+        // Or bob's key gets to carol first as alex, and alex's machine only after: the name is still alex's.
+        let mut carol = s.clone();
+        let mut first = s.clone();
+        first.put_member(&b, c.public(), "alex", "mbp", true);
+        carol.merge(&first).unwrap();
+        carol.merge(&freds).unwrap();
+        assert_eq!(holders(&carol, "alex"), [a.public()]);
+    }
+
+    #[test]
+    fn a_newcomer_let_in_with_a_renamed_roster_doesnt_take_it() {
+        let (f, b, k, d, a, c) = (key(), key(), key(), key(), key(), key());
+        let mut s = four(&f, &b, &k, &d);
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        s.put_member(&f, a.public(), "alex", "mbp", true);
+        let mut evil = s.clone();
+        evil.attestations.remove(&a.public().to_string());
+        evil.put_member(&b, a.public(), "alex-old", "mbp", true);
+        evil.put_member(&b, c.public(), "alex", "mbp", true);
+        let mut newcomer = TeamState::verified(&evil).unwrap();
+        newcomer.merge(&s).unwrap();
+        assert!(!holders(&newcomer, "alex").contains(&c.public()));
+    }
+
+    #[test]
+    fn signing_a_verified_machines_entry_doesnt_make_a_key_go_with_it() {
+        let (f, b, k, d, a, c) = (key(), key(), key(), key(), key(), key());
+        let mut s = four(&f, &b, &k, &d);
+        s.put_member(&f, a.public(), "alex", "mbp", true);
+        let mut alexs = s.clone();
+        alexs.attest(&a.public(), &proof("u_alex", "alex", &a));
+        // bob lets a key of his in as alex, and that key signs alex's machine over to another name.
+        let mut evil = s.clone();
+        evil.put_member(&b, c.public(), "alex2", "mbp", true);
+        evil.put_member(&c, a.public(), "alex-old", "mbp", true);
+        evil.put_member(&b, c.public(), "alex", "mbp", true);
+        let mut carol = s.clone();
+        carol.merge(&evil).unwrap();
+        carol.merge(&alexs).unwrap();
+        assert!(!holders(&carol, "alex").contains(&c.public()), "the last signer of alex's entry isn't alex's");
+    }
+
+    #[test]
+    fn a_persons_machine_from_before_sign_in_has_the_name_once_a_signed_in_one_signs_it() {
+        let (f, b, k, d) = (key(), key(), key(), key());
+        let (desk, lap, tower) = (key(), key(), key());
+        let mut s = four(&f, &b, &k, &d);
+        // alex's desk, never signed in, lets in alex's laptop, signed in, and then the tower, not signed in. Only the
+        // laptop's word counts for alex: the desk and the tower go by their keys.
+        s.put_member(&f, desk.public(), "alex", "desk", true);
+        s.attest(&lap.public(), &proof("u_alex", "alex", &lap));
+        s.put_member(&desk, lap.public(), "alex", "laptop", true);
+        s.put_member(&desk, tower.public(), "alex", "tower", true);
+        assert_eq!(holders(&s, "alex"), [lap.public()]);
+        assert_eq!(s.member(&desk.public()).unwrap().person, format!("alex-{}", desk.public().fmt_short()));
+        // The laptop signs the desk in under the name: the desk is alex's, and so is the tower it let in.
+        s.put_member(&lap, desk.public(), "alex", "desk", true);
+        assert_eq!(holders(&s, "alex").len(), 3);
+        assert_eq!(TeamState::verified(&s).unwrap().active().count(), s.active().count());
+    }
+
+    #[test]
+    fn a_key_placed_before_alex_joined_is_not_alex_by_letting_alex_in() {
+        let (f, b, k, d, c, a) = (key(), key(), key(), key(), key(), key());
+        let mut s = four(&f, &b, &k, &d);
+        // bob lets in a key of his as alex before alex has joined, and gives alex a link to it alone. alex signs in and
+        // joins through it.
+        s.put_member(&b, c.public(), "alex", "pi", true);
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        s.put_member(&c, a.public(), "alex", "mbp", true);
+        assert_eq!(holders(&s, "alex"), [a.public()]);
+        assert_eq!(s.member(&c.public()).unwrap().person, format!("alex-{}", c.public().fmt_short()));
+    }
+
+    #[test]
+    fn a_name_held_with_a_proof_wins_over_a_machine_holding_it_without() {
+        let (f, b, k, d, x, y) = (key(), key(), key(), key(), key(), key());
+        let mut s = four(&f, &b, &k, &d);
+        s.put_member(&f, x.public(), "sam", "a", true);
+        // Two machines let in as sam at about the same time, one signed in to Reason as sam: every machine ends with
+        // that one as sam, whichever it heard of first. The other stays in, with its key added to the name, where it was
+        // heard of first; elsewhere its entry is refused, as before.
+        let mut signed = s.clone();
+        signed.members.remove(&x.public().to_string());
+        signed.admissions.remove(&x.public().to_string());
+        signed.attest(&y.public(), &proof("u_sam", "sam", &y));
+        signed.put_member(&b, y.public(), "sam", "b", true);
+        let (mut p, mut q) = (s.clone(), signed.clone());
+        p.merge(&signed).unwrap();
+        q.merge(&s).unwrap();
+        assert_eq!(holders(&p, "sam"), [y.public()]);
+        assert_eq!(holders(&q, "sam"), [y.public()]);
+        assert_eq!(p.member(&x.public()).unwrap().person, format!("sam-{}", x.public().fmt_short()));
+        assert!(q.member(&x.public()).is_none() && q.is_active(&y.public()) && p.is_active(&y.public()));
+    }
+
+    #[test]
+    fn a_machine_alexs_let_in_as_someone_else_cannot_be_signed_over_to_alex() {
+        let (a, b, k) = (key(), key(), key());
+        let mut s = TeamState::found("vibes", "alex", "mbp", &a);
+        s.put_member(&a, b.public(), "bob", "xps", true);
+        s.put_member(&a, k.public(), "carol", "lap", true);
+        let mut carol = s.clone();
+        // bob's machine, let in by alex's, gets a key of bob's to sign it over to alex before carol has alex's proof.
+        let mut evil = s.clone();
+        let c = key();
+        evil.put_member(&b, a.public(), "alex-old", "mbp", true);
+        evil.put_member(&b, c.public(), "bobs", "pi", true);
+        evil.put_member(&c, b.public(), "alex", "xps", true);
+        carol.merge(&evil).unwrap();
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        carol.merge(&s).unwrap();
+        assert_eq!(holders(&carol, "alex"), [a.public()]);
+    }
+
+    #[test]
+    fn a_machine_that_let_alexs_in_cannot_be_signed_over_to_alex() {
+        let (b, a, c) = (key(), key(), key());
+        // bob's machine let alex's in, as any teammate's may.
+        let mut s = TeamState::found("vibes", "bob", "xps", &b);
+        s.put_member(&b, a.public(), "alex", "mbp", true);
+        s.put_member(&b, c.public(), "bobs", "pi", true);
+        s.put_member(&b, a.public(), "alex-old", "mbp", true);
+        s.put_member(&c, b.public(), "alex", "xps", true);
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        assert_eq!(holders(&s, "alex"), [a.public()]);
+    }
+
+    #[test]
+    fn a_renamed_machines_account_still_gets_its_other_computer_in() {
+        let (f, b, k, d, a, c, a2) = (key(), key(), key(), key(), key(), key(), key());
+        let mut s = four(&f, &b, &k, &d);
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        s.put_member(&f, a.public(), "alex", "mbp", true);
+        s.put_member(&b, a.public(), "alex-old", "mbp", true);
+        s.put_member(&b, c.public(), "alex", "mbp", true);
+        let mut carol = s.clone();
+        let link = s.link_secret().unwrap().to_string();
+        let jws = proof("u_alex", "alex", &a2);
+        let p = crate::proof::verify(&jws, &a2.public()).unwrap();
+        s.redeem(&f, &link, "alex", a2.public(), Some(&p), false).unwrap();
+        s.attest(&a2.public(), &jws);
+        s.put_member(&f, a2.public(), "alex", "mini", true);
+        carol.merge(&s).unwrap();
+        let mut both = [a.public(), a2.public()];
+        both.sort();
+        assert_eq!(holders(&carol, "alex"), both);
+    }
+
+    #[test]
+    fn a_machine_let_in_by_one_that_left_stays_its_persons() {
+        let (f, lap, tower, mini) = (key(), key(), key(), key());
+        let mut s = TeamState::found("vibes", "fred", "box", &f);
+        s.attest(&lap.public(), &proof("u_alex", "alex", &lap));
+        s.put_member(&f, lap.public(), "alex", "laptop", true);
+        // The laptop lets in the tower, not signed in; the mini is signed in. Then the laptop leaves.
+        s.put_member(&lap, tower.public(), "alex", "tower", true);
+        s.attest(&mini.public(), &proof("u_alex", "alex", &mini));
+        s.put_member(&f, mini.public(), "alex", "mini", true);
+        s.put_member(&lap, lap.public(), "alex", "laptop", false);
+        let mut both = [tower.public(), mini.public()];
+        both.sort();
+        assert_eq!(holders(&s, "alex"), both);
+    }
+
+    #[test]
+    fn two_accounts_with_one_name_are_told_apart() {
+        let (f, b, k, d, a, c) = (key(), key(), key(), key(), key(), key());
+        let mut s = four(&f, &b, &k, &d);
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        s.put_member(&f, a.public(), "alex", "mbp", true);
+        // bob renames alex's machine, then lets in one signed in to another account that is also named alex.
+        let mut evil = s.clone();
+        evil.put_member(&b, a.public(), "alex-old", "mbp", true);
+        evil.attest(&c.public(), &proof("u_other", "alex", &c));
+        evil.put_member(&b, c.public(), "alex", "pc", true);
+        s.merge(&evil).unwrap();
+        assert!(holders(&s, "alex").is_empty() && s.verified_people().is_empty());
+        assert!(s.is_active(&a.public()) && s.is_active(&c.public()));
+        // alex's second computer, let in on its proof, is in for everyone.
+        let (a2, mut carol) = (key(), s.clone());
+        let (link, jws) = (s.link_secret().unwrap().to_string(), proof("u_alex", "alex", &a2));
+        let p = crate::proof::verify(&jws, &a2.public()).unwrap();
+        s.redeem(&f, &link, "alex", a2.public(), Some(&p), false).unwrap();
+        s.attest(&a2.public(), &jws);
+        s.put_member(&f, a2.public(), "alex", "mini", true);
+        carol.merge(&s).unwrap();
+        assert!(carol.is_active(&a2.public()));
+        // Nobody goes by `alex` now, but the name is still taken: one more without a proof is refused at the door, as
+        // every other machine would refuse it.
+        assert!(s.redeem(&f, &link, "alex", key().public(), None, false).is_err());
+        let (third, e) = (key(), "already in this team");
+        let p = crate::proof::verify(&proof("u_third", "alex", &third), &third.public()).unwrap();
+        assert!(s.redeem(&f, &link, "alex", third.public(), Some(&p), false).unwrap_err().to_string().contains(e));
+        // Each can still be signed out, and everyone hears it: the entry keeps its own name, not the one it goes by.
+        for id in [a.public(), c.public()] {
+            let shown = s.member(&id).unwrap().person;
+            s.put_member(&f, id, &format!("{shown}-{id}"), "mbp", false);
+            carol.merge(&s).unwrap();
+            assert!(!carol.is_active(&id));
+        }
+    }
+
+    #[test]
+    fn a_machine_named_after_anothers_key_is_not_taken_for_it() {
+        let (f, b, k, d, a, c, x, y) = (key(), key(), key(), key(), key(), key(), key(), key());
+        let mut s = four(&f, &b, &k, &d);
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        s.put_member(&f, a.public(), "alex", "mbp", true);
+        // bob's second account has alex's name, so each goes by the name and its key. Then he lets in a machine whose
+        // name is just that, and one signed in to an account with such a name.
+        s.attest(&c.public(), &proof("u_other", "alex", &c));
+        s.put_member(&b, c.public(), "alex", "pc", true);
+        let alexs = format!("alex-{}", a.public().fmt_short());
+        s.put_member(&b, x.public(), &alexs, "pc", true);
+        s.attest(&y.public(), &proof("u_third", &alexs, &y));
+        s.put_member(&b, y.public(), &alexs, "xps", true);
+        assert_eq!(holders(&s, &alexs), [a.public()]);
+        assert_eq!(s.member(&x.public()).unwrap().person, format!("{alexs}-{}", x.public().fmt_short()));
+        assert!(s.verified_people().is_empty());
+        // A name that ends in the machine's own key, or in no one's, is a name like any other.
+        let own = format!("kim-{}", k.public().fmt_short());
+        s.put_member(&f, k.public(), &own, "box", true);
+        s.put_member(&f, d.public(), "dan-1a2b3c4d5e", "box", true);
+        assert_eq!((holders(&s, &own), holders(&s, "dan-1a2b3c4d5e")), (vec![k.public()], vec![d.public()]));
+    }
+
+    #[test]
+    fn who_is_in_doesnt_depend_on_which_of_two_accounts_with_one_name_was_heard_of_first() {
+        let (f, b, k, d, a, c) = (key(), key(), key(), key(), key(), key());
+        let s = four(&f, &b, &k, &d);
+        let with = |by: &SecretKey, who: &SecretKey, sub: &str| {
+            let mut t = s.clone();
+            t.attest(&who.public(), &proof(sub, "alex", who));
+            t.put_member(by, who.public(), "alex", "mbp", true);
+            t
+        };
+        let (alexs, others) = (with(&f, &a, "u_alex"), with(&b, &c, "u_other"));
+        for (first, second) in [(&alexs, &others), (&others, &alexs)] {
+            let mut t = s.clone();
+            t.merge(first).unwrap();
+            t.merge(second).unwrap();
+            assert!(t.is_active(&a.public()) && t.is_active(&c.public()));
+            assert!(holders(&t, "alex").is_empty() && t.verified_people().is_empty());
+            assert_eq!(t.member(&a.public()).unwrap().person, format!("alex-{}", a.public().fmt_short()));
+        }
+    }
+
+    #[test]
+    fn a_machine_signed_in_once_keeps_its_proofs_name_when_it_joins_again_without_signing_in() {
+        let (f, a) = (key(), key());
+        let mut s = TeamState::found("vibes", "fred", "box", &f);
+        s.attest(&a.public(), &proof("u_alex", "alex", &a));
+        s.put_member(&f, a.public(), "alex", "mbp", true);
+        s.put_member(&a, a.public(), "alex", "mbp", false);
+        let link = s.link_secret().unwrap().to_string();
+        s.redeem(&f, &link, "sam", a.public(), None, false).unwrap();
+        s.put_member(&f, a.public(), "sam", "mbp", true);
+        assert_eq!(s.member(&a.public()).unwrap().person, "alex");
     }
 
     /// A proof as Reason signs it, expiring `ttl` seconds from now (in the past when negative).

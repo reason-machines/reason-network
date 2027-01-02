@@ -11,7 +11,7 @@ pub use mac::run;
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use crate::{CLI, client::Link, config::Config, proto::*, util, wizard};
+    use crate::{CLI, client::Link, config::Config, proto::*, render, util, wizard};
     use anyhow::{Result, anyhow};
     use objc2::{MainThreadMarker, rc::autoreleasepool};
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSEventMask, NSImage};
@@ -22,7 +22,7 @@ mod mac {
     };
     use tokio::sync::mpsc as amsc;
     use tray_icon::{
-        TrayIcon, TrayIconBuilder,
+        TrayIcon, TrayIconBuilder, TrayIconEvent,
         menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
     };
 
@@ -45,6 +45,10 @@ mod mac {
     enum Action {
         Copy(String),
         CopyLink,
+        /// The line that adds another computer of this person's, for Windows or not.
+        CopyAdd {
+            windows: bool,
+        },
     }
 
     pub fn run() -> Result<()> {
@@ -55,6 +59,8 @@ mod mac {
             app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
             app.finishLaunching();
 
+            // Nobody reads the icon's own events (the pointer moving over it is one each): dropped, or they pile up.
+            TrayIconEvent::set_event_handler(Some(|_| {}));
             let tray = TrayIconBuilder::new()
                 .with_tooltip("Reason")
                 .with_autosave_name("com.reasonmachines.network.tray")
@@ -91,6 +97,9 @@ mod mac {
                     match ev.id.as_ref() {
                         "link" => {
                             let _ = act.send(Action::CopyLink);
+                        }
+                        "add:unix" | "add:windows" => {
+                            let _ = act.send(Action::CopyAdd { windows: ev.id.as_ref() == "add:windows" });
                         }
                         "hide" => hide(),
                         id => {
@@ -172,17 +181,8 @@ mod mac {
             }
             let sub = Submenu::new(label, true);
             for s in sessions {
-                let place = match (&s.repo, &s.branch) {
-                    (Some(r), Some(b)) => format!("{r}@{b}"),
-                    (Some(r), None) => r.clone(),
-                    _ => s.cwd.clone(),
-                };
-                let _ = sub.append(&MenuItem::with_id(
-                    format!("copy:{}", s.address),
-                    format!("{} · {} · {} · {place}", s.name, s.agent, s.status),
-                    true,
-                    None,
-                ));
+                let _ =
+                    sub.append(&MenuItem::with_id(format!("copy:{}", s.address), line(s, util::now_ms()), true, None));
                 if let Some(doing) = &s.doing {
                     let doing: String = doing.chars().take(70).collect();
                     let _ = sub.append(&info(&format!("    {doing}")));
@@ -198,11 +198,34 @@ mod mac {
         items.push(Box::new(sep()));
         if v.team.is_some() {
             items.push(Box::new(MenuItem::with_id("link", "Copy team link", true, None)));
+            let add = Submenu::new("Add another computer of yours", true);
+            let _ = add.append(&MenuItem::with_id("add:unix", "Copy the line for macOS or Linux", true, None));
+            let _ = add.append(&MenuItem::with_id("add:windows", "Copy the line for Windows (PowerShell)", true, None));
+            let _ = add.append(&sep());
+            let _ = add.append(&info("Paste it in a terminal there, and say yes here if asked"));
+            let _ = add.append(&info("Works once, within 24 hours, while this Mac is online"));
+            items.push(Box::new(add));
         }
         items.push(Box::new(MenuItem::with_id("hide", "Hide menu bar icon", true, None)));
         let refs: Vec<&dyn IsMenuItem> = items.iter().map(|i| i.as_ref()).collect();
         let _ = menu.append_items(&refs);
         menu
+    }
+
+    /// A session's line: its name, then what it is doing, worded as `who` does, with how long it has been so from a
+    /// minute on (the menu is rebuilt for that once a minute).
+    fn line(s: &SessionInfo, now: i64) -> String {
+        let status = match s.since {
+            Some(t) if now - t >= 60_000 => render::status(s, now),
+            _ if s.status == "live" => "up".into(),
+            _ => s.status.clone(),
+        };
+        let place = match (&s.repo, &s.branch) {
+            (Some(r), Some(b)) => format!("{r}@{b}"),
+            (Some(r), None) => r.clone(),
+            _ => s.cwd.clone(),
+        };
+        format!("{} · {status} · {} · {place}", s.name, s.agent)
     }
 
     fn how(m: &MachineInfo) -> String {
@@ -249,6 +272,15 @@ mod mac {
                         Ok(l) if wizard::copy(&l.url) => Update::Flash("team link copied"),
                         _ => Update::Flash("couldn't copy"),
                     },
+                    Action::CopyAdd { windows } => {
+                        match link.call::<InviteInfo>(Request::Invite { me: true, hours: 24 }).await {
+                            Ok(i) if wizard::copy(&crate::install_lines(&i.code)[usize::from(windows)]) => {
+                                Update::Flash("line copied")
+                            }
+                            Ok(_) => Update::Flash("couldn't copy"),
+                            Err(_) => Update::Flash("not connected"),
+                        }
+                    }
                 },
             };
             if tx.send(update).is_err() {
@@ -271,7 +303,31 @@ mod mac {
             })
             .collect();
         let me = format!("{} on {}", d.person, d.machine);
-        let key = serde_json::to_string(&(&d.team, &me, &machines))?;
+        let key = serde_json::to_string(&(&d.team, &me, &machines, util::now_ms() / 60_000))?;
         Ok(View { key, team: d.team, me, machines })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_session_says_what_it_is_doing_and_for_how_long_right_after_its_name() {
+            let mut s: SessionInfo = serde_json::from_value(serde_json::json!({
+                "address": "bob/api@box", "name": "api", "person": "bob", "machine": "box", "agent": "codex",
+                "cwd": "/w/api", "repo": null, "branch": null, "status": "busy", "since": 0, "doing": null,
+                "tier": "pull", "unread": 0, "is_me": false,
+            }))
+            .unwrap();
+            assert_eq!(line(&s, 59_000), "api · busy · codex · /w/api");
+            assert_eq!(line(&s, 180_000), "api · busy 3m · codex · /w/api");
+            (s.repo, s.branch, s.status) = (Some("acme/api".into()), Some("main".into()), "idle".into());
+            assert_eq!(line(&s, 2 * 3_600_000), "api · idle 2h · codex · acme/api@main");
+            s.status = "live".into();
+            assert_eq!(line(&s, 59_000), "api · up · codex · acme/api@main");
+            assert_eq!(line(&s, 180_000), "api · up 3m · codex · acme/api@main");
+            s.since = None;
+            assert_eq!(line(&s, 180_000), "api · up · codex · acme/api@main");
+        }
     }
 }

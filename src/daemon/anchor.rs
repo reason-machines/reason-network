@@ -55,7 +55,7 @@ impl Daemon {
             let selected = state
                 .selected_anchor(&self.key.public())
                 .and_then(|id| state.member(&id))
-                .map_or("none", |m| m.machine.as_str());
+                .map_or_else(|| "none".into(), |m| m.machine);
             format!("Following {machine}'s signed anchor choice on {} (currently {selected}).", self.machine)
         } else if machine == "none" {
             format!("Anchor handoffs disabled on {}.", self.machine)
@@ -71,11 +71,13 @@ impl Daemon {
 
     pub(super) fn anchor_status(&self) -> Vec<String> {
         let Some(team) = self.team_state() else { return Vec::new() };
-        let selected = team.selected_anchor(&self.key.public());
-        let mut lines = vec![match selected.and_then(|id| team.member(&id)) {
-            Some(m) => format!("anchor: {} ({})", m.machine, m.endpoint),
-            None => "anchor: none selected; use `reason-network anchor <machine>` on a trusted own computer".into(),
-        }];
+        let me = self.key.public();
+        let selected = team.selected_anchor(&me);
+        let mut lines =
+            vec![team.anchor_following(&me).unwrap_or_else(|| match selected.and_then(|id| team.member(&id)) {
+                Some(m) => format!("anchor: {} ({})", m.machine, m.endpoint),
+                None => "anchor: none selected; use `reason-network anchor <machine>` on a trusted own computer".into(),
+            })];
         let mut claims: Vec<_> = self
             .net()
             .map(|n| {
@@ -95,18 +97,14 @@ impl Daemon {
         }
         claims.sort();
         claims.dedup();
-        if claims.is_empty() && team.anchor_choice(&self.key.public()).is_none() {
+        // What this machine signed shows whatever came of it: trust that stands is never left unsaid.
+        if claims.is_empty() && !team.anchors.contains_key(&me.to_string()) {
             return Vec::new();
         }
         if claims.len() > 1 || claims.iter().any(|id| Some(*id) != selected) {
             lines.push(format!(
                 "! unselected/multiple anchor claims: {}; only the signed choice is used",
-                claims
-                    .iter()
-                    .filter_map(|id| team.member(id))
-                    .map(|m| m.machine.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                claims.iter().filter_map(|id| team.member(id)).map(|m| m.machine).collect::<Vec<_>>().join(", ")
             ));
         }
         lines
@@ -298,7 +296,13 @@ impl Daemon {
                 return Ok(());
             }
             let notice = (state == "refused").then(|| self.anchor_notice(&held.msg, note));
-            g.store.anchor_finish(id, notice.as_ref())?;
+            let stage = match state {
+                "refused" => "rejected",
+                // It waits for the person's yes there; that machine tells the sender's itself what came of it.
+                "held" => "held",
+                _ => "accepted",
+            };
+            g.store.anchor_finish_as(id, notice.as_ref(), stage)?;
         }
         Ok(())
     }

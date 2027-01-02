@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import time
 
-from proofs import TRUST, proof, serve_relay_lists
+from proofs import ANSWERS_JOINS, TRUST, proof, serve_relay_lists
 
 ROOT = Path(__file__).resolve().parents[2]
 WAIT_SECONDS = 60
@@ -106,12 +106,13 @@ class Network:
         fake_bin.mkdir()
         for name in ("open", "xdg-open", "osascript", "notify-send", "codex", "reason"):
             executable = fake_bin / name
-            executable.write_text("#!/bin/sh\nexit 1\n")
+            executable.write_text(f"#!/bin/sh\n{ANSWERS_JOINS}exit 1\n")
             executable.chmod(0o755)
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("CLAUDE", "REASON_NETWORK", "TINCAN"))}
         self.env.update(HOME=str(self.root / "home"), CLAUDE_CONFIG_DIR=str(self.root / "claude"),
                         PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                        DBUS_SESSION_BUS_ADDRESS="test", REASON_NETWORK_OSASCRIPT_BIN=str(fake_bin / "osascript"),
                         REASON_NETWORK_NO_MDNS="1", REASON_NETWORK_NO_SERVICE="1",
                         REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1",
                         REASON_NETWORK_TRUST_KEYS=TRUST,
@@ -125,7 +126,11 @@ class Network:
 
     def join(self, machine, anchor):
         invite = re.search(r"One-time code for another machine of yours: (\S+)", anchor.cli("invite", "--me")).group(1)
-        machine.cli("join", invite, "--as", "alex", "--no-setup")
+        joined = machine.cli("join", invite, "--as", "alex", "--no-setup")
+        # (An engine from before anchors says nothing of them.)
+        if machine.binary == self.binary:
+            assert "following vps's choice" in joined, joined
+            print(f"PASS: {machine.name} says at its join whose anchor choice it follows", flush=True)
 
     def close(self):
         for machine in self.machines:

@@ -213,7 +213,7 @@ async fn ticks_without_a_usable_route_never_read_queued_payloads() {
             let mut g = t.daemon.inner.lock().unwrap();
             g.team.as_mut().unwrap().select_anchor(&t.daemon.key, None).unwrap();
             for _ in 0..40 {
-                g.store.outbox_add(&t.laptop.public().to_string(), &message()).unwrap();
+                g.store.outbox_add(&t.laptop.public().to_string(), &message(), None).unwrap();
             }
         }
         for _ in 0..60 {
@@ -283,7 +283,7 @@ async fn transient_popups_cannot_claim_queued_anchor_custody() {
         .unwrap();
     let net = Net::isolated(&t.daemon, endpoint.clone());
     let popup = Message { to: "alex".into(), notify: true, ..message() };
-    assert!(net.send_anchor(t.laptop.public(), &popup).await.is_none());
+    assert!(net.send_anchor(t.laptop.public(), "laptop", &popup).await.is_none());
     assert!(t.daemon.inner.lock().unwrap().store.anchor_pending().unwrap().is_empty());
     endpoint.close().await;
 }
@@ -330,6 +330,7 @@ async fn held_payloads_are_loaded_only_for_due_capable_connections() {
     assert_eq!(t.daemon.inner.lock().unwrap().store.anchor_payload_reads.get(), 1);
     // A later retry can load the same envelope again; the earlier attempt never released custody.
     net.anchor_attempt_done(t.laptop.public(), &msg.id);
+    net.test_answered(&t.laptop.public(), &msg.id);
     t.daemon.anchor_flush(&net).unwrap();
     assert!(matches!(frames.try_recv().unwrap(), Wire::Forward { .. }));
     assert_eq!(t.daemon.inner.lock().unwrap().store.anchor_payload_reads.get(), 2);
@@ -367,16 +368,16 @@ async fn sender_payloads_wait_for_the_anchors_capability_and_retry_guard() {
     let net = Net::isolated(&t.daemon, endpoint.clone());
     let messages = [message(), message()];
     for msg in &messages {
-        t.daemon.inner.lock().unwrap().store.outbox_add(&t.laptop.public().to_string(), msg).unwrap();
+        t.daemon.inner.lock().unwrap().store.outbox_add(&t.laptop.public().to_string(), msg, None).unwrap();
     }
     let ordinary = Message { to: "alex/ordinary".into(), ..message() };
     {
         let g = t.daemon.inner.lock().unwrap();
         g.store.record_sent("cli:terminal", &ordinary, "alex/ordinary@laptop", "queued").unwrap();
-        g.store.outbox_add(&t.laptop.public().to_string(), &ordinary).unwrap();
+        g.store.outbox_add(&t.laptop.public().to_string(), &ordinary, None).unwrap();
     }
     let old = Message { sent_at: util::now_ms() - ANCHOR_TTL_MS - 1, ..message() };
-    t.daemon.inner.lock().unwrap().store.outbox_add(&t.laptop.public().to_string(), &old).unwrap();
+    t.daemon.inner.lock().unwrap().store.outbox_add(&t.laptop.public().to_string(), &old, None).unwrap();
     let p = advertised(t.laptop.public(), &["inbox"]).presence;
     let mut incomplete = p.clone();
     incomplete.features.retain(|f| f != RECEIPTS);
@@ -401,13 +402,14 @@ async fn sender_payloads_wait_for_the_anchors_capability_and_retry_guard() {
     assert_eq!(t.daemon.inner.lock().unwrap().store.outbox_reads.get(), 2);
     assert!(frames.try_recv().is_err());
     net.anchor_attempt_done(t.source.public(), &messages[0].id);
+    net.test_answered(&t.source.public(), &messages[0].id);
     t.daemon.anchor_flush(&net).unwrap();
     assert!(matches!(frames.try_recv().unwrap(), Wire::Anchor { msg, .. } if msg.id == messages[0].id));
     assert!(frames.try_recv().is_err());
     assert_eq!(t.daemon.inner.lock().unwrap().store.outbox_reads.get(), 3);
     let mut expired = message();
     expired.sent_at -= ANCHOR_TTL_MS + 1;
-    t.daemon.inner.lock().unwrap().store.outbox_add(&t.laptop.public().to_string(), &expired).unwrap();
+    t.daemon.inner.lock().unwrap().store.outbox_add(&t.laptop.public().to_string(), &expired, None).unwrap();
     t.daemon.anchor_flush(&net).unwrap();
     {
         let g = t.daemon.inner.lock().unwrap();
@@ -423,7 +425,7 @@ async fn local_custody_attempts_skip_backed_off_outbox_bodies() {
     let t = team(true);
     learn(&t);
     let msg = message();
-    t.daemon.inner.lock().unwrap().store.outbox_add(&t.laptop.public().to_string(), &msg).unwrap();
+    t.daemon.inner.lock().unwrap().store.outbox_add(&t.laptop.public().to_string(), &msg, None).unwrap();
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .secret_key(t.daemon.key.clone())
         .bind_addr("127.0.0.1:0")
@@ -614,7 +616,7 @@ fn routes_to_a_teammates_or_revoked_machine_are_not_discovered() {
 fn an_unknown_mailbox_is_refused_and_the_senders_direct_copy_survives() {
     let t = team(true);
     let msg = message();
-    t.daemon.inner.lock().unwrap().store.outbox_add(&t.laptop.public().to_string(), &msg).unwrap();
+    t.daemon.inner.lock().unwrap().store.outbox_add(&t.laptop.public().to_string(), &msg, None).unwrap();
     let error = t.daemon.accept_anchor(t.source.public(), t.laptop.public(), msg.clone()).unwrap_err();
     assert!(error.to_string().contains("unknown permanent mailbox"), "{error}");
     let pending = t.daemon.outbox_for(&t.laptop.public());
@@ -674,12 +676,17 @@ fn forwards_preserve_the_source_terminal_machine_and_its_signed_approval() {
             request: "Please continue.".into(),
             note: "yes".into(),
             at: util::now_ms(),
+            images: None,
         },
         &t.source,
         "acme",
         "approval",
     );
     msg.approval = Some(Box::new(approval.clone()));
+    // The request it answers, sent from that mailbox.
+    let request =
+        Message { id: "01REQUEST".into(), from: "alex/inbox".into(), to: "alex/terminal".into(), ..message() };
+    t.daemon.inner.lock().unwrap().store.record_sent("cli:inbox", &request, "alex/terminal@cloud", "queued").unwrap();
     let (state, _) = t.daemon.receive_forward(t.laptop.public(), t.source.public(), msg.clone()).unwrap();
     assert_eq!(state, "queued");
     let kept = t.daemon.inner.lock().unwrap().store.message(&msg.id).unwrap().unwrap();
@@ -764,7 +771,7 @@ fn direct_and_forwarded_delivery_save_one_message_and_one_set_of_files() {
     t.daemon.inner.lock().unwrap().store = Store::open(std::path::Path::new(":memory:"), inbox.clone()).unwrap();
     remember(&t.daemon, "inbox", true);
     let mut msg = message();
-    msg.files.push(Attachment { name: "handoff.md".into(), content: "saved work".into(), path: None });
+    msg.files.push(Attachment { name: "handoff.md".into(), content: "saved work".into(), ..Default::default() });
     t.daemon.receive(t.source.public(), msg.clone()).unwrap();
     t.daemon.receive_forward(t.laptop.public(), t.source.public(), msg.clone()).unwrap();
     let saved = t.daemon.inner.lock().unwrap().store.unread("alex/inbox").unwrap();
@@ -1018,4 +1025,58 @@ async fn notices_created_after_a_terminal_rename_are_read_once_only_by_that_term
     assert_eq!(inbox.messages[0].reply_to.as_deref(), Some(msg.id.as_str()));
     assert!(inbox.text.contains("destination removed"));
     assert!(t.daemon.inbox("cli:terminal".into(), 0, false).await.unwrap().messages.is_empty());
+}
+
+#[test]
+fn trust_that_stands_shows_before_there_is_an_anchor_to_follow() {
+    let t = team(false);
+    let d = &t.daemon;
+    let status = |change: &dyn Fn(&mut TeamState)| {
+        change(d.inner.lock().unwrap().team.as_mut().unwrap());
+        d.team_info().unwrap().anchor
+    };
+    let none_yet = status(&|team| {
+        team.anchors.clear();
+        team.trust_anchor(&d.key, t.laptop.public()).unwrap();
+    });
+    assert_eq!(none_yet, ["anchor: follows laptop's choice (none yet)"]);
+    let chosen = status(&|team| team.select_anchor(&t.laptop, Some(t.source.public())).unwrap());
+    assert_eq!(chosen, [format!("anchor: cloud ({}), following laptop's choice", t.source.public())]);
+    assert!(status(&|team| team.anchors.clear()).is_empty(), "nothing signed, nothing said");
+}
+
+/// What the person at the recipient makes of held mail reaches the sender's receipt, whichever of the anchor's word and
+/// that machine's comes first.
+#[test]
+fn mail_held_for_approval_at_its_recipient_says_so_until_that_machine_says_what_came_of_it() {
+    let t = team(false);
+    let (anchor, laptop) = (t.source.public(), t.laptop.public());
+    for (word, answer, settled) in [
+        (Some("held"), super::super::mail::RELEASED, "accepted"),
+        (Some("held"), super::super::mail::TURNED_DOWN, "rejected"),
+        (None, super::super::mail::RELEASED, "accepted"),
+        (None, super::super::mail::TURNED_DOWN, "rejected"),
+    ] {
+        let msg = message();
+        let stage = || {
+            let g = t.daemon.inner.lock().unwrap();
+            g.store.delivery_status("cli:terminal", std::slice::from_ref(&msg.id)).unwrap()[0]["stage"].clone()
+        };
+        {
+            let g = t.daemon.inner.lock().unwrap();
+            g.store.record_sent("cli:terminal", &msg, "alex/inbox@laptop", "queued").unwrap();
+            g.store.outbox_add(&laptop.to_string(), &msg, None).unwrap();
+        }
+        t.daemon.anchor_stored(&anchor, &laptop, &msg.id).unwrap();
+        assert_eq!(stage(), "anchored");
+        if let Some(word) = word {
+            assert!(t.daemon.anchor_record_result(&anchor, &laptop, &msg.id, word).unwrap());
+            assert_eq!(stage(), "held");
+        }
+        t.daemon.acked(&laptop, &msg.id, answer, "", None, false);
+        assert_eq!(stage(), settled, "{word:?} {answer}");
+        // The anchor's word, late.
+        assert!(!t.daemon.anchor_record_result(&anchor, &laptop, &msg.id, "held").unwrap());
+        assert_eq!(stage(), settled, "{word:?} {answer}");
+    }
 }

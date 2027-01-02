@@ -7,7 +7,7 @@ Needs internet (iroh relays/discovery).
 """
 import json, os, re, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from proofs import TRUST, proof, serve_relay_lists
+from proofs import ANSWERS_JOINS, TRUST, proof, serve_relay_lists
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NEW = os.path.join(ROOT, "target", "debug", "reason-network")
@@ -18,7 +18,8 @@ UNEXPECTED = os.path.join(D, "unexpected.log")
 # Reason's relay list, served here for this build (debug): never the real one. The older build has no list.
 RELAYS_URL = serve_relay_lists({"all": ["sfo1", "iad1", "fra1", "sin1"]}) + "/all.json"
 # alex and nina run this build, olga the older one.
-WHO = {"alex": (NEW, "laptop"), "olga": (OLD, "oldbox"), "nina": (NEW, "desk"), "nina2": (NEW, "pad"), "nina3": (NEW, "tab"), "mal": (NEW, "evil")}
+WHO = {"alex": (NEW, "laptop"), "olga": (OLD, "oldbox"), "nina": (NEW, "desk"), "nina2": (NEW, "pad"), "nina3": (NEW, "tab"), "mal": (NEW, "evil"),
+       "cody": (NEW, "cbox"), "colin": (OLD, "coldbox"), "cora": (NEW, "corner"), "cleo": (NEW, "clap")}
 results = []
 
 
@@ -29,7 +30,7 @@ def check(name, ok, detail=""):
 
 def env(who):
     e = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
-    e.update(HOME=os.path.join(D, "home"), PATH=FAKE_BIN + os.pathsep + os.environ["PATH"], CLAUDE_CONFIG_DIR=os.path.join(D, "claude"),
+    e.update(HOME=os.path.join(D, "home"), PATH=FAKE_BIN + os.pathsep + os.environ["PATH"], DBUS_SESSION_BUS_ADDRESS="test", CLAUDE_CONFIG_DIR=os.path.join(D, "claude"),
              REASON_NETWORK_HOME=os.path.join(D, who), REASON_NETWORK_MACHINE=WHO[who][1], REASON_NETWORK_NO_MDNS="1",
              REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1",
              REASON_NETWORK_TRUST_KEYS=TRUST, REASON_NETWORK_RELAYS_URL=RELAYS_URL)
@@ -65,19 +66,26 @@ os.makedirs(FAKE_BIN)
 os.makedirs(os.path.join(D, "home"))
 for name in ("open", "xdg-open", "osascript", "notify-send"):
     with open(os.path.join(FAKE_BIN, name), "w") as f:
-        f.write(f'#!/bin/sh\nprintf "{name} %s\\n" "$*" >> {UNEXPECTED}\n')
+        f.write(f'#!/bin/sh\n{ANSWERS_JOINS}printf "{name} %s\\n" "$*" >> {UNEXPECTED}\n')
     os.chmod(os.path.join(FAKE_BIN, name), 0o755)
 
 try:
-    print(f"this build: {cli('alex', '--version')} · older: {cli('olga', '--version')}")
+    older = cli("olga", "--version")
+    print(f"this build: {cli('alex', '--version')} · older: {older}")
+    # rn1 links came with 0.11.0: an older build before it reads only tincan1 ones.
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", older)
+    reads_rn1 = m is not None and tuple(map(int, m.groups())) >= (0, 11, 0)
     ep = {w: cli(w, "endpoint") for w in ("alex", "nina", "nina2", "nina3", "mal")}
     out = cli("alex", "init", "mixed", "--proof", proof("u_alex", "alex", ep["alex"]), "--no-setup")
     check("this build starts a team, signed in", "You are alex on laptop." in out, out)
     link = link_of(cli("alex", "link"))
     out = cli("olga", "join", link, "--as", "olga", "--no-setup")
-    check("the older build can't read an rn1 link", "Joined" not in out, out)
-    out = cli("olga", "join", link.replace("#rn1-", "#tincan1"), "--as", "olga", "--no-setup")
-    check("…but joins with the same link as tincan1", "Joined team mixed as olga on oldbox." in out, out)
+    if reads_rn1:
+        check("the older build (0.11.0 or later) joins with the rn1 link", "Joined team mixed as olga on oldbox." in out, out)
+    else:
+        check("the older build can't read an rn1 link", "Joined" not in out, out)
+        out = cli("olga", "join", link.replace("#rn1-", "#tincan1"), "--as", "olga", "--no-setup")
+        check("…but joins with the same link as tincan1", "Joined team mixed as olga on oldbox." in out, out)
     out = until("alex", ["team"], lambda o: re.search(r"olga\s+oldbox\s+(direct|relay)", o))
     check("the older machine is connected, and alex still verified after its state came back",
           re.search(r"olga\s+oldbox\s+(direct|relay)", out) is not None and "alex (verified)" in out, out)
@@ -131,12 +139,85 @@ try:
     cli("olga", "send", "alex/t", "--from", "olga/t", "hello back")
     out = cli("alex", "listen", "--as", "t", "--wait", "10")
     check("and back", "hello back" in out, out)
+
+    # Mail from the older machine that this build drops (held, then turned down): the notice goes back to it, where it
+    # is an ordinary message, and mail keeps going both ways after it.
+    cfg = os.path.join(D, "alex", "config.toml")
+    plain = open(cfg).read() if os.path.exists(cfg) else ""
+    with open(cfg, "w") as f:
+        f.write(plain.replace("[inbound.people]", '[inbound.people]\nolga = "hold"', 1) if "[inbound.people]" in plain
+                else plain + '\n[inbound.people]\nolga = "hold"\n')
+    cli("alex", "stop")
+    cli("alex", "team")  # its daemon again, with the policy
+    until("olga", ["team"], lambda o: re.search(r"alex \(verified\)\s+laptop\s+(direct|relay)", o))
+    out = cli("olga", "send", "alex/t", "--from", "olga/t", "for the hold (mixed e2e)\nnot quoted")
+    check("the older machine sends to this build, which holds it", "→ alex/t" in out, out)
+    out = until("alex", ["held"], lambda o: "for the hold (mixed e2e)" in o)
+    check("…held there", "for the hold (mixed e2e)" in out, out)
+    out = cli("alex", "reject", "--all")
+    check("…and turned down", "Dropped 1." in out, out)
+    # (A notice for another machine goes out with the outbox's next retry: within a minute.)
+    out = cli("olga", "listen", "--as", "t", "--wait", "70")
+    check("the older machine gets the notice as an ordinary message, with why",
+          'Not delivered: your message to alex/t' in out and '"for the hold (mixed e2e)". alex turned it down' in out
+          and "not quoted" not in out, out)
+    with open(cfg, "w") as f:
+        f.write(plain)
+    cli("alex", "stop")
+    cli("alex", "listen", "--as", "t", "--wait", "0")
+    sent = until("alex", ["send", "olga/t", "--from", "alex/t", "still friends"], lambda o: "→ olga/t" in o and "no session" not in o)
+    # (Just started again, this machine may queue it until it is connected.)
+    out = until("olga", ["listen", "--as", "t", "--wait", "5"], lambda o: "still friends" in o, secs=90)
+    check("…and mail still goes both ways: this build to the older one", "still friends" in out, (sent, out))
+    cli("olga", "send", "alex/t", "--from", "olga/t", "still friends back")
+    out = cli("alex", "listen", "--as", "t", "--wait", "10")
+    check("…and back", "still friends back" in out, out)
     for w in ("alex", "olga"):
         cli(w, "stop")
     cli("olga", "team")
     out = until("alex", ["team"], lambda o: re.search(r"olga\s+oldbox\s+(direct|relay)", o))
     check("after both restart, people stay verified", "alex (verified)" in out and "nina (verified)" in out
           and re.search(r"olga\s+oldbox\s+(direct|relay)", out) is not None, out)
+
+    # Four-word codes: this build looks for the machine that made one elsewhere than older builds do. Each way that ends
+    # in an error (this build's says what to ask for), and the code's long form works.
+    def one_time(who):
+        out = cli(who, "invite", "--code")
+        code = re.search(r"(?:One-time|Invite) code for [^:]*: ([a-z]+(?:-[a-z]+){3})", out)
+        long = re.search(r"long form\s+instead: .* join (\S+)", out)
+        return (code.group(1), long.group(1)) if code and long else ("", out)
+    from concurrent.futures import ThreadPoolExecutor
+    (new_code, new_long), (old_code, old_long) = one_time("alex"), one_time("olga")
+    check("both builds make a code and its long form", bool(new_code and old_code), (new_long, old_long))
+    with ThreadPoolExecutor() as both:
+        a = both.submit(cli, "colin", "join", new_code, "--as", "colin", "--no-setup")
+        b = both.submit(cli, "cody", "join", old_code, "--as", "cody", "--no-setup")
+        # (How it says so is up to it: some name no address, some a machine that isn't online.)
+        check("an older build can't join with this build's code", "Joined" not in a.result() and "Error" in a.result(), a.result())
+        check("this build can't join with an older one's code, and says to ask for the long form",
+              "Joined" not in b.result() and "ask for the long form" in b.result(), b.result())
+    out = cli("colin", "join", new_long if reads_rn1 else new_long.replace("rn1-", "tincan1"), "--as", "colin", "--no-setup")
+    check("…but with its long form it does", "Joined team mixed as colin on coldbox." in out, out)
+    out = cli("cody", "join", old_long, "--as", "cody", "--no-setup")
+    check("…and so does this build with the older one's", "Joined team mixed as cody on cbox." in out, out)
+    # A code outlives a restart of the machine that made it. One from before an upgrade doesn't: it could be searched.
+    code = one_time("alex")[0]
+    _, before = one_time("colin")
+    for w in ("alex", "colin"):
+        cli(w, "stop")
+    WHO["colin"] = (NEW, "coldbox")
+    for w in ("alex", "colin"):
+        cli(w, "team")
+    out = cli("cora", "join", code, "--as", "cora", "--no-setup")
+    check("a code still works after its machine restarts", "Joined team mixed as cora on corner." in out, out)
+    out = cli("cleo", "join", before, "--as", "cleo", "--no-setup")
+    check("an upgrade ends the unused codes made before it", "Joined" not in out and "already used" in out, out)
+    check("…and says so in the log", "ended the one-time codes" in logged("colin"), logged("colin")[-1500:])
+    check("the upgraded machine is still in the team", "colin" in cli("colin", "team") and "alex (verified)" in cli("colin", "team"))
+    for w in ("cody", "colin", "cora"):
+        cli(w, "leave")
+    for w in ("cody", "colin", "cora", "cleo"):
+        cli(w, "stop")
 
     # This build's MCP server for a Claude Code session on the older machine: with no inbox to push into yet, it tells
     # the daemon so, which an older daemon can't read. That mustn't hold up the pushes after it.

@@ -212,7 +212,7 @@ impl Store {
     }
 
     pub fn anchor_finish_as(&self, id: &str, notice: Option<&Message>, stage: &str) -> Result<()> {
-        anyhow::ensure!(matches!(stage, "accepted" | "rejected" | "expired"), "invalid anchor result");
+        anyhow::ensure!(matches!(stage, "accepted" | "held" | "rejected" | "expired"), "invalid anchor result");
         let tx = self.db.unchecked_transaction()?;
         self.finish_anchor(id, notice, stage)?;
         tx.commit()?;
@@ -316,7 +316,7 @@ impl Store {
     }
 
     pub fn anchor_record_result(&self, anchor: &str, target: &str, id: &str, stage: &str) -> Result<bool> {
-        if !matches!(stage, "accepted" | "rejected" | "expired" | "unknown") {
+        if !matches!(stage, "accepted" | "held" | "rejected" | "expired" | "unknown") {
             return Ok(false);
         }
         let tx = self.db.unchecked_transaction()?;
@@ -397,11 +397,11 @@ mod tests {
         s.anchor_finish(&msg.id, None).unwrap();
         assert!(s.anchor_for_ack(&pending[0].id, &pending[0].target).unwrap().is_none());
         assert!(s.anchor_pending_meta().unwrap().is_empty());
-        s.outbox_add("target", &msg).unwrap();
+        s.outbox_add("target", &msg, None).unwrap();
         assert_eq!(s.outbox_meta_for("target", NOW).unwrap().0, [(msg.id.clone(), None)]);
         assert!(s.outbox_message("other-target", &msg.id).unwrap().is_none());
         assert_eq!(s.outbox_reads.get(), 0);
-        s.outbox_done_from("target", &msg.id, true).unwrap();
+        s.outbox_done("target", &msg.id, true, true, "").unwrap();
         assert!(s.outbox_message("target", &msg.id).unwrap().is_none());
     }
 
@@ -447,7 +447,7 @@ mod tests {
         let now = crate::util::now_ms();
         let msg = Message { sent_at: now, ..message("mail") };
         source.record_sent("sender", &msg, "alex/inbox@laptop", "queued").unwrap();
-        source.outbox_add("target", &msg).unwrap();
+        source.outbox_add("target", &msg, None).unwrap();
         anchor.anchor_accept("source", "target", &msg, now).unwrap();
         source.outbox_anchored("anchor", "target", &msg.id).unwrap();
         let stage = || source.delivery_status("sender", std::slice::from_ref(&msg.id)).unwrap()[0]["stage"].clone();
@@ -489,7 +489,7 @@ mod tests {
         let now = crate::util::now_ms();
         let msg = Message { sent_at: now, ..message("legacy") };
         store.record_sent("sender", &msg, "alex/inbox", "queued").unwrap();
-        store.outbox_add("target", &msg).unwrap();
+        store.outbox_add("target", &msg, None).unwrap();
         store.outbox_anchored("anchor", "target", "legacy").unwrap();
         assert!(store.anchor_record_result("anchor", "target", "legacy", "unknown").unwrap());
         assert_eq!(store.delivery_status("sender", &["legacy".into()]).unwrap()[0]["stage"], "unknown");
@@ -502,7 +502,7 @@ mod tests {
         let now = crate::util::now_ms();
         let msg = Message { sent_at: now - TTL_MS - 1, ..message("mail") };
         store.record_sent("sender", &msg, "alex/inbox", "queued").unwrap();
-        store.outbox_add("target", &msg).unwrap();
+        store.outbox_add("target", &msg, None).unwrap();
         store.outbox_anchored("anchor", "target", "mail").unwrap();
         store.anchor_record_result("anchor", "target", "mail", "expired").unwrap();
         store.sweep_files(now).unwrap();
@@ -518,9 +518,9 @@ mod tests {
         let now = crate::util::now_ms();
         let msg = Message { sent_at: now, ..message("mail") };
         store.record_sent("sender", &msg, "alex/inbox", "queued").unwrap();
-        store.outbox_add("target", &msg).unwrap();
+        store.outbox_add("target", &msg, None).unwrap();
         store.outbox_anchored("anchor", "target", "mail").unwrap();
-        assert!(!store.outbox_done_from("target", "mail", true).unwrap());
+        assert!(!store.outbox_done("target", "mail", true, true, "").unwrap());
         assert!(!store.anchor_direct_done("other", "mail").unwrap());
         store.anchor_record_result("anchor", "target", "mail", "expired").unwrap();
         assert!(store.anchor_direct_done("target", "mail").unwrap());
@@ -535,7 +535,7 @@ mod tests {
         let store = store();
         let msg = Message { sent_at: crate::util::now_ms(), ..message("mail") };
         store.record_sent("sender", &msg, "alex/inbox", "queued").unwrap();
-        store.outbox_add("target", &msg).unwrap();
+        store.outbox_add("target", &msg, None).unwrap();
         store.db.execute_batch("CREATE TRIGGER fail_source_release BEFORE DELETE ON outbox BEGIN SELECT RAISE(FAIL,'disk failed'); END;").unwrap();
         assert!(store.outbox_anchored("anchor", "target", &msg.id).is_err());
         assert_eq!(store.outbox_for("target", crate::util::now_ms()).unwrap().0.len(), 1);
@@ -547,7 +547,7 @@ mod tests {
     fn retries_keep_one_complete_copy_and_completion_keeps_its_receipt() {
         let store = store();
         let mut msg = message("mail");
-        msg.files.push(Attachment { name: "task.md".into(), content: "do this".into(), path: None });
+        msg.files.push(Attachment { name: "task.md".into(), content: "do this".into(), ..Default::default() });
         assert!(store.anchor_accept("source", "target", &msg, NOW).unwrap());
         assert!(!store.anchor_accept("source", "target", &msg, NOW + 1).unwrap());
         let pending = store.anchor_pending().unwrap();
@@ -698,7 +698,7 @@ mod tests {
         let store = store();
         store.anchor_accept("source", "target", &message("mail"), NOW).unwrap();
         let mut notice = message("notice");
-        notice.files.push(Attachment { name: "unexpected.md".into(), content: "x".into(), path: None });
+        notice.files.push(Attachment { name: "unexpected.md".into(), content: "x".into(), ..Default::default() });
         assert!(store.anchor_finish("mail", Some(&notice)).is_err());
         assert_eq!(store.anchor_pending().unwrap().len(), 1);
         assert!(!store.inbox.exists());
@@ -729,5 +729,32 @@ mod tests {
             assert!(store.has("notice").unwrap());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mail_given_up_on_while_looking_for_an_anchor_tells_its_sender() {
+        let s = store();
+        let sender = crate::store::Remembered {
+            name: "api".into(),
+            key: "codex:api".into(),
+            agent: "codex".into(),
+            cwd: "~".into(),
+            repo: None,
+            branch: None,
+            doing: None,
+            tier: crate::proto::Tier::Pull,
+            last_seen: NOW,
+            attached: true,
+            mailbox: false,
+        };
+        s.upsert_session(&sender, "alex").unwrap();
+        let msg = Message { from: "alex/api".into(), ..message("01OLD") };
+        s.outbox_add("target", &msg, Some(&sender.key)).unwrap();
+        assert_eq!(s.outbox_meta_for("target", NOW + TTL_MS + 1).unwrap(), (Vec::new(), 1));
+        let told = s.take_notices();
+        assert!(
+            told.len() == 1 && told[0].to == "alex/api" && told[0].body.contains("couldn't be reached"),
+            "{told:?}"
+        );
     }
 }

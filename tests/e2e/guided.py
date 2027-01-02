@@ -5,7 +5,10 @@ two friends join it with the team link, typing only their names.
 
 Uses throwaway homes (agent configs are edited there, not yours) and answers "no" to the background service.
 """
-import json, os, pty, re, select, subprocess, tempfile, time
+import json, os, pty, re, select, subprocess, sys, tempfile, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from proofs import ANSWERS_JOINS
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, "target", "debug", "reason-network")
@@ -13,6 +16,11 @@ D = tempfile.mkdtemp(prefix="reason-network-guided-")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\r")
 DOWN, ENTER = "\x1b[B", "\r"
 results = []
+# Says yes when asked whether someone may join; shows nothing on this screen.
+DOOR = os.path.join(D, "door.sh")
+with open(DOOR, "w") as f:
+    f.write("#!/bin/sh\n" + ANSWERS_JOINS)
+os.chmod(DOOR, 0o755)
 
 
 def check(name, ok, detail=""):
@@ -23,12 +31,12 @@ def check(name, ok, detail=""):
 def env(who):
     home = os.path.join(D, who, "home")
     os.makedirs(os.path.join(home, ".codex"), exist_ok=True)  # a "Codex" to set up
-    # As a person's terminal: none of the variables agents set for their commands.
-    agents = ("CLAUDE", "CODEX_", "GEMINI_CLI", "AI_AGENT", "REASON_NETWORK_AGENT", "TINCAN_AGENT", "GROK_", "CURSOR_AGENT",
-              "OPENCODE", "COPILOT_")
-    e = {k: v for k, v in os.environ.items() if not k.startswith(agents)}
+    # As a person's terminal: none of the variables agents set for their commands, and none that name an agent's home.
+    e = {k: os.environ[k] for k in ("PATH", "TMPDIR", "LANG", "USER") if k in os.environ}
     e.update(HOME=home, REASON_NETWORK_HOME=os.path.join(D, who, "Reason Network"), REASON_NETWORK_MACHINE=who + "-box", REASON_NETWORK_NO_MDNS="1",
-             REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_NO_SERVICE="1", TERM="xterm-256color")
+             REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_NO_SERVICE="1", TERM="xterm-256color",
+             DBUS_SESSION_BUS_ADDRESS="test", REASON_NETWORK_OSASCRIPT_BIN=DOOR)
+    e["REASON_NETWORK_NOTIFY-SEND_BIN"] = DOOR
     return e
 
 
@@ -130,6 +138,41 @@ if link:
     except AssertionError as e:
         check("`Reason Network` after joining shows the team", False, str(e))
 
+
+def own_invite():
+    # The long form of the code: it finds alex's machine without an address lookup.
+    r = subprocess.run([BIN, "invite", "--me"], env=env("alex"), stdin=subprocess.DEVNULL, capture_output=True,
+                       text=True, timeout=60)
+    m = re.search(r"long form instead: \S+ join (\S+)", r.stdout)
+    assert m, r.stdout + r.stderr
+    return m.group(1)
+
+
+# Two more computers of alex's, where the login name is another.
+mini, nuc = ({**env(who), "USER": "ally"} for who in ("mini", "nuc"))
+if link:
+    try:
+        code = own_invite()
+        for args, want, name in (
+            (["--as", "ally"], "this invite is for alex's own machines", "another name given with --as is still refused"),
+            ([], "Joined team the boys as alex on mini-box.", "without --as, `invite --me`'s code gives the name"),
+        ):
+            r = subprocess.run([BIN, "join", code, *args, "--no-setup"], env=mini, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=120)
+            check(name, want in r.stdout + r.stderr, r.stdout + r.stderr)
+        t = Term(["join", own_invite()], nuc)
+        t.expect(r"What should teammates call you\?")
+        t.send("ally" + ENTER)
+        t.expect(r"this invite is for alex's own machines", timeout=90)
+        t.expect(r"Join as alex\?")
+        t.send(ENTER)
+        t.expect(r"Joined team the boys as alex on nuc-box", timeout=90)
+        t.expect(r"You're in")
+        t.wait()
+        check("the guided join offers the name the code is for", True)
+    except (AssertionError, subprocess.TimeoutExpired) as e:
+        check("joining with alex's own code", False, str(e))
+
 t = Term(["join"], env("sam"))
 try:
     t.expect(r"What should teammates call you\?")
@@ -173,7 +216,7 @@ for who, extra, shown in (("pat", {}, FORGED), ("gem", {"GEMINI_CLI": "1"}, FORG
         check(f"{who} joins the oddly named team", False, str(e))
         t.wait()
 
-for who in ("alex", "alice", "bob", "sam", "mal", "pat", "gem", "una"):
+for who in ("alex", "alice", "bob", "mini", "nuc", "sam", "mal", "pat", "gem", "una"):
     stop(who)
 print(f"\n{sum(results)}/{len(results)} guided checks passed  (state in {D})")
 raise SystemExit(0 if all(results) else 1)

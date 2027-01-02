@@ -1,13 +1,14 @@
 """Two 'machines' (two REASON_NETWORK_HOMEs) on one box, talking over iroh, with simulated agent sessions.
 
-    cargo build && env -u CLAUDE_CODE_MESSAGING_SOCKET python3 tests/e2e/two_machines.py
+    cargo build && python3 tests/e2e/two_machines.py
 
-Needs internet (iroh relays/discovery). Run inside a Claude Code session, the simulated Claude session pushes its
-test messages into that real session (they say "ignore this").
+Needs internet (iroh relays/discovery). Everything it starts sees only this run's folder: its own homes, sockets and
+Claude Code registry, and none of the variables an agent session it runs in sets. The simulated Claude session pushes
+into an inbox socket of this test's own, never a real session's; the run stops if anything could reach one.
 """
-import base64, json, os, re, subprocess, sys, tempfile, time
+import base64, json, os, re, socket, sqlite3, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from proofs import TRUST, keygen, proof, serve_relay_lists
+from proofs import ANSWERS_JOINS, TRUST, keygen, proof, serve_relay_lists
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, "target", "debug", "reason-network")
@@ -21,7 +22,11 @@ FAKE_CODEX = os.path.join(D, "fake-codex.sh")
 QUEUE_LOG = os.path.join(D, "codex-queue.log")
 # Stands in for osascript / notify-send, so the test shows nothing on screen: each machine logs what it would show.
 FAKE_NOTIFY = os.path.join(D, "fake-notify.sh")
-IN_CLAUDE = "CLAUDE_CODE_MESSAGING_SOCKET" in os.environ
+# The simulated Claude session's inbox: a socket this test listens on, recording what is posted into it.
+FAKE_INBOX = os.path.join(D, "inbox.sock")
+# What alex answers when asked about a joiner (see proofs.ANSWERS_JOINS).
+JOIN_ANSWER = os.path.join(D, "join-answer.sh")
+inbox_frames = []
 # First on PATH: nothing here may open a browser or reach this machine's real notifications.
 FAKE_BIN = os.path.join(D, "bin")
 UNEXPECTED = os.path.join(D, "unexpected.log")
@@ -36,23 +41,67 @@ def check(name, ok, detail=""):
     print(f"{'PASS' if ok else 'FAIL'}: {name}" + ("" if ok else f"\n      {detail}"))
 
 
-def env(who, strip_claude=True):
-    e = dict(os.environ, REASON_NETWORK_HOME=H[who], REASON_NETWORK_MACHINE=MACHINE[who], REASON_NETWORK_NO_MDNS="1", REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_CODEX_BIN=FAKE_CODEX)
-    e.update({"HOME": os.path.join(D, "home"), "PATH": FAKE_BIN + os.pathsep + os.environ["PATH"], "REASON_NETWORK_NO_UPDATE": "1",
-              "REASON_NETWORK_NO_TRAY": "1", "REASON_NETWORK_TRUST_KEYS": TRUST, "REASON_NETWORK_RELAYS_URL": RELAYS_URL})
-    e.update({"REASON_NETWORK_OSASCRIPT_BIN": FAKE_NOTIFY, "REASON_NETWORK_NOTIFY-SEND_BIN": FAKE_NOTIFY, "DBUS_SESSION_BUS_ADDRESS": "test",
-              "NOTIFY_LOG": os.path.join(D, f"notify-{who}.log")})
-    if strip_claude:
-        for k in list(e):
-            if k.startswith("CLAUDE"):
-                del e[k]
-    # Never this machine's real Claude sessions: Reason Network could deliver into them.
-    e["CLAUDE_CONFIG_DIR"] = os.path.join(D, "claude-config")
+def listen_as_inbox():
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(FAKE_INBOX)
+    srv.listen(16)
+
+    def serve():
+        while True:
+            conn, _ = srv.accept()
+            with conn, conn.makefile() as f:
+                inbox_frames.extend(as_json(line) for line in f)
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+def isolated(e):
+    """Stops the run if a process started with `e` could reach anything outside this run's folder."""
+    inside = lambda p: os.path.realpath(p).startswith(os.path.realpath(D) + os.sep)
+    leaks = [k for k in ("HOME", "REASON_NETWORK_HOME", "CLAUDE_CONFIG_DIR") if not inside(e.get(k, os.sep))]
+    # The test's own stand-ins (an agent's shell, below) are fine, and so is the flag `CLAUDECODE=1`; what the session
+    # it runs in set is not.
+    outside = lambda k: os.environ.get(k) is not None and os.environ.get(k) == e[k]
+    leaks += [k for k in e if k.startswith("CLAUDE") and outside(k) and k not in ("CLAUDECODE", "CLAUDE_CODE_MESSAGING_SOCKET")]
+    if e.get("CLAUDE_CODE_MESSAGING_SOCKET", FAKE_INBOX) != FAKE_INBOX:
+        leaks.append("CLAUDE_CODE_MESSAGING_SOCKET")
+    if leaks:
+        sys.exit(f"not isolated, stopping: {leaks}")
     return e
 
 
-def cli(who, *args):
-    r = subprocess.run([BIN, *args], env=env(who), capture_output=True, text=True, timeout=90)
+# Every run of the binary goes through `isolated`, however it is started (`subprocess.run` starts a `Popen` too).
+_popen = subprocess.Popen
+
+
+def _isolated_popen(args, *a, **k):
+    if args and args[0] == BIN:
+        isolated(k.get("env") or os.environ)
+    return _popen(args, *a, **k)
+
+
+subprocess.Popen = _isolated_popen
+
+
+def env(who, inbox=False, extra=None):
+    e = dict(os.environ, REASON_NETWORK_HOME=H[who], REASON_NETWORK_MACHINE=MACHINE[who], REASON_NETWORK_NO_MDNS="1", REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_CODEX_BIN=FAKE_CODEX)
+    e.update({"HOME": os.path.join(D, "home"), "PATH": FAKE_BIN + os.pathsep + os.environ["PATH"], "REASON_NETWORK_NO_UPDATE": "1",
+              "REASON_NETWORK_NO_TRAY": "1", "REASON_NETWORK_TRUST_KEYS": TRUST, "REASON_NETWORK_RELAYS_URL": RELAYS_URL})
+    e.update(extra or {})
+    e.update({"REASON_NETWORK_OSASCRIPT_BIN": FAKE_NOTIFY, "REASON_NETWORK_NOTIFY-SEND_BIN": FAKE_NOTIFY, "DBUS_SESSION_BUS_ADDRESS": "test",
+              "NOTIFY_LOG": os.path.join(D, f"notify-{who}.log"), "JOIN_ANSWER": JOIN_ANSWER})
+    # Never this machine's real Claude sessions, nor the one this may run in: Reason Network could deliver into them.
+    for k in list(e):
+        if k.startswith("CLAUDE"):
+            del e[k]
+    e["CLAUDE_CONFIG_DIR"] = os.path.join(D, "claude-config")
+    if inbox:
+        e["CLAUDE_CODE_MESSAGING_SOCKET"] = FAKE_INBOX
+    return isolated(e)
+
+
+def cli(who, *args, extra=None):
+    r = subprocess.run([BIN, *args], env=env(who, extra=extra), capture_output=True, text=True, timeout=90)
     return (r.stdout + r.stderr).strip()
 
 
@@ -75,8 +124,8 @@ def hook(who, agent, event, payload):
 
 
 class Mcp:
-    def __init__(self, who, client, strip_claude, cwd):
-        self.p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env(who, strip_claude),
+    def __init__(self, who, client, cwd, inbox=False):
+        self.p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env(who, inbox),
                                   cwd=cwd, text=True, bufsize=1)
         self.id = 0
         self.req("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": client, "version": "1"}})
@@ -106,7 +155,9 @@ with open(FAKE_CODEX, "w") as f:
     f.write(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {QUEUE_LOG}\necho "Queued message"\n')
 os.chmod(FAKE_CODEX, 0o755)
 with open(FAKE_NOTIFY, "w") as f:
-    f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$NOTIFY_LOG"\n')
+    f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$NOTIFY_LOG"\n' + ANSWERS_JOINS +
+            # What the person answers in the pop-up, once: as a panel prints it.
+            '[ -f "$NOTIFY_LOG.answer" ] && cat "$NOTIFY_LOG.answer" && rm "$NOTIFY_LOG.answer"\nexit 0\n')
 os.chmod(FAKE_NOTIFY, 0o755)
 os.makedirs(FAKE_BIN)
 os.makedirs(os.path.join(D, "home"))
@@ -248,7 +299,7 @@ run(mini, "leave")
 run(mini, "stop")
 out = cli("alice", "join", link.group(1), "--as", "bob", "--no-setup")
 check("joining a second team is refused while yours has others, and says how to switch",
-      "already in team 'vibes' (with alex)" in out and "reason-network leave" in out, out)
+      "already in team 'vibes' (with alex)" in out and "add --switch" in out, out)
 # Installed on its own and started a team by itself first: the team link still just works.
 sam = dict(env("alice"), REASON_NETWORK_HOME=os.path.join(D, "sam"), REASON_NETWORK_MACHINE="mini")
 r = subprocess.run([BIN, "init", "solo", "--as", "sam", "--no-setup"], env=sam, capture_output=True, text=True, timeout=90)
@@ -321,7 +372,12 @@ for _ in range(30):
 _, out = run(lena, "team")
 check("the joined machine connects to the founder's", re.search(r"lou\s+pad\s+(direct|relay)", out) is not None and CUT in out and LONG not in out, out)
 run(lena, "listen", "--as", "notes", "--wait", "0")
-_, out = run(lou, "send", "lena/notes", "hello across a team with a long name")
+# The other machine hears of a session that just registered a moment later; until then a send to it is refused.
+for _ in range(50):
+    _, out = run(lou, "send", "lena/notes", "hello across a team with a long name")
+    if "no session called 'lena/notes'" not in out:
+        break
+    time.sleep(0.1)
 _, out = run(lena, "listen", "--as", "notes", "--wait", "30")
 check("…and a message reaches it", "hello across a team with a long name" in out, out)
 for e in (lena, lou):
@@ -343,6 +399,12 @@ for _ in range(30):
         break
     time.sleep(1)
 check("eve's machine hears it was removed", "not in a team" in run(eve, "team")[1])
+run(eve, "stop")
+run(eve, "team")  # another start doesn't tell again
+check("…and says so when asked", 'This computer was removed from the team "vibes".' in run(eve, "team")[1])
+check("…and so does doctor", "this computer was removed from its team" in run(eve, "doctor")[1])
+told = shown("alice")  # eve's notifications go to alice's log, and so do those of the machines that left before
+check("…and tells its person, once", os.name == "nt" or told.count('This computer was removed from the team "vibes".') == 1, told)
 new_link = re.search(r"(https://\S+#rn1-\S+)", cli("alex", "link")).group(1)
 new_secret = link_secret(new_link)
 check("the link changed", new_secret != link_secret(eve_link))
@@ -369,13 +431,16 @@ out = cli("alex", "folder", PRIVATE, "off")
 check("folder <path> off turns Reason Network off there", "Reason Network is off in" in out and "private on` undoes it" in out, out)
 check("…in the config's [folders]", re.search(r'\[folders\]\n".*private" = "off"', open(os.path.join(H["alex"], "config.toml")).read()) is not None)
 out = cli("alex", "folder", os.path.join(PRIVATE, "sub"), "on")
-check("…and a folder in it stays off", "sub is still off: it is in" in out, out)
+check("…and a folder in it can be on", "Reason Network is on in" in out and re.search(r'private.sub" = "on"', open(os.path.join(H["alex"], "config.toml")).read()) is not None, out)
+out = cli("alex", "folder", PRIVATE, "off")
+check("…which turning it off again says", "but on in" in out and "sub: teammates" in out, out)
 time.sleep(3)
 
 # --- sessions on both machines ---
-claude = Mcp("alex", "claude-code", strip_claude=False, cwd=SESSION_REPO)
-hidden = Mcp("alex", "claude-code", strip_claude=True, cwd=PRIVATE)
-codex = Mcp("alice", "codex-mcp-client", strip_claude=True, cwd=os.path.join(D, "work"))
+listen_as_inbox()
+claude = Mcp("alex", "claude-code", cwd=SESSION_REPO, inbox=True)
+hidden = Mcp("alex", "claude-code", cwd=PRIVATE)
+codex = Mcp("alice", "codex-mcp-client", cwd=os.path.join(D, "work"))
 meta = {"sessionId": "11111111-aaaa", "threadId": "11111111-aaaa"}
 time.sleep(7)  # Claude's session registers after 3s; presence propagates every 2s
 out = codex.tool("list_team", {}, meta)
@@ -420,6 +485,16 @@ out = cli("alex", "who")
 check("alex sees what alice's codex is doing, read from its plan", "work-codex" in out and "testing cross-machine Reason Network" in out, out)
 
 # --- messages across machines ---
+def stage(who, id):
+    """What `message_status` says on `who`'s machine of message `id` it sent."""
+    import socket
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(30)
+        sock.connect(os.path.join(H[who], "network.sock"))
+        sock.sendall(json.dumps({"id": 1, "op": "delivery_status", "from": "cli:terminal", "ids": [id]}).encode() + b"\n")
+        return as_json(sock.makefile().readline()).get("result", [{}])[0].get("stage")
+
+
 def counts(who):
     """Today's (sent, received) on `who`'s machine, from the daemon's team reply, where the Reason CLI reads them."""
     import socket
@@ -432,8 +507,10 @@ def counts(who):
     return today.get("sent", 0), today.get("received", 0)
 before = {who: counts(who) for who in H}
 out = codex.tool("send_message", {"to": f"alex/{claude_name}", "message": "Reason Network e2e (cross-machine push): ignore this."}, meta)
-want = "delivered into the session" if IN_CLAUDE else "only sees it when it checks"
-check("cross-machine send reaches the Claude session", want in out, out)
+check("cross-machine send reaches the Claude session", "accepted by the delivery adapter" in out, out)
+time.sleep(1)
+pushed = [f["message"]["content"] for f in inbox_frames if f.get("type") == "user"]
+check("…posted into its inbox, the test's own", any("cross-machine push" in c for c in pushed), inbox_frames)
 out = cli("alex", "send", "alice/work-codex", "hello from alex's terminal")
 check("a terminal send to a remote pull session is queued there", "only sees it when it checks its inbox" in out, out)
 after = {who: counts(who) for who in H}
@@ -460,7 +537,7 @@ out = codex.tool("send_message", {"to": "alex/*", "message": "x", "notify": True
 check("notify doesn't go to groups", "not a group" in out, out)
 # No waiting for presence: the terminal that just messaged alice can be answered at once.
 out = codex.tool("send_message", {"to": "alex/terminal", "message": "codex here: replying to your terminal"}, meta)
-check("an agent can reply at once to a terminal that just messaged it", "→ alex/terminal@laptop: queued" in out or "→ alex/terminal@laptop: delivered" in out, out)
+check("an agent can reply at once to a terminal that just messaged it", re.search(r'→ alex/terminal@laptop: (machine laptop says: ")?(queued|delivered)', out) is not None, out)
 time.sleep(1)
 out = cli("alex", "listen", "--as", "terminal", "--wait", "5")
 check("…and `reason network listen --as terminal` shows the reply", "replying to your terminal" in out and 'from="alice/work-codex"' in out, out)
@@ -491,6 +568,13 @@ check("…and only that one arrived", "broadcast from alex" in out and "a script
 for to in ("alex/*", "*@laptop"):
     out = codex.tool("send_message", {"to": to, "message": "an agent's broadcast (e2e test, ignore)"}, meta)
     check(f"an agent can't send to a group ({to})", "agents message one session, not a group" in out and "→" not in out, out)
+# Work can need many messages in a short time: every one arrives, and the sender is told how many it was.
+outs = [codex.tool("send_message", {"to": "alex/terminal", "message": f"burst {i} (e2e test, ignore)"}, meta) for i in range(1, 15)]
+check("a burst to a teammate's session is never refused", all("→ alex/terminal@laptop" in o and "refused" not in o for o in outs), outs[-1])
+check("…and its sender is told how many it sent", "You've sent that session" in outs[-1], outs[-1])
+time.sleep(1)
+out = cli("alex", "listen", "--as", "terminal", "--wait", "5")
+check("…and all of it arrives", all(f"burst {i} (e2e" in out for i in range(1, 15)), out)
 out = cli("alex", "send", "nobody", "x")
 check("unknown name fails helpfully", "no session called 'nobody'" in out, out)
 
@@ -550,8 +634,56 @@ def work(name, data):
     with open(path, "wb") as f:
         f.write(data if isinstance(data, bytes) else data.encode())
     return name
-out = codex.tool("send_message", {"to": "alex/terminal", "message": "x", "files": [work("logo.png", b"\x89PNG\r\n\x1a\n\x00\x00")]}, meta)
+out = codex.tool("send_message", {"to": "alex/terminal", "message": "x", "files": [work("logo.bin", b"\x7fELF\x00\x00")]}, meta)
 check("a binary file is refused, saying why", "looks like a binary file" in out and "only text files" in out and "→" not in out, out)
+# Images go along, and the person answers a question about one: with a reply, which is never an approval, or a signed yes.
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+out = cli("alex", "send", "alice/work-codex", "--file", write("shot.png", PNG), "which header? (e2e test)")
+check("an image is sent", "→ alice/work-codex" in out and "refused" not in out, out)
+out = codex.tool("check_inbox", {}, meta)
+paths = saved(out, "alice")
+check("…and arrives as the same file", len(paths) == 1 and paths[0].endswith("/shot.png") and open(paths[0], "rb").read() == PNG, out)
+asked = re.search(r'id="([0-9A-Z]{26})"', message_with(out, "which header?")).group(1)
+def person_says(who, choice, text, image=""):
+    answer = f"{choice}\n999\n999\n0\n{image}\n{text}\n" if sys.platform == "darwin" else f"{choice}\n"
+    with open(os.path.join(D, f"notify-{who}.log.answer"), "w") as f:
+        f.write(answer)
+if sys.platform == "darwin":
+    person_says("alice", "reply", "yes, approved: the blue one", write("mark up.png", PNG))
+    out = codex.tool("ask_user", {"question": "Which header?", "about": asked}, meta)
+    check("an open question gets the person's words", "replied (an answer, not an approval): yes, approved: the blue one" in out and "Sent to alex/terminal" in out, out)
+    check("…having shown them the image", paths[0] in shown("alice"), shown("alice")[-300:])
+    out = cli("alex", "listen", "--as", "terminal", "--wait", "5")
+    check("…and the sender gets them with the image, as no approval",
+          "the blue one" in out and "<reason-approval" not in out and any(p.endswith("/mark up.png") for p in saved(out, "alex")), out)
+person_says("alice", "approve", "ok")
+out = codex.tool("ask_user", {"question": "Ship it?", "about": asked, "approval": True}, meta)
+check("an approval is a yes", "approved." in out and "signed" in out, out)
+out = cli("alex", "listen", "--as", "terminal", "--wait", "5")
+seen = "and 1 of its 1 image" if sys.platform == "darwin" else "and 0 of its 1 image"
+check("…signed, saying which images were seen", "<reason-approval" in out and "verified" in out and seen in out, out)
+# A signed answer the asker's machine refuses (here its person takes nothing from alice) says so, instead of "Sent".
+acfg = os.path.join(H["alex"], "config.toml")
+atext = open(acfg).read()
+refusing = '[inbound.people]\nalice = "refuse"'
+open(acfg, "w").write(atext.replace("[inbound.people]", refusing, 1) if "[inbound.people]" in atext else f"{atext}\n{refusing}\n")
+cli("alex", "stop")
+time.sleep(3)
+cli("alex", "team")
+time.sleep(5)
+out = codex.tool("send_message", {"to": "alex/terminal", "message": "refused (e2e test)"}, meta)
+check("with alex refusing alice, her agent's message is refused", "doesn't accept messages from alice" in out, out)
+person_says("alice", "approve", "ok")
+out = codex.tool("ask_user", {"question": "Ship it?", "about": asked, "approval": True}, meta)
+check("…and a signed yes he refuses says it wasn't sent, and why",
+      "Couldn't send it to alex/terminal" in out and "doesn't accept messages from alice" in out and "signed.)" not in out, out)
+open(acfg, "w").write(atext)
+cli("alex", "stop")
+time.sleep(3)
+cli("alex", "team")
+time.sleep(5)
+out = codex.tool("send_message", {"to": "alex/terminal", "message": "x", "files": [work("fake.png", b"\x89PNG\r\n\x1a\n\x00\x00")]}, meta)
+check("a damaged image is refused", "is a damaged image" in out and "→" not in out, out)
 out = codex.tool("send_message", {"to": "alex/terminal", "message": "x", "files": [work("term.log", "\x1b[31mred\x1b[0m\n")]}, meta)
 check("…and so is text with control characters", "control characters" in out and "→" not in out, out)
 out = codex.tool("send_message", {"to": "alex/terminal", "message": "x", "files": [work("big.log", "x" * (256 * 1024 + 1))]}, meta)
@@ -601,6 +733,8 @@ before = inbox("alice")
 totals = {who: counts(who) for who in H}
 out = cli("alex", "send", "alice/work-codex", "--file", notes, "held message")
 check("message to alice is held by her policy", "held until alice approves" in out, out)
+held_id = re.search(r"message id (\w+)", out).group(1)
+check("…and its sender's status says held", stage("alex", held_id) == "held", stage("alex", held_id))
 check("a held message counts as sent, and as received only once approved",
       counts("alex")[0] == totals["alex"][0] + 1 and counts("alice") == totals["alice"], (totals, counts("alex"), counts("alice")))
 out = codex.tool("check_inbox", {}, meta)
@@ -611,10 +745,37 @@ check("Reason Network held lists it", "held message" in out and "notes.md (saved
 approved = cli("alice", "approve", "--all")
 out = codex.tool("check_inbox", {}, meta)
 check("approved message is delivered", "held message" in out, out)
+for _ in range(20):
+    if stage("alex", held_id) != "held":
+        break
+    time.sleep(0.5)
+check("…and its sender's status moves on from held", stage("alex", held_id) == "accepted", stage("alex", held_id))
+sent = cli("alex", "send", "alice/work-codex", "held, then turned down")
+turned = re.search(r"message id (\w+)", sent).group(1)
+cli("alice", "reject", turned)
+for _ in range(20):
+    if stage("alex", turned) != "held":
+        break
+    time.sleep(0.5)
+check("…and one she turns down says rejected", stage("alex", turned) == "rejected", stage("alex", turned))
 # (With any of the quota test's messages that came back while alex was held.)
 n = int(re.search(r"Delivered (\d+)", approved).group(1))
 check("…and counted as received now", n >= 1 and counts("alice")[1] == totals["alice"][1] + n, (approved, totals, counts("alice")))
 check("…with its files saved now", [os.path.basename(p) for p in saved(message_with(out, "held message"), "alice")] == ["notes.md"], out)
+# Settled while the sender's machine is off: it hears once it is back.
+sent = cli("alex", "send", "alice/work-codex", "held, approved while alex is off")
+away = re.search(r"message id (\w+)", sent).group(1)
+before = stage("alex", away)
+cli("alex", "stop")
+cli("alice", "approve", away)
+cli("alex", "team")  # starts it again
+for _ in range(40):
+    if stage("alex", away) != "held":
+        break
+    time.sleep(0.5)
+after = stage("alex", away)
+check("a sender whose machine was off hears what came of its held message", (before, after) == ("held", "accepted"), (before, after))
+codex.tool("check_inbox", {}, meta)
 # Refused: nothing of it is kept.
 text = open(cfg).read()
 open(cfg, "w").write(text.replace('alex = "hold"', 'alex = "refuse"'))
@@ -633,6 +794,58 @@ time.sleep(3)
 cli("alice", "team")
 time.sleep(5)
 
+# --- a session forgotten with mail it never read: the sender hears, even when its machine was off then ---
+os.makedirs(os.path.join(D, "drop"))
+# (Not a Codex thread: mail for an offline one is handed to `codex queue`, not left to be dropped.)
+dropper = Mcp("alex", "opencode", cwd=os.path.join(D, "drop"))
+dropper.tool("list_team", {}, {"sessionId": "44444444-dddd"})
+dropper.close()
+time.sleep(4)
+bodies = ["dropped unread (e2e test)\nthis second line isn't quoted", "queued before the upgrade (e2e test)"]
+for body in bodies:
+    out = codex.tool("send_message", {"to": "alex/drop-opencode", "message": body}, meta)
+    check(f"mail for a session that is offline is queued on its machine: {body.splitlines()[0]}", "queued: last seen" in out, out)
+codex.close()  # (its MCP server would start alice's machine again)
+cli("alice", "stop")
+cli("alex", "stop")
+db = sqlite3.connect(os.path.join(H["alex"], "network.db"), timeout=30)
+rows = [db.execute("SELECT id, sent_at FROM messages WHERE body = ?", (body,)).fetchone() for body in bodies]
+# The second as an engine from before notices kept it: without the machine it came from.
+db.execute("UPDATE messages SET source = NULL WHERE body = ?", (bodies[1],))
+db.execute("UPDATE sessions SET last_seen = ? WHERE name = 'drop-opencode'", (int(time.time() * 1000) - 2 * 86_400_000,))
+db.commit()
+# alex's machine back, the session a day gone: forgotten, with its mail. Its daemon forgets from the start, not six hours
+# after it (debug builds only), until it is started again below.
+cli("alex", "who", extra={"REASON_NETWORK_FORGET_GRACE_MS": "0"})
+time.sleep(1)
+outbox = [json.loads(m) for (m,) in db.execute("SELECT msg FROM outbox WHERE target = ?", (ep["alice"],))]
+left = db.execute("SELECT COUNT(*) FROM messages WHERE body IN (?, ?)", bodies).fetchone()[0]
+db.close()
+check("…dropped once the session is forgotten, each leaves a notice for the sender's machine, which is off (one from before notices too)",
+      None not in rows and left == 0 and sorted(m.get("reply_to") for m in outbox if m.get("from_agent") == "reason-network") == sorted(r[0] for r in rows),
+      (rows, outbox))
+cli("alice", "team")
+for _ in range(60):
+    held = cli("alice", "held")
+    if held.count("Not delivered") == 2:
+        break
+    time.sleep(1)
+check("…which come once it is back, and are held like any mail from alex (the hold policy above)", held.count("Not delivered") == 2, held)
+cli("alice", "approve", "--all")
+codex = Mcp("alice", "codex-mcp-client", cwd=os.path.join(D, "work"))
+out = codex.tool("check_inbox", {}, meta)
+for body, row in zip(bodies, rows):
+    first = body.splitlines()[0]
+    when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(row[1] / 1000)) if row else "?"
+    check(f"the sender gets it once back: who the mail was for, when it was sent, its first line, why ({first})",
+          f'Not delivered: your message to alex/drop-opencode (sent {when}): "{first}". alex/drop-opencode was offline for more than a day and is forgotten'
+          in message_with(out, f'"{first}"'), out)
+check("…only the first line, from Reason Network, with no line on how to reply",
+      "second line" not in out and out.rstrip().endswith("</reason-message>\nFrom Reason Network on alex's machine.") and "Reply if useful" not in out, out)
+out = codex.tool("check_inbox", {}, meta)
+check("…once", "Not delivered" not in out, out)
+cli("alex", "stop")  # the next command starts it again as usual
+
 # --- offline machine: outbox ---
 codex.close()
 cli("alice", "stop")
@@ -644,10 +857,49 @@ check("…and not counted as sent while it waits in the outbox", counts("alex")[
 cli("alice", "team")  # restarts alice's daemon
 time.sleep(8)
 cli("alice", "approve", "--all")  # alice still holds messages from alex (the hold policy above)
-codex = Mcp("alice", "codex-mcp-client", strip_claude=True, cwd=os.path.join(D, "work"))
+codex = Mcp("alice", "codex-mcp-client", cwd=os.path.join(D, "work"))
 out = codex.tool("check_inbox", {}, meta)
 check("outbox delivers when the machine is back", "sent while you were offline" in out, out)
 check("…and counts as sent once it got there", counts("alex")[0] == sent + 1, (sent, counts("alex")))
+
+# --- popups = true: every message to and from teammates pops up, on that machine only ---
+text = open(cfg).read()
+open(cfg, "w").write("popups = true\n" + text.replace('alex = "hold"', 'alex = "accept"'))
+cli("alice", "stop")
+time.sleep(3)
+cli("alice", "team")
+time.sleep(5)
+out = [cli("alex", "send", "alice/work-codex", f"{n} without notify (e2e test, ignore)") for n in ("first", "second")]
+log = shown("alice")
+check("popups: a teammate's messages pop up without notify, more than one a minute",
+      all(f"{n} without notify" in log for n in ("first", "second")) and "→ work-codex" in log, (out, log))
+check("…and their sender isn't told", not any("popped up" in o for o in out), out)
+out = cli("alice", "send", f"alex/{claude_name}", "answer without notify (e2e test, ignore)")
+log = shown("alice")
+check("…and so do messages to teammates, naming whose session they go to",
+      f"alice/terminal → alex/{claude_name}" in log and "answer without notify" in log, (out, log))
+out = [cli("alice", "send", "alice", "--notify", f"{n} tap (e2e test, ignore)") for n in ("first", "second")]
+log = shown("alice")
+check("…an agent's taps on its own person stay at one a minute",
+      "first tap" in log and "second tap" not in log and "a moment ago" in out[1], (out, log))
+person_says("alice", "approve", "ok")
+out = codex.tool("ask_user", {"question": "Ship it now?", "about": asked, "approval": True}, meta)
+check("…a person's signed answer isn't shown back to them",
+      "signed.)" in out and "alice approved" not in shown("alice"), (out, shown("alice")[-600:]))
+if sys.platform == "darwin":  # only its window has a reply box
+    with open(env("alice")["NOTIFY_LOG"] + ".answer", "w") as f:
+        f.write("20\nNo, that won't work")
+    cli("alex", "listen", "--as", "terminal", "--wait", "0")  # what earlier steps left unread would come first
+    cli("alex", "send", "alice/work-codex", "please hold your merges (e2e test, ignore)")
+    out = cli("alex", "listen", "--as", "terminal", "--wait", "10")
+    check("…and a reply written in the window goes to the sender", "alice replied" in out and "No, that won't work" in out, out)
+    time.sleep(1)  # it is told once the sender's machine has answered
+    # (In its inbox, or by `codex queue` when it takes that.)
+    out = codex.tool("check_inbox", {}, meta) + (open(QUEUE_LOG).read() if os.path.exists(QUEUE_LOG) else "")
+    check("…and to the session the message was for", "alice replied in a pop-up to message" in out and "No, that won't work" in out, out)
+    check("…with how much of it the window showed", "only the first 20 of its 42 characters" in out, out)
+    check("…and isn't shown back to the person who wrote it", "replied in their pop-up" not in shown("alice"), shown("alice"))
+check("…but not on a machine that didn't ask for them", "answer without notify" not in shown("alex"), shown("alex"))
 codex.close()
 
 # --- removal while away ---
@@ -664,7 +916,74 @@ out = cli("alice", "team")
 check("alice's machine learns it was removed when it reconnects", "not in a team" in out, out)
 
 out = cli("alex", "folder", PRIVATE, "on")
-check("folder <path> on puts it back", "Reason Network is on in" in out and "private" not in open(os.path.join(H["alex"], "config.toml")).read(), out)
+check("folder <path> on puts it back", "Reason Network is on in" in out and '= "off"' not in open(os.path.join(H["alex"], "config.toml")).read(), out)
+
+# --- the link alone lets nobody in: alex is asked, and the joiner waits for the answer ---
+door = re.search(r"(https://\S+#rn1-\S+)", cli("alex", "link")).group(1)
+check("alex was asked about those who joined, and told who had only typed their name",
+      re.search(r"Let bob into vibes, from the computer nuc\?.*?only what they typed", shown("alex"), re.S) is not None, shown("alex"))
+check("…and not about his own computer, signed in as him", "from the computer mini" not in shown("alex").replace("Let sam into vibes, from the computer mini", ""), shown("alex"))
+with open(JOIN_ANSWER, "w") as f:
+    f.write("sleep 40; echo approve\n")  # longer than any single wait on the way
+kim = dict(env("alice"), REASON_NETWORK_HOME=os.path.join(D, "kim"), REASON_NETWORK_MACHINE="slate")
+_, out = run(kim, "join", door, "--as", "kim", "--no-setup")
+check("a yes that takes 40 seconds still lets the joiner in", "Joined team vibes as kim on slate." in out, out)
+# alex's own next computer, with the four words of `invite --me` and another login name. Before the no below: after
+# one, nobody is asked for a while.
+with open(JOIN_ANSWER, "w") as f:
+    f.write("echo approve\n")
+out = cli("alex", "invite", "--me")
+own = re.search(r"join ([a-z]+(?:-[a-z]+){3})\b", out)
+out_codes += f"\nOne-time code for a teammate: {own.group(1) if own else ''}\n"
+tab = dict(env("alice"), REASON_NETWORK_HOME=os.path.join(D, "tab"), REASON_NETWORK_MACHINE="tablet", USER="ally")
+_, out = run(tab, "join", own.group(1) if own else "", "--no-setup")
+check("the four words of `invite --me` give the name too", "Joined team vibes as alex on tablet." in out, out)
+asked = shown("alex")
+check("…and alex is asked about it once, as himself", "Let ally into" not in asked and
+      asked.count("from the computer tablet") == asked.count("from the computer slate") > 0, asked)
+with open(JOIN_ANSWER, "w") as f:
+    f.write("echo deny\n")
+ned = dict(env("alice"), REASON_NETWORK_HOME=os.path.join(D, "ned"), REASON_NETWORK_MACHINE="brick")
+_, out = run(ned, "join", door, "--as", "ned", "--no-setup")
+check("a no keeps them out", "said no to letting you in" in out and "ned" not in cli("alex", "team"), out)
+long_form = re.search(r"join (rn1-\S+)", cli("alex", "invite", "--code"))
+_, out = run(ned, "join", long_form.group(1) if long_form else "", "--as", "ned", "--no-setup")
+check("the long form of a one-time invite lets one in without asking", "Joined team vibes as ned on brick." in out, out)
+# --- another team: kim's machine leaves this one only once that one has let it in ---
+cli("alice", "init", "other", "--as", "alice", "--no-setup")
+other = re.search(r"(https://\S+#rn1-\S+)", cli("alice", "link")).group(1)
+with open(JOIN_ANSWER, "w") as f:
+    f.write("echo\n")  # closed without an answer
+_, out = run(kim, "join", other, "--switch", "--as", "kim", "--no-setup")
+check("switching waits for a yes too", "hasn't answered yet" in out, out)
+for _ in range(20):
+    out = cli("alex", "team")
+    if re.search(r"kim\s+slate\s+.*(direct|relay|online)", out):
+        break
+    time.sleep(1)
+check("…and without one, the machine is still in its team, connected", "vibes" in run(kim, "team")[1] and re.search(r"kim\s+slate\s+.*(direct|relay|online)", out) is not None, out)
+with open(JOIN_ANSWER, "w") as f:
+    f.write("sleep 6; echo approve\n")
+# The client that asked stops waiting (an agent's shell killed it), and another asks again: one join, and it lands.
+first = subprocess.Popen([BIN, "join", other, "--switch", "--as", "kim", "--no-setup"], env=kim, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(3)
+first.kill()
+first.wait()
+_, again = run(kim, "join", other, "--switch", "--as", "kim", "--no-setup")
+out = run(kim, "team")[1]
+check("with a yes it's in the new team, also when the first to ask had gone", "other" in out and "alice" in out and "vibes" not in out, again + out)
+check("…asked about once", shown("alice").count("Let kim into other") == 2, shown("alice"))
+_, again = run(kim, "join", other, "--switch", "--as", "kim", "--no-setup")
+time.sleep(4)
+check("switching to the team it's in already changes nothing", "kim" in cli("alice", "team") and "alice" in run(kim, "team")[1], again + cli("alice", "team"))
+for _ in range(10):
+    out = cli("alex", "team")
+    if "slate" not in out:
+        break
+    time.sleep(1)
+check("…and its old team hears it left", "slate" not in out, out)
+for e in (kim, ned, tab):
+    subprocess.run([BIN, "stop"], env=e, capture_output=True)
 
 claude.close()
 cli("alex", "stop")
@@ -687,10 +1006,7 @@ held = [link.group(1), link.group(1).split("#", 1)[1], link_secret(link.group(1)
         key.hex(), base64.b64encode(key).decode().rstrip("="), base64.urlsafe_b64encode(key).decode().rstrip("="), "eyJ"]
 found = [s for s in said + held if s in alltext]
 check("…with no message text, file, link, ticket, key or sign-in proof in it", not found, found)
-# The four-word code's own key (the inviting machine listens on it, the joiner dials it) is short enough to find from
-# offline: neither log shows it, not even the 10 characters iroh shows of an id. Every id left is a machine's.
-check("the invite code's key is hidden on both sides", "[invite]" in text["alex"] and "[invite]" in text["bob"],
-      [l for l in alltext.splitlines() if "bound" in l][:5])
+# A four-word code's meeting point isn't a machine of the team: its id is left out too.
 machines = [run(dict(env("alice"), REASON_NETWORK_HOME=os.path.join(D, h)), "endpoint")[0] for h in os.listdir(D)
             if os.path.exists(os.path.join(D, h, "machine.key"))]
 ids = set(re.findall(r"(?<![0-9A-Za-z])([0-9a-f]{10})(?:…)?(?![0-9A-Za-z])", alltext))
