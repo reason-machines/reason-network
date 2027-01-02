@@ -1,4 +1,4 @@
-use super::{Daemon, Live, log, sessions::HOOK_TTL_MS};
+use super::{Daemon, Inner, Live, log, sessions::HOOK_TTL_MS};
 use crate::{
     antigravity::{Route, cli_transcript},
     git::GitInfo,
@@ -64,13 +64,9 @@ impl Cli {
         }
     }
 
-    /// Whether to ask its agent for a route: once, each time it has none.
-    pub(super) fn ask(&mut self) -> bool {
-        self.route.is_none() && !std::mem::replace(&mut self.asked, true)
-    }
-
-    /// Its route didn't take a message, so no turn started.
-    pub(super) fn failed(&mut self) {
+    /// Its route didn't take a message, so the turn counted for it never started.
+    pub(super) fn failed(&mut self, by_agent: bool) {
+        self.woken = self.woken.saturating_sub(u32::from(by_agent));
         self.owed = self.owed.saturating_sub(1);
         self.route = None;
         self.asked = false;
@@ -181,6 +177,9 @@ impl Daemon {
     /// The way into a CLI conversation, from its own shell. Returns its address. Never for any other session, whose mail
     /// would go to an address the caller chose, nor the App's, which its sidecar wakes.
     pub(super) fn route_antigravity(&self, conversation: &str, route: Route) -> Result<String> {
+        if !route.local() {
+            bail!("the language server it names is not on this machine");
+        }
         let mut g = self.inner.lock().unwrap();
         self.prune(&mut g);
         let Some(l) = g.live.get_mut(&format!("antigravity:{conversation}")).filter(|l| l.is_cli()) else {
@@ -194,9 +193,22 @@ impl Daemon {
         l.cli.human_at = l.cli.human_at.max(l.since);
         l.push_failed = false;
         l.reg.tier = Tier::Push;
-        l.attached = true;
         self.presence_changed();
         Ok(address)
+    }
+
+    /// Whether a hook asks the agent of the CLI conversation `key` for a route: once, each time it has none. Only if
+    /// mail went to or from it (before a restart too), and not in a turn so long that the route would lapse at once.
+    pub(super) fn ask_route(&self, g: &mut Inner, key: &str, now: i64) -> Result<bool> {
+        let Some(l) = g
+            .live
+            .get_mut(key)
+            .filter(|l| l.is_cli() && l.cli.route.is_none() && !l.cli.asked && now - l.cli.human_at <= HOOK_TTL_MS)
+        else {
+            return Ok(false);
+        };
+        l.cli.asked = l.attached || g.store.session_by_key(key)?.is_some_and(|r| r.attached);
+        Ok(l.cli.asked)
     }
 }
 
@@ -268,20 +280,92 @@ mod tests {
         cli.turn(7);
         assert!(cli.way_in(false, true, 7).is_ok());
         assert_eq!(cli.human_at, 7);
+        // One whose send failed never started: it doesn't count.
+        for by_agent in [true, false] {
+            cli.started(true, 7);
+            cli.turn(7);
+            cli.started(by_agent, 7);
+            cli.failed(by_agent);
+            assert_eq!((cli.woken, cli.owed, cli.route.is_none()), (1, 0, true));
+            cli.turn(7);
+        }
+    }
+
+    /// Another agent writes to the session at `to`.
+    async fn write(d: &Arc<Daemon>, to: &str) {
+        d.hook(hook("cursor", "start", "", None)).await.unwrap();
+        d.send("cursor:c1".into(), to, "hi", None, true, false, None, Vec::new()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_conversation_mail_went_to_or_from_is_asked_for_a_route() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let prompt = || d.hook(hook("antigravity", "prompt", "antigravity-cli", None));
+        let first = prompt().await.unwrap();
+        assert!(!first.ask_wake && !prompt().await.unwrap().ask_wake, "it never used the network");
+        write(&d, &first.address.unwrap()).await;
+        let shown = prompt().await.unwrap();
+        assert!(shown.text.is_some() && shown.ask_wake);
+        assert!(!prompt().await.unwrap().ask_wake, "asked once");
+        // The route went with the daemon, or its process. That it had mail is remembered.
+        d.inner.lock().unwrap().live.remove("antigravity:c1");
+        assert!(prompt().await.unwrap().ask_wake);
+
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let prompt = || d.hook(hook("antigravity", "prompt", "antigravity-cli", None));
+        assert!(!prompt().await.unwrap().ask_wake);
+        let to = d.hook(hook("cursor", "start", "", None)).await.unwrap().address.unwrap();
+        d.send("antigravity:c1".into(), &to, "hi", None, true, false, None, Vec::new()).await.unwrap();
+        assert!(prompt().await.unwrap().ask_wake, "it sent some");
+    }
+
+    #[tokio::test]
+    async fn a_linked_conversation_keeps_its_name_and_mail_once_its_process_is_gone() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let prompt = |id: &str| {
+            d.hook(HookCall { session_id: id.into(), ..hook("antigravity", "prompt", "antigravity-cli", None) })
+        };
+        let first = prompt("c1").await.unwrap().address.unwrap();
+        d.route_antigravity("c1", route()).unwrap();
+        write(&d, &first).await;
+        let mut exited = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        exited.wait().unwrap();
+        d.inner.lock().unwrap().live.get_mut("antigravity:c1").unwrap().reg.pid = Some(exited.id());
+        d.prune(&mut d.inner.lock().unwrap());
+        assert!(!d.inner.lock().unwrap().live.contains_key("antigravity:c1"));
+        let next = prompt("c2").await.unwrap();
+        assert!(next.address.as_ref() != Some(&first) && next.text.is_none(), "{next:?}");
+        let back = prompt("c1").await.unwrap();
+        assert!(back.address == Some(first) && back.text.is_some(), "{back:?}");
     }
 
     #[tokio::test]
     async fn only_a_conversation_of_the_cli_takes_a_route() {
         for (agent, app) in [("cursor", "antigravity-cli"), ("antigravity", "antigravity")] {
             let d = Arc::new(super::super::test_daemon(Default::default()));
+            let address = d.hook(hook(agent, "prompt", app, None)).await.unwrap().address.unwrap();
+            d.hook(hook("copilot", "start", "", None)).await.unwrap();
+            d.send("copilot:c1".into(), &address, "hi", None, true, false, None, Vec::new()).await.unwrap();
             assert!(!d.hook(hook(agent, "prompt", app, None)).await.unwrap().ask_wake, "{agent} in {app}");
             assert!(d.route_antigravity("c1", route()).is_err(), "{agent} in {app}");
             assert!(d.inner.lock().unwrap().live.values().all(|l| l.cli.route.is_none()));
         }
         let d = Arc::new(super::super::test_daemon(Default::default()));
         assert!(d.route_antigravity("c1", route()).is_err(), "its hooks haven't registered it");
-        assert!(d.hook(hook("antigravity", "prompt", "antigravity-cli", None)).await.unwrap().ask_wake);
-        d.route_antigravity("c1", route()).unwrap();
+        d.hook(hook("antigravity", "prompt", "antigravity-cli", None)).await.unwrap();
+        for address in
+            ["192.0.2.1:80", "example.com:80", "localhost:1@example.com:80", "localhost.example.com:80", "localhost"]
+        {
+            let route = Route { address: address.into(), ..route() };
+            assert!(d.route_antigravity("c1", route).is_err(), "{address} is not on this machine");
+        }
+        for address in ["[::1]:80", "127.0.0.1:80", "localhost:80"] {
+            d.route_antigravity("c1", Route { address: address.into(), ..route() }).unwrap();
+        }
         assert!(d.inner.lock().unwrap().live["antigravity:c1"].reg.tier == Tier::Push);
         assert!(!format!("{:?}", route()).contains("secret"));
     }
@@ -291,8 +375,8 @@ mod tests {
         let d = Arc::new(super::super::test_daemon(Default::default()));
         let me = std::process::id();
         let call = |event, pid| d.hook(hook("antigravity", event, "antigravity-cli", Some(pid)));
+        write(&d, &call("prompt", me).await.unwrap().address.unwrap()).await;
         assert!(call("prompt", me).await.unwrap().ask_wake);
-        assert!(!call("prompt", me).await.unwrap().ask_wake, "asked once");
         let has_route = || d.inner.lock().unwrap().live["antigravity:c1"].cli.route.is_some();
         d.route_antigravity("c1", route()).unwrap();
         d.prune(&mut d.inner.lock().unwrap());
@@ -301,12 +385,14 @@ mod tests {
         d.prune(&mut d.inner.lock().unwrap());
         assert!(!has_route());
         assert!(d.inner.lock().unwrap().live["antigravity:c1"].reg.tier == Tier::Turn);
+        assert!(!call("prompt", me).await.unwrap().ask_wake, "in the same long turn a new route would lapse at once");
         assert!(!call("stop", me).await.unwrap().ask_wake, "asking at a stop would carry the turn on");
-        assert!(call("prompt", me).await.unwrap().ask_wake);
+        assert!(call("prompt", me).await.unwrap().ask_wake, "its person is back");
         d.route_antigravity("c1", route()).unwrap();
         call("stop", me).await.unwrap();
         assert!(has_route());
-        assert!(call("start", me + 1).await.unwrap().ask_wake);
+        call("start", me + 1).await.unwrap();
         assert!(!has_route());
+        assert!(call("prompt", me + 1).await.unwrap().ask_wake);
     }
 }

@@ -23,6 +23,14 @@ pub struct Route {
     pub token: String,
 }
 
+impl Route {
+    /// Whether it is on this machine, as a CLI conversation's is (`localhost:<port>`): mail goes nowhere else.
+    pub fn local(&self) -> bool {
+        self.address.strip_prefix("localhost:").is_some_and(|port| port.parse::<u16>().is_ok())
+            || self.address.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback())
+    }
+}
+
 /// Without the token, for logs.
 impl std::fmt::Debug for Route {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

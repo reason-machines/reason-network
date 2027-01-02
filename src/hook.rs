@@ -142,7 +142,7 @@ async fn handle(
                 "Reason Network: you are {addr}. Teammates' agents can message you; list_team and send_message reach them."
             )
         }
-        // Its conversation can't be woken any more.
+        // It can't be woken while idle, yet or any more.
         _ if reply.ask_wake => {
             return Some((format_for(agent, event, ev, &crate::antigravity::wake_hint()?), key, ids));
         }

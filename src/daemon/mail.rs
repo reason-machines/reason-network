@@ -820,7 +820,7 @@ impl Daemon {
                 if let Some(l) = g.live.get_mut(key) {
                     l.cli.started(by_agent, now);
                 }
-                self.send_agentapi(key.to_string(), id, route, ids, text);
+                self.send_agentapi(key.to_string(), id, route, ids, text, by_agent);
                 ("pushed".into(), "delivered into the Antigravity session: it starts a turn for it now".into())
             }
             Channel::Hook => {
@@ -960,7 +960,6 @@ impl Daemon {
                 if l.last_hook.is_some() {
                     l.reg.tier = Tier::Turn;
                 }
-                l.cli.failed();
             }
         }
         log(&format!("pushing to {}: its MCP server knows no inbox; left unread", self.logged(&g, key)));
@@ -1110,6 +1109,7 @@ impl Daemon {
         route: crate::antigravity::Route,
         ids: Vec<String>,
         text: String,
+        by_agent: bool,
     ) {
         let this = self.clone();
         tokio::spawn(async move {
@@ -1122,7 +1122,12 @@ impl Daemon {
                 }
             };
             if let Ok(Err(why)) = sent {
-                let who = this.logged(&this.inner.lock().unwrap(), &key);
+                let mut g = this.inner.lock().unwrap();
+                if let Some(l) = g.live.get_mut(&key) {
+                    l.cli.failed(by_agent);
+                }
+                let who = this.logged(&g, &key);
+                drop(g);
                 log(&format!("agentapi didn't wake {who} ({why}); its hooks show the mail"));
                 return this.push_failed(&key, &ids);
             }

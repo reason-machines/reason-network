@@ -661,7 +661,6 @@ impl Daemon {
         if status == "busy" && l.status.as_ref().is_none_or(|(s, _)| s != "busy") {
             l.cli.turn(now);
         }
-        let ask_wake = l.is_cli() && matches!(event, "start" | "prompt") && l.cli.ask();
         if l.status.as_ref().is_none_or(|(s, _)| s != status) {
             l.status = Some((status.to_string(), now));
         }
@@ -724,6 +723,7 @@ impl Daemon {
                 l.cli.started(false, now);
             }
         }
+        let ask_wake = event == "prompt" && self.ask_route(g, &key, now)?;
         // Its title named it since it was told who it is: say the new name once, as it starts a turn (a stop's or a
         // tool's output may not reach the model, or would keep it going).
         if matches!(event, "start" | "prompt")

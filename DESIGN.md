@@ -493,9 +493,10 @@ The sidecar is authorized by the same local socket permissions. Restoring a bind
 reported by its native hook, and an off-folder hook revokes that binding until a new allowed hook registers it.
 
 `agentapi` reaches an Antigravity CLI conversation through its language server, whose address and token only the shell
-commands of that conversation are given. So its hooks ask the agent, once, to run `reason-network wake`, which hands them
-to the daemon. It keeps them in memory, takes them for no other kind of session, and uses them only while the
-conversation is idle:
+commands of that conversation are given. So once mail went to or from it, its hooks ask the agent to run
+`reason-network wake`, which hands them to the daemon. (Until then mail to it waits for its person, and conversations
+that never use the network are left alone.) The daemon keeps them in memory, takes them for no other kind of session and
+only for an address on this machine, and uses them only while the conversation is idle:
 
 - One turn at a time. Until a turn it started shows up in the hooks (at most 90 s), more mail waits for that turn.
 - Teammates' agents start at most 6 turns until its person starts one, so agents waking each other stop, in a ring of any
@@ -503,10 +504,10 @@ conversation is idle:
   6; the per-pair loop guard applies to it. The daemon counts the turns it started, and those a Stop hook carried on
   with mail, that the hooks haven't shown starting yet: while there are any, a turn that starts is one of those, however
   late its first hook.
-- A send that fails leaves the mail to the hooks. One that gets no answer in 30 s counts as delivered, as the turn may
-  have started with it.
+- A send that fails leaves the mail to the hooks, and doesn't count toward the 6. One that gets no answer in 30 s counts
+  as delivered, as the turn may have started with it.
 - The route goes when a send fails, when another process resumes the conversation, and 6 h after its person last started
-  a turn. The hooks then ask for a new one.
+  a turn. The hooks then ask for a new one, but not in a turn that has itself run that long.
 
 Gotcha: Cursor, Copilot CLI and Devin load **Claude Code's** hooks from `~/.claude/settings.json`, so
 `reason-network hook` must detect which agent is actually calling it.
