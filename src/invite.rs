@@ -1,11 +1,11 @@
-//! Invite codes: four words, like `plum-tiger-lake-orbit`. The code itself derives a temporary iroh key that
-//! the inviting machine listens on, and the secret the joiner proves, so joining needs nothing but the code: no
-//! server of ours, no long string to paste. Four words from 1295 give ~41 bits; a code works once, for a day,
-//! while the inviting machine is online.
+//! Invite codes: four words, like `plum-tiger-lake-orbit`. Joining needs nothing but the code: no server of ours, no
+//! long string to paste. Four words from 1295 give ~41 bits, few enough to try them all against anything made from
+//! them. So half of the bits only say where to meet (`meeting`), and there the two machines prove to each other that
+//! they know all four words in a way that gives nobody anything to try guesses against (`pake`). A code works once, for
+//! a day, while the inviting machine is online, and takes three wrong tries.
 //!
 //! Words: the EFF short wordlist (https://www.eff.org/dice), CC BY 3.0 US.
 
-use data_encoding::HEXLOWER;
 use iroh::SecretKey;
 
 const WORDS: &str = include_str!("words.txt");
@@ -42,22 +42,25 @@ pub fn normalize(input: &str) -> Option<String> {
     (parts.len() == LEN && parts.iter().all(|p| words.contains(&p.as_str()))).then(|| parts.join("-"))
 }
 
-/// The key the inviting machine listens on while the code is valid. Kept out of the debug log, even in part: the code
-/// is short enough to find from it offline.
-pub fn key(code: &str) -> SecretKey {
-    let key = SecretKey::from_bytes(&blake3::derive_key("tincan 2026 invite endpoint", code.as_bytes()));
-    crate::debuglog::hide(&key.public());
-    crate::debuglog::hide_text(code);
-    crate::debuglog::hide_text(&code.replace('-', " "));
-    key
+/// How much of a code is public, to find the machine that made it by; the rest of its ~41 bits is what a guess is up
+/// against. Codes open at once anywhere that agree on it get in each other's way, so not much less.
+const TAG_BITS: u32 = 20;
+
+/// The last release whose codes can be searched, and whose machines look for a code's maker elsewhere: the last one
+/// without `meeting`.
+pub const LAST_SEARCHABLE: &str = "0.12.21";
+
+fn tag(code: &str) -> u32 {
+    let hash = blake3::derive_key("reason-network 2026 code tag", code.as_bytes());
+    u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]) >> (32 - TAG_BITS)
 }
 
-/// The invite secret the joiner proves (its hash is in the team state, like any invite's). Kept out of the debug log
-/// too.
-pub fn secret(code: &str) -> String {
-    let secret = HEXLOWER.encode(&blake3::derive_key("tincan 2026 invite secret", code.as_bytes())[..16]);
-    crate::debuglog::hide_text(&secret);
-    secret
+/// The key of the meeting point for `code`, where the inviting machine listens and the joiner looks. Anyone can have it:
+/// it comes from the code's public bits alone, and proves nothing.
+pub fn meeting(code: &str) -> SecretKey {
+    crate::debuglog::hide_text(code);
+    crate::debuglog::hide_text(&code.replace('-', " "));
+    SecretKey::from_bytes(&blake3::derive_key("reason-network 2026 code meeting point", &tag(code).to_be_bytes()))
 }
 
 #[cfg(test)]
@@ -71,21 +74,19 @@ mod tests {
         assert_eq!(normalize(&c.to_uppercase().replace('-', " ")).as_deref(), Some(c.as_str()));
         assert_eq!(normalize("acid acorn acre"), None);
         assert_eq!(normalize("acid acorn acre notaword"), None);
-        assert_eq!(key(&c).public(), key(&c).public());
-        assert_ne!(key("acid-acorn-acre-acid").public(), key(&c).public());
-        assert_eq!(secret(&c).len(), 32);
         assert_eq!(words().len(), 1295);
     }
 
-    /// A team stores these digests and a code has to give the same key and secret on every version, so a hashing
-    /// crate update that changed one would lock out every outstanding invite. The values are fixed here.
+    /// The two machines of a code have to meet at the same point, and a team stores digests of its invites' secrets: a
+    /// hashing crate update that changed one would lock out every outstanding invite. The values are fixed here.
     #[test]
-    fn a_code_gives_the_same_key_and_secret_on_every_version() {
-        let code = "acid-acorn-acre-acid";
-        assert_eq!(secret(code), "b98e3e7a92673d1c0b4502549c978b50");
-        assert_eq!(key(code).public().to_string(), "8aeb3652f6c8691d7a1fd93ba244a4fe49b6800c2c7368ebe3169aaccb340e72");
+    fn a_code_and_an_invite_hash_the_same_on_every_version() {
         assert_eq!(
-            crate::team::hash(&secret(code)),
+            meeting("acid-acorn-acre-acid").public().to_string(),
+            "47b52a739972a800b667559e0597e758178e60148d583a5674f54aef25f6a93b"
+        );
+        assert_eq!(
+            crate::team::hash("b98e3e7a92673d1c0b4502549c978b50"),
             "4413305a827e7eeb9097aa53ce76060569c182290964bcbfee3038a10ee906ec"
         );
         assert_eq!(crate::team::hash(""), "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
@@ -103,5 +104,17 @@ mod tests {
         ] {
             assert_eq!(blake3::hash(&input[..len]).to_hex().as_str(), digest, "{len} bytes");
         }
+    }
+    #[test]
+    fn a_meeting_point_gives_away_only_the_public_bits() {
+        // Codes with the same public bits (one in a million pairs, so a few among these) meet at the same point.
+        let mut seen = std::collections::HashMap::new();
+        let met = (0..6000).map(|_| generate()).find_map(|c| {
+            let other = seen.insert(tag(&c), c.clone())?;
+            (other != c).then_some((other, c))
+        });
+        let (a, b) = met.expect("two codes with the same public bits");
+        assert_eq!(meeting(&a).public(), meeting(&b).public());
+        assert_ne!(meeting(&a).public(), meeting(&generate()).public());
     }
 }

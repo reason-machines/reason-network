@@ -2735,13 +2735,14 @@ dependencies = [
 
 [[package]]
 name = "reason-network"
-version = "0.12.21"
+version = "0.12.22"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
  "cliclack",
  "console",
+ "curve25519-dalek",
  "data-encoding",
  "deunicode",
  "futures-lite",
@@ -2759,6 +2760,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
  "toml_edit",

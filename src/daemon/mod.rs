@@ -6,6 +6,7 @@ mod antigravity;
 mod ask;
 mod diagnostics;
 mod directory;
+mod door;
 mod mail;
 mod notify;
 mod reason;
@@ -15,6 +16,8 @@ mod teamops;
 pub(crate) mod update;
 
 pub use teamops::REMOVED;
+
+pub use teamops::Refused;
 
 use crate::{
     config::Config,
@@ -154,18 +157,24 @@ pub struct Daemon {
     /// Held while the network starts, stops or is swapped, and while an invite is made: one at a time, so two networks
     /// never run on this machine's key, and an invite isn't made on one that is going away.
     net_lock: tokio::sync::Mutex<()>,
+    /// Held while joining a team, which can wait minutes for someone's yes: one join at a time. Whether one succeeded.
+    joining: tokio::sync::Mutex<bool>,
     /// Recent message times per sender, for the rate limit.
     rate: Mutex<HashMap<String, VecDeque<Instant>>>,
     /// When a notification from each sender was last shown here.
     shown: Mutex<HashMap<String, Instant>>,
     /// Each session's `ask_user` question that is up, with its answer once there is one.
     asks: Mutex<HashMap<String, ask::Asking>>,
+    /// Who asks to join the team, and what this machine's person said.
+    door: Mutex<door::Door>,
     /// Until this deadline, sessions that were live before startup get time to register again.
     startup_grace_ends: Instant,
     /// Held once more by each request whose reply isn't written yet: a restart waits for those (see `replies_out`).
     replies: Arc<()>,
     /// Whether the log says presence names only some of the names kept here.
     capped: std::sync::atomic::AtomicBool,
+    /// Set once this daemon is on its way out to start again (`restart_soon`).
+    restarting: std::sync::atomic::AtomicBool,
     /// Until when Reason sessions are listed without `--fields`, which the installed `reason` refused.
     plain_until: Mutex<Option<Instant>>,
     /// When the CLI's relay last said what it found when it listed the Reason sessions.
@@ -371,7 +380,7 @@ impl Daemon {
         let team: Option<TeamState> =
             store.get("team")?.and_then(|s| serde_json::from_str(&s).ok()).map(TeamState::without_odd_names);
         // In a team, who we are is what the signed roster says, whatever the config file says.
-        let member = team.as_ref().and_then(|t| t.member(&key.public()).cloned());
+        let member = team.as_ref().and_then(|t| t.member(&key.public()));
         let daemon = Daemon {
             usage: Default::default(),
             person: member.as_ref().map_or_else(|| cfg.person(), |m| m.person.clone()),
@@ -403,14 +412,17 @@ impl Daemon {
             git_cache: Mutex::new(HashMap::new()),
             net: RwLock::new(None),
             net_lock: tokio::sync::Mutex::new(()),
+            joining: tokio::sync::Mutex::new(false),
             rate: Mutex::new(HashMap::new()),
             shown: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
+            door: Default::default(),
             startup_grace_ends: Instant::now() + sessions::startup_grace(),
             plain_until: Mutex::new(None),
             replies: Default::default(),
             relay_listed: Mutex::new(None),
             capped: Default::default(),
+            restarting: Default::default(),
             #[cfg(test)]
             fake_bins: Default::default(),
             #[cfg(test)]
@@ -595,8 +607,12 @@ impl Daemon {
             Request::CreateTeam { name, person, relay, proof } => {
                 json!(self.create_team(&name, &person, relay, proof).await?)
             }
-            Request::Join { ticket, person, proof } => json!(self.join_team(&ticket, &person, proof).await?),
-            Request::Proof { jws } => json!(self.attach_proof(&jws)?),
+            Request::Join { ticket, person, switch, proof, introduction } => {
+                json!(self.join_team(&ticket, &person, proof, introduction, switch).await?)
+            }
+            Request::Proof { jws, workspace, team } => {
+                json!(self.attach_proof(&jws, workspace.as_deref().zip(team.as_deref()))?)
+            }
             Request::Invite { me, hours } => json!(self.invite(me, hours).await?),
             Request::Team => json!(self.team_info()?),
             Request::Usage => {
@@ -652,8 +668,11 @@ impl Daemon {
     }
 
     /// Exits shortly (after the reply goes out). The service manager, or the next client, starts a fresh
-    /// daemon, which picks up changed config and team state.
+    /// daemon, which picks up changed config and team state. Once: asked again before it is gone, it does nothing more.
     fn restart_soon(self: &Arc<Self>) {
+        if self.restarting.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let this = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -754,6 +773,36 @@ impl Daemon {
     /// Its store and its person, for tests outside the daemon.
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store, &str) -> R) -> R {
         f(&self.inner.lock().unwrap().store, &self.person)
+    }
+
+    /// Has the shell script `answer` stand in for the pop-up that asks about a joiner (the question is `$1`), which it
+    /// returns the path of.
+    #[cfg(unix)]
+    pub(crate) fn answers(&self, answer: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("reason-network-door-{}", ulid::Ulid::generate()));
+        std::fs::write(&path, format!("#!/bin/sh\n{answer}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        self.fake_bins.lock().unwrap().insert("pop-up", path.clone());
+        path
+    }
+
+    /// Its team's id and link secret, made now.
+    #[cfg(unix)]
+    pub(crate) fn with_link(&self) -> (String, String) {
+        let mut g = self.inner.lock().unwrap();
+        let team = g.team.as_mut().unwrap();
+        team.new_link(&self.key);
+        (team.id.clone(), team.link_secret().unwrap().to_string())
+    }
+
+    /// Puts this machine in `other`'s team.
+    #[cfg(unix)]
+    pub(crate) fn same_team_as(&self, other: &Daemon) {
+        let mut g = other.inner.lock().unwrap();
+        let team = g.team.as_mut().unwrap();
+        team.put_member(&other.key, self.key.public(), "bea", "mini", true);
+        self.inner.lock().unwrap().team = Some(team.clone());
     }
 
     /// Puts this machine in a team with `teammate`'s, for tests outside the daemon.

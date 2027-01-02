@@ -76,9 +76,32 @@ impl Confine {
         Confine { folders: cfg, ..self }
     }
 
-    /// The real file at `path` (symlinks resolved), if it may be sent.
+    /// The real file at `path` (symlinks resolved), if it may be sent. Only for saying early why not: what `path` leads
+    /// to can change before it is opened, so [`Confine::allow_opened`] decides.
     fn allow(&self, given: &str, path: &Path) -> Result<PathBuf> {
         let real = std::fs::canonicalize(path).map_err(|_| anyhow!("can't read {given}"))?;
+        self.allow_real(given, &real)?;
+        Ok(real)
+    }
+
+    /// Whether the file that was opened may be sent, judged by where that very file is, whatever its path leads to by
+    /// now. One with a second name (a hard link) may be a file from elsewhere, and nothing says which, so it isn't sent.
+    fn allow_opened(&self, given: &str, file: &std::fs::File) -> Result<()> {
+        let changed = || anyhow!("{given} was moved or replaced while it was read; try again, or send a copy of it");
+        let (id, names) = identity(file).map_err(|_| changed())?;
+        if names > 1 {
+            bail!("{given} has another name elsewhere on this computer (a hard link); send a copy of it instead");
+        }
+        let real = opened_path(file).map_err(|_| changed())?;
+        self.allow_real(given, &real)?;
+        // Asked of that place in one go: it still holds this very file, and no other name came or went meanwhile.
+        if identity_at(&real).map_err(|_| changed())? != (id, 1) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn allow_real(&self, given: &str, real: &Path) -> Result<()> {
         let Ok(inside) = real.strip_prefix(&self.root) else {
             bail!(
                 "{given} is outside this session's folder ({}); send_message sends files from there only",
@@ -100,8 +123,76 @@ impl Confine {
                 "{given} is where credentials or Reason Network's own state are kept; send_message doesn't send those"
             );
         }
-        Ok(real)
+        Ok(())
     }
+}
+
+/// Where an open file really is, as the system says of the file itself (its path may lead elsewhere by now).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn opened_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(target_vendor = "apple")]
+fn opened_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStringExt};
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes a path of at most PATH_MAX bytes, its end marked by a zero, into `buf`, which has them.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    buf.truncate(buf.iter().position(|b| *b == 0).unwrap_or(buf.len()));
+    Ok(std::ffi::OsString::from_vec(buf).into())
+}
+
+#[cfg(windows)]
+fn opened_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW};
+    // As `canonicalize` gives it (`\\?\C:\…`), and at most this long.
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: the handle is open for as long as `file` is borrowed, and `buf` has the length given.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, FILE_NAME_NORMALIZED)
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(std::ffi::OsString::from_wide(&buf[..n]).into())
+}
+
+/// Which file it is (its disk and its number there), and how many names it has.
+type Identity = ((u64, u64), u64);
+
+#[cfg(unix)]
+fn identity(file: &std::fs::File) -> std::io::Result<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().map(|m| ((m.dev(), m.ino()), m.nlink()))
+}
+
+#[cfg(unix)]
+fn identity_at(path: &Path) -> std::io::Result<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).map(|m| ((m.dev(), m.ino()), m.nlink()))
+}
+
+#[cfg(windows)]
+fn identity(file: &std::fs::File) -> std::io::Result<Identity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open for as long as `file` is borrowed, and `i` is ours to write.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut i) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let number = (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow);
+    Ok(((i.dwVolumeSerialNumber.into(), number), i.nNumberOfLinks.into()))
+}
+
+#[cfg(windows)]
+fn identity_at(path: &Path) -> std::io::Result<Identity> {
+    identity(&std::fs::File::open(path)?)
 }
 
 fn in_off_folder(given: &str) -> anyhow::Error {
@@ -152,6 +243,9 @@ fn read_from(
         let file = std::fs::File::open(&path).map_err(|e| anyhow!("can't read {p}: {e}"))?;
         if !file.metadata().is_ok_and(|m| m.is_file()) {
             bail!("{p} is not a file");
+        }
+        if let Some(c) = confine {
+            c.allow_opened(p, &file)?;
         }
         // However big it says it is (or grows to), no more than the limit and a byte is read.
         let mut bytes = Vec::new();
@@ -987,6 +1081,106 @@ pub(crate) mod tests {
         // A person's own `send --file` reads anywhere.
         assert_eq!(read(&[home.join(".ssh/id_ed25519").display().to_string()], &repo).unwrap()[0].content, "key");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// `docs` in the project is swapped for a link between the check and the open: the file that was opened decides.
+    #[cfg(unix)]
+    #[test]
+    fn what_was_opened_is_what_is_judged_whatever_its_path_leads_to() {
+        use std::os::unix::fs::symlink;
+        let d = std::fs::canonicalize(temp()).unwrap();
+        let (home, repo) = (d.join("home"), d.join("home/api"));
+        for (dir, text) in [(home.join(".codex"), "secret"), (repo.join("docs"), "decoy")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("auth.json"), text).unwrap();
+        }
+        let confine = Confine::new(&repo, &home, &home.join("state")).unwrap();
+        let path = repo.join("docs/auth.json");
+        let inside = std::fs::File::open(&path).unwrap();
+        assert_eq!(opened_path(&inside).unwrap(), path);
+        confine.allow_opened("docs/auth.json", &inside).unwrap();
+        // The path passed the check; then the folder became a link, and the open followed it.
+        assert!(confine.allow("docs/auth.json", &path).is_ok());
+        std::fs::rename(repo.join("docs"), repo.join("kept")).unwrap();
+        symlink(home.join(".codex"), repo.join("docs")).unwrap();
+        let outside = std::fs::File::open(&path).unwrap();
+        // The folder is back before anything looks at the path again.
+        std::fs::remove_file(repo.join("docs")).unwrap();
+        std::fs::rename(repo.join("kept"), repo.join("docs")).unwrap();
+        assert!(confine.allow("docs/auth.json", &path).is_ok());
+        let e = confine.allow_opened("docs/auth.json", &outside).unwrap_err().to_string();
+        assert!(e.contains("outside this session's folder"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_agent_sends_no_file_that_has_a_second_name() {
+        // Not in the temp folder: on Windows that is in LOCALAPPDATA, which is refused.
+        let d =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("files-test-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&d).unwrap();
+        let d = std::fs::canonicalize(d).unwrap();
+        let (home, repo) = (d.join("home"), d.join("home/api"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(home.join("auth.json"), "secret").unwrap();
+        std::fs::write(repo.join("notes.md"), "notes").unwrap();
+        let link = repo.join("auth.json");
+        std::fs::hard_link(home.join("auth.json"), &link).unwrap();
+        let confine = Confine::new(&repo, &home, &home.join("state")).unwrap();
+        let send = |p: &str| read_within(&[p.to_string()], &repo, &confine).map(|f| f[0].content.clone());
+        assert_eq!(send("notes.md").unwrap(), "notes");
+        let e = send("auth.json").unwrap_err().to_string();
+        assert!(e.contains("a hard link"), "{e}");
+        // A person's own `send --file` still reads it.
+        assert_eq!(read(&["auth.json".to_string()], &repo).unwrap()[0].content, "secret");
+        // Its name in the project is taken away once it is open: the one name left is the one outside.
+        let opened = std::fs::File::open(&link).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        assert!(confine.allow_opened("auth.json", &opened).is_err());
+        // Another file is put in its place.
+        std::fs::write(&link, "decoy").unwrap();
+        assert!(confine.allow_opened("auth.json", &opened).is_err());
+        drop(opened);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The race itself, for real: a loop swaps the folder while the file is read again and again.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_never_gets_a_file_from_outside_sent() {
+        use std::{
+            os::unix::fs::symlink,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        let d = std::fs::canonicalize(temp()).unwrap();
+        let (home, repo) = (d.join("home"), d.join("home/api"));
+        for (dir, text) in [(home.join("other"), "secret"), (repo.join("docs"), "decoy")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("auth.json"), text).unwrap();
+        }
+        let confine = Confine::new(&repo, &home, &home.join("state")).unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // `docs` is the project's own folder, then a link to the one outside, and back.
+                let (docs, kept) = (repo.join("docs"), repo.join("kept"));
+                while !stop.load(Ordering::Relaxed) {
+                    std::fs::rename(&docs, &kept).unwrap();
+                    symlink(home.join("other"), &docs).unwrap();
+                    std::fs::remove_file(&docs).unwrap();
+                    std::fs::rename(&kept, &docs).unwrap();
+                }
+            });
+            let got: Vec<String> = (0..20_000)
+                .filter_map(|_| read_within(&["docs/auth.json".to_string()], &repo, &confine).ok())
+                .map(|f| f[0].content.clone())
+                .collect();
+            // Before anything can fail: the loop has to end for the test to.
+            stop.store(true, Ordering::Relaxed);
+            assert!(!got.is_empty(), "the file in the project is sent");
+            assert_eq!(got.iter().filter(|t| *t != "decoy").count(), 0, "files from outside, of {}", got.len());
+        });
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

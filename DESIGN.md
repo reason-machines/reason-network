@@ -205,8 +205,13 @@ That is the "HTTPS and local network, MagicDNS style" requirement with one stack
 - *admissions*: how each machine got in (the founder's self-signed entry, then each admission signed by an
   already-admitted machine). Kept forever, so who may sign never depends on the order changes arrive in, and
   all machines converge on the same roster.
-- *members*: each machine's latest entry (person, machine name, active or removed), last writer wins.
-- *invites*: `hash(secret)`, expiry, optional "for this person's own machine", and who used it.
+- *members*: each machine's latest entry (person, machine name, active or removed), last writer wins. Any member
+  can sign any machine's entry, so the person in it is only that member's word: a sign-in proof goes before it.
+- *invites*: `hash(secret)`, expiry, optional "for this person's own machine", and who used it. The secret is
+  random, also a code's: every member holds the hash, and four words are few enough to try them all.
+  One for a person's own machine counts only if one of
+  theirs made it and one of theirs answers. A machine that got in with an invite and asks again (its answer was lost)
+  gets the state; a machine that has heard the invite was used signs nothing again.
 - *meta*: team name and optional relay. The name is kept whole, but shown (and carried in links) cut to 60
   characters.
 
@@ -226,15 +231,42 @@ The link secret is a reusable invite in the team state (any member can show the 
 redeem it), replaced with `reason-network link --new`, whenever someone is removed, and when it is shown after the machine that made it has left; removed machines are never sent it.
 It travels as the invite line, `Join the Reason Network: <team link>`, which the joiner pastes to their agent: they
 sign in with Reason, and their computer joins with a sign-in proof (see below). Four-word one-time codes
-(`reason-network invite --code`, ~41 bits) derive a temporary iroh key the inviting machine listens on, for joining
-without signing in. A code can't show the joiner which team answers it (whoever listens on
-the code's key knows the code, so could make up a team), so a sign-in never joins with one: only with a link, which
-names the team. An invite made with `--me` lets in only another of that person's own machines: any other name is refused,
+(`reason-network invite --code`, ~41 bits) are for joining without signing in. 20 of a code's bits are public: they
+give the key of a meeting point, where the inviting machine listens for the joiner, and which anyone may work out. There
+the two prove to each other that they know all four words with CPace (`src/pake.rs`, bound to both machines' ids and to
+the connection), the inviting machine first; only then does the joiner give its name (its key and address, whoever is
+there sees). Until then neither takes any text from the other. Nothing announced, sent or held
+by the team can be searched for the rest. One exchange tests one guess, among 2.7 million codes that meet at the same
+point, and a code takes three wrong ones, counted before the answer goes out and across restarts. Anyone can use those
+up, or sit at the meeting point: the invite's long form (`rn1-…`), made with the code, still works then. The words are
+kept only by the machine that made them. Machines on 0.12.21 or older look elsewhere, so between one and a newer machine
+only the long form works. An older machine that is given a newer one's code still looks up a key made from all four
+words, which whoever sees that lookup can search for them. A machine that updates ends the unused one-time invites it
+made before, which could be searched. A code can't show the joiner which team answers it (whoever answers knows the code, so could make up a team),
+so a sign-in never joins with one: only with a link, which names the team.
+An invite made with `--me` lets in only another of that person's own machines: any other name is refused,
 with whose invite it is, which `join` without `--as` then takes as the name (the guided join asks first).
 Links are `rn1-…` (older builds wrote `tincan1…`, with the same payload; both are read). After `init`
 and `join` the CLI prints the invite line, `Join the Reason Network: <team link>`, and `link` (or `invite`) shows it
 again. Agents never get it from `list_team`, `who` or `team --json`: a reusable way in has no place in an agent's
 context, which ends up in its provider's logs; `list_team` tells them their user runs `reason-network invite`.
+
+**Saying yes.** An invite only lets its holder ask. The machine asked shows its person a pop-up (`ask_user`'s: "Let carl
+into acme, from the computer pi?", with the email carl signed in with, if any), and admits the joiner once they approve.
+A link gets further than its sender meant (an agent's context, a process list, a chat), and so do a code's four words. Nobody is
+asked about: another computer of an account that is in the team; a colleague on a workspace's network, whose
+fresh sign-in proof names that workspace (`workspace`, which Reason signs only for a member whose verified email is at
+its company's domain), unless their machine or account was in the team and is out. Which workspace's network a team is
+comes from the asked machine's own Reason CLI (`Request::Proof`'s `workspace`), kept on that machine, so no proof Reason
+signs opens another team; a machine that is in already, under its name; or the long form (`rn1-…`) of a one-time invite
+at the machine that made it, a random secret for one machine, which is also how a team with no screen anywhere invites. The invite is checked before anyone is asked, and again after.
+A machine has one such pop-up at a time, up to 10 minutes, and none for one after a no; the joiner is told so and asks the
+link's next machine, as when there is no screen or no answer. A no is final. A joiner waits 2½ minutes at each machine
+(`waits` in its request, answered `asking` first); one from before that hangs up after 25 seconds, so it is told in
+time to run the join again. A yes that comes after the joiner stopped waiting stands an hour, for that machine and name,
+once. Machines on earlier builds still admit on the invite alone. A machine moving to another team (`join --switch`) stays
+in its own until the new one lets it in, then tells the old one it left; its network is down while it asks. The new team is
+on disk before the goodbye, and nothing the old one says during it counts.
 
 **Sign-in proofs.** Signed in with Reason, a machine carries a proof: a compact JWS from Reason's cloud-access
 issuer (`iss` `https://reasonmachines.com/network`), RS256 only, saying this endpoint id belongs to account `sub`,
@@ -249,8 +281,15 @@ for members.
 `verified` is per person: a person shows as verified while a machine of theirs has a proof for their name that hasn't
 expired. `has_proof` is per machine. Expiry decides only that mark, never membership: who may hold a name goes by
 Reason's signature alone, so it doesn't change as time passes or differ between machines' clocks. With a proof, the
-name is the proof's. A name held with a proof can't be taken by anyone else (`{"error":"name_taken"}` with `--json`,
-for the Reason CLI, which signs people in). Another computer of the same account may take it: the joiner first asks the
+name is the proof's, whatever name the machine's entry was signed with: names are read from entries and proofs together
+each time the roster is (`TeamState::active`), so a teammate's machine can't rename one that signed in. A machine
+without a proof whose entry has a name another machine holds with one keeps it only if it is that person's: one of
+theirs (also one that has left) signed it in under the name. Otherwise it stays in the team with its key added to the
+name (`alex-1a2b3c4d5e`) until it signs in, also if it let one of theirs in (`invite --me`; a key someone else invited
+could do that too), and so does each machine of two accounts that share a name, and one whose name ends in another
+machine's key. (Two let in under one name at the same moment, one with a proof: a teammate that hears of that one first
+refuses the other.) A name held with a proof can't be taken by anyone else (`{"error":"name_taken"}` with `--json`, for
+the Reason CLI, which signs people in). Another computer of the same account may take it: the joiner first asks the
 link's machines for one of that person's own, whose word every build takes (a machine that isn't says
 `same_account_needs_owner` and the joiner asks the next); if none of them is online, a machine of this build lets it
 in on its proof; if none can, the join fails with `{"error":"same_account_needs_owner"}`, never `name_taken`. Builds
@@ -498,13 +537,14 @@ Four tools, none of which an agent has to call unless it wants to message someon
   the question, the note, the time, and which of its images were shown, by BLAKE3 hash: only those the panel says it
   drew, and whose file was the same before and after; a notification doesn't say, so none), signed with this machine's
   key like the team's own entries. The receiving machine keeps it only if the machine that sent it signed it, as its
-  own person, for the session it arrived at; anything else is dropped, and the message says it didn't verify. Which
-  request it answers is the approver's machine's word, so agents see `<reason-approval from=… about=… verified>` and
-  check `from` is the person they asked and `about` their request; older machines see the plain text. It proves the
-  approver's machine recorded its person's answer: an agent can't write one, and release builds use only the system's
-  own dialog programs, which keeps an agent from simply starting the engine with a stand-in that answers. That is a
-  speed bump, not a guarantee: software that controls the approver's machine can still sign (the machine's key is a
-  file there, and it could build its own engine).
+  own person, for the session it arrived at, about a request sent from that session's name to that person (its
+  receipt, kept a week from sending, says so); anything else is dropped, and the message says it didn't verify. Agents
+  see the yes or no and the request's id in `<reason-approval from=… about=… verified>`. The question, the request as
+  shown and the note are the approver's machine's words, so they follow in an ordinary `<reason-message>`; older
+  machines see the plain text. It proves the approver's machine recorded its person's answer: an agent can't write
+  one, and release builds use only the system's own dialog programs, which keeps an agent from simply starting the
+  engine with a stand-in that answers. That is a speed bump, not a guarantee: software that controls the approver's
+  machine can still sign (the machine's key is a file there, and it could build its own engine).
 
 For transcript-backed adapters, Reason Network reads activity from what agents record anyway (`doing.rs`): the
 session's title (Claude Code's `ai-title` transcript entries, Codex's thread names in
@@ -533,7 +573,7 @@ That last line says how to weigh the message, so it reaches every agent a messag
 MCP `instructions`. A message from the person's own terminal is their user's, and has only the reply part; delivered
 together with messages from others, the line still says how to weigh those. One from another of the person's own
 agents says so ("From another of your user's agents, not typed by your user: …"). A verified approval is an answer,
-not a request: its line says to check its `from` and `about`.
+not a request: its line says it approves only the request it names, and how to weigh any other words.
 
 The reply line names the tool as the recipient's agent calls it (`mcp__reason-network__send_message` in Claude Code,
 `mcp__reason_network__send_message` in Codex), so an agent with a `send_message` of its own doesn't reply with that.
@@ -644,7 +684,7 @@ Or paste the invite line into any agent.
 A session in a folder that is off (by its own folder or any other its agent names, links followed) never registers:
 its tools say its user turned Reason Network off for the folder, its hooks print nothing, and its agent sends no files
 from there. The person's own terminal isn't held to it (an agent's shell is). With `/` off, a
-session whose folder isn't known is off too. Releases up to 0.12.18 ignore `on`: there the folder stays off. Agents that share one MCP process across
+session whose folder isn't known is off too. Releases up to 0.12.21 ignore `on`: there the folder stays off. Agents that share one MCP process across
 sessions (Cursor, opencode, Codex's app-server) don't tell it which folder a call comes from: the session's hooks mark
 it off by its id, and while one of them is mid-turn (until its turn ends, at most 10 minutes after its last prompt or
 tool call), every call of that agent that names no session, from folders that are on too, is refused with "try again

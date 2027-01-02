@@ -32,7 +32,7 @@ How it works:
    email). The coding agents on this computer are set up.
 2. **Your other computers join by signing in with the same account.** Run the same line there; it lands on your network.
 3. **Friends join with your invite line.** It's printed at the end, `Join the Reason Network: <link>`; whoever pastes it
-   to their agent signs in and joins.
+   to their agent signs in and joins once you, or someone else on the network, say yes in a pop-up.
 
 With an invite link, in a terminal:
 

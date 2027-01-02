@@ -8,7 +8,7 @@ into an inbox socket of this test's own, never a real session's; the run stops i
 """
 import base64, json, os, re, socket, sqlite3, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from proofs import TRUST, keygen, proof, serve_relay_lists
+from proofs import ANSWERS_JOINS, TRUST, keygen, proof, serve_relay_lists
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, "target", "debug", "reason-network")
@@ -24,6 +24,8 @@ QUEUE_LOG = os.path.join(D, "codex-queue.log")
 FAKE_NOTIFY = os.path.join(D, "fake-notify.sh")
 # The simulated Claude session's inbox: a socket this test listens on, recording what is posted into it.
 FAKE_INBOX = os.path.join(D, "inbox.sock")
+# What alex answers when asked about a joiner (see proofs.ANSWERS_JOINS).
+JOIN_ANSWER = os.path.join(D, "join-answer.sh")
 inbox_frames = []
 # First on PATH: nothing here may open a browser or reach this machine's real notifications.
 FAKE_BIN = os.path.join(D, "bin")
@@ -87,7 +89,7 @@ def env(who, inbox=False, extra=None):
               "REASON_NETWORK_NO_TRAY": "1", "REASON_NETWORK_TRUST_KEYS": TRUST, "REASON_NETWORK_RELAYS_URL": RELAYS_URL})
     e.update(extra or {})
     e.update({"REASON_NETWORK_OSASCRIPT_BIN": FAKE_NOTIFY, "REASON_NETWORK_NOTIFY-SEND_BIN": FAKE_NOTIFY, "DBUS_SESSION_BUS_ADDRESS": "test",
-              "NOTIFY_LOG": os.path.join(D, f"notify-{who}.log")})
+              "NOTIFY_LOG": os.path.join(D, f"notify-{who}.log"), "JOIN_ANSWER": JOIN_ANSWER})
     # Never this machine's real Claude sessions, nor the one this may run in: Reason Network could deliver into them.
     for k in list(e):
         if k.startswith("CLAUDE"):
@@ -153,7 +155,7 @@ with open(FAKE_CODEX, "w") as f:
     f.write(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {QUEUE_LOG}\necho "Queued message"\n')
 os.chmod(FAKE_CODEX, 0o755)
 with open(FAKE_NOTIFY, "w") as f:
-    f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$NOTIFY_LOG"\n'
+    f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$NOTIFY_LOG"\n' + ANSWERS_JOINS +
             # What the person answers in the pop-up, once: as a panel prints it.
             '[ -f "$NOTIFY_LOG.answer" ] && cat "$NOTIFY_LOG.answer" && rm "$NOTIFY_LOG.answer"\nexit 0\n')
 os.chmod(FAKE_NOTIFY, 0o755)
@@ -297,7 +299,7 @@ run(mini, "leave")
 run(mini, "stop")
 out = cli("alice", "join", link.group(1), "--as", "bob", "--no-setup")
 check("joining a second team is refused while yours has others, and says how to switch",
-      "already in team 'vibes' (with alex)" in out and "reason-network leave" in out, out)
+      "already in team 'vibes' (with alex)" in out and "add --switch" in out, out)
 # Installed on its own and started a team by itself first: the team link still just works.
 sam = dict(env("alice"), REASON_NETWORK_HOME=os.path.join(D, "sam"), REASON_NETWORK_MACHINE="mini")
 r = subprocess.run([BIN, "init", "solo", "--as", "sam", "--no-setup"], env=sam, capture_output=True, text=True, timeout=90)
@@ -916,6 +918,73 @@ check("alice's machine learns it was removed when it reconnects", "not in a team
 out = cli("alex", "folder", PRIVATE, "on")
 check("folder <path> on puts it back", "Reason Network is on in" in out and '= "off"' not in open(os.path.join(H["alex"], "config.toml")).read(), out)
 
+# --- the link alone lets nobody in: alex is asked, and the joiner waits for the answer ---
+door = re.search(r"(https://\S+#rn1-\S+)", cli("alex", "link")).group(1)
+check("alex was asked about those who joined, and told who had only typed their name",
+      re.search(r"Let bob into vibes, from the computer nuc\?.*?only what they typed", shown("alex"), re.S) is not None, shown("alex"))
+check("…and not about his own computer, signed in as him", "from the computer mini" not in shown("alex").replace("Let sam into vibes, from the computer mini", ""), shown("alex"))
+with open(JOIN_ANSWER, "w") as f:
+    f.write("sleep 40; echo approve\n")  # longer than any single wait on the way
+kim = dict(env("alice"), REASON_NETWORK_HOME=os.path.join(D, "kim"), REASON_NETWORK_MACHINE="slate")
+_, out = run(kim, "join", door, "--as", "kim", "--no-setup")
+check("a yes that takes 40 seconds still lets the joiner in", "Joined team vibes as kim on slate." in out, out)
+# alex's own next computer, with the four words of `invite --me` and another login name. Before the no below: after
+# one, nobody is asked for a while.
+with open(JOIN_ANSWER, "w") as f:
+    f.write("echo approve\n")
+out = cli("alex", "invite", "--me")
+own = re.search(r"join ([a-z]+(?:-[a-z]+){3})\b", out)
+out_codes += f"\nOne-time code for a teammate: {own.group(1) if own else ''}\n"
+tab = dict(env("alice"), REASON_NETWORK_HOME=os.path.join(D, "tab"), REASON_NETWORK_MACHINE="tablet", USER="ally")
+_, out = run(tab, "join", own.group(1) if own else "", "--no-setup")
+check("the four words of `invite --me` give the name too", "Joined team vibes as alex on tablet." in out, out)
+asked = shown("alex")
+check("…and alex is asked about it once, as himself", "Let ally into" not in asked and
+      asked.count("from the computer tablet") == asked.count("from the computer slate") > 0, asked)
+with open(JOIN_ANSWER, "w") as f:
+    f.write("echo deny\n")
+ned = dict(env("alice"), REASON_NETWORK_HOME=os.path.join(D, "ned"), REASON_NETWORK_MACHINE="brick")
+_, out = run(ned, "join", door, "--as", "ned", "--no-setup")
+check("a no keeps them out", "said no to letting you in" in out and "ned" not in cli("alex", "team"), out)
+long_form = re.search(r"join (rn1-\S+)", cli("alex", "invite", "--code"))
+_, out = run(ned, "join", long_form.group(1) if long_form else "", "--as", "ned", "--no-setup")
+check("the long form of a one-time invite lets one in without asking", "Joined team vibes as ned on brick." in out, out)
+# --- another team: kim's machine leaves this one only once that one has let it in ---
+cli("alice", "init", "other", "--as", "alice", "--no-setup")
+other = re.search(r"(https://\S+#rn1-\S+)", cli("alice", "link")).group(1)
+with open(JOIN_ANSWER, "w") as f:
+    f.write("echo\n")  # closed without an answer
+_, out = run(kim, "join", other, "--switch", "--as", "kim", "--no-setup")
+check("switching waits for a yes too", "hasn't answered yet" in out, out)
+for _ in range(20):
+    out = cli("alex", "team")
+    if re.search(r"kim\s+slate\s+.*(direct|relay|online)", out):
+        break
+    time.sleep(1)
+check("…and without one, the machine is still in its team, connected", "vibes" in run(kim, "team")[1] and re.search(r"kim\s+slate\s+.*(direct|relay|online)", out) is not None, out)
+with open(JOIN_ANSWER, "w") as f:
+    f.write("sleep 6; echo approve\n")
+# The client that asked stops waiting (an agent's shell killed it), and another asks again: one join, and it lands.
+first = subprocess.Popen([BIN, "join", other, "--switch", "--as", "kim", "--no-setup"], env=kim, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(3)
+first.kill()
+first.wait()
+_, again = run(kim, "join", other, "--switch", "--as", "kim", "--no-setup")
+out = run(kim, "team")[1]
+check("with a yes it's in the new team, also when the first to ask had gone", "other" in out and "alice" in out and "vibes" not in out, again + out)
+check("…asked about once", shown("alice").count("Let kim into other") == 2, shown("alice"))
+_, again = run(kim, "join", other, "--switch", "--as", "kim", "--no-setup")
+time.sleep(4)
+check("switching to the team it's in already changes nothing", "kim" in cli("alice", "team") and "alice" in run(kim, "team")[1], again + cli("alice", "team"))
+for _ in range(10):
+    out = cli("alex", "team")
+    if "slate" not in out:
+        break
+    time.sleep(1)
+check("…and its old team hears it left", "slate" not in out, out)
+for e in (kim, ned, tab):
+    subprocess.run([BIN, "stop"], env=e, capture_output=True)
+
 claude.close()
 cli("alex", "stop")
 cli("alice", "stop")
@@ -937,10 +1006,7 @@ held = [link.group(1), link.group(1).split("#", 1)[1], link_secret(link.group(1)
         key.hex(), base64.b64encode(key).decode().rstrip("="), base64.urlsafe_b64encode(key).decode().rstrip("="), "eyJ"]
 found = [s for s in said + held if s in alltext]
 check("…with no message text, file, link, ticket, key or sign-in proof in it", not found, found)
-# The four-word code's own key (the inviting machine listens on it, the joiner dials it) is short enough to find from
-# offline: neither log shows it, not even the 10 characters iroh shows of an id. Every id left is a machine's.
-check("the invite code's key is hidden on both sides", "[invite]" in text["alex"] and "[invite]" in text["bob"],
-      [l for l in alltext.splitlines() if "bound" in l][:5])
+# A four-word code's meeting point isn't a machine of the team: its id is left out too.
 machines = [run(dict(env("alice"), REASON_NETWORK_HOME=os.path.join(D, h)), "endpoint")[0] for h in os.listdir(D)
             if os.path.exists(os.path.join(D, h, "machine.key"))]
 ids = set(re.findall(r"(?<![0-9A-Za-z])([0-9a-f]{10})(?:…)?(?![0-9A-Za-z])", alltext))

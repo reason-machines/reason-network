@@ -1,6 +1,6 @@
 [package]
 name = "reason-network"
-version = "0.12.21"
+version = "0.12.22"
 edition = "2024"
 description = "Reason Network: the team directory and message bus behind reason network, for coding agents across machines"
 license = "MIT OR Apache-2.0"
@@ -16,6 +16,7 @@ anyhow = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 cliclack = "0.5"
+curve25519-dalek = "5.1"
 data-encoding = "2"
 deunicode = { version = "=1.6.2", default-features = false }
 futures-lite = "2"
@@ -28,6 +29,7 @@ rusqlite = { version = "0.44", default-features = false, features = ["bundled", 
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
 tokio = { version = "1", features = ["full"] }
 toml = "1.1"
 toml_edit = "0.25"

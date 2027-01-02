@@ -5,7 +5,10 @@ two friends join it with the team link, typing only their names.
 
 Uses throwaway homes (agent configs are edited there, not yours) and answers "no" to the background service.
 """
-import json, os, pty, re, select, subprocess, tempfile, time
+import json, os, pty, re, select, subprocess, sys, tempfile, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from proofs import ANSWERS_JOINS
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, "target", "debug", "reason-network")
@@ -13,6 +16,11 @@ D = tempfile.mkdtemp(prefix="reason-network-guided-")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\r")
 DOWN, ENTER = "\x1b[B", "\r"
 results = []
+# Says yes when asked whether someone may join; shows nothing on this screen.
+DOOR = os.path.join(D, "door.sh")
+with open(DOOR, "w") as f:
+    f.write("#!/bin/sh\n" + ANSWERS_JOINS)
+os.chmod(DOOR, 0o755)
 
 
 def check(name, ok, detail=""):
@@ -26,7 +34,9 @@ def env(who):
     # As a person's terminal: none of the variables agents set for their commands, and none that name an agent's home.
     e = {k: os.environ[k] for k in ("PATH", "TMPDIR", "LANG", "USER") if k in os.environ}
     e.update(HOME=home, REASON_NETWORK_HOME=os.path.join(D, who, "Reason Network"), REASON_NETWORK_MACHINE=who + "-box", REASON_NETWORK_NO_MDNS="1",
-             REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_NO_SERVICE="1", TERM="xterm-256color")
+             REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_NO_SERVICE="1", TERM="xterm-256color",
+             DBUS_SESSION_BUS_ADDRESS="test", REASON_NETWORK_OSASCRIPT_BIN=DOOR)
+    e["REASON_NETWORK_NOTIFY-SEND_BIN"] = DOOR
     return e
 
 

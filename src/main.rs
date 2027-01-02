@@ -18,6 +18,7 @@ mod listen;
 mod mcp;
 mod migrate;
 mod net;
+mod pake;
 mod paths;
 mod proof;
 mod proto;
@@ -237,6 +238,9 @@ enum Cmd {
         person: Option<String>,
         #[arg(long)]
         no_setup: bool,
+        /// Leave the team this machine is in, once this one lets it in
+        #[arg(long)]
+        switch: bool,
         /// This machine's Reason sign-in proof: your name is then the one it gives
         #[arg(long)]
         proof: Option<String>,
@@ -610,7 +614,9 @@ async fn cli(cmd: Cmd) -> Result<()> {
         Cmd::Init { team, person, no_setup: false, relay: None, proof: None, json: false } if wizard::interactive() => {
             wizard::guided(wizard::onboard(Some(true), team, None, person)).await?
         }
-        Cmd::Join { invite, person, no_setup: false, proof: None, json: false } if wizard::interactive() => {
+        Cmd::Join { invite, person, no_setup: false, switch: false, proof: None, json: false }
+            if wizard::interactive() =>
+        {
             wizard::guided(wizard::onboard(Some(false), None, invite, person)).await?
         }
         Cmd::Invite { me: false, code: false, hours: Some(_) } => {
@@ -627,7 +633,10 @@ async fn cli(cmd: Cmd) -> Result<()> {
             let copied = wizard::interactive() && wizard::copy(&line);
             let team = shown(&team::shown_name(&l.team));
             println!("Team link for {team}{}:\n\n{line}\n", if copied { " (on your clipboard)" } else { "" });
-            println!("Whoever pastes this line to their coding agent joins the team. `{CLI} link --new` replaces it.");
+            println!(
+                "Whoever pastes this line to their coding agent asks to join; you or a teammate say yes in a pop-up. \
+                 `{CLI} link --new` replaces it."
+            );
         }
         Cmd::Invite { me: false, code: false, .. } => Box::pin(cli(Cmd::Link { new: false, json: false })).await?,
         Cmd::Setup { dry_run: false, remove: false, no_service: false } if wizard::interactive() => {
@@ -654,10 +663,21 @@ async fn cli(cmd: Cmd) -> Result<()> {
             let l: LinkInfo = Link::new(None).call(Request::Link { new: false }).await?;
             println!("\nInvite people with this line:\n{}", invite_line(&l.url));
         }
-        Cmd::Join { invite, person, no_setup, proof, json } => {
+        Cmd::Join { invite, person, no_setup, switch, proof, json } => {
             let Some(invite) = invite else { bail!("give the invite code: `{CLI} join <code>`") };
+            if !json {
+                eprintln!(
+                    "Joining: someone in the team may have to say yes on their screen first (up to a few minutes)."
+                );
+            }
             let named = person.is_some() || proof.is_some();
-            let req = |person| Request::Join { ticket: invite.clone(), person, proof: proof.clone() };
+            let req = |person| Request::Join {
+                ticket: invite.clone(),
+                person,
+                switch,
+                proof: proof.clone(),
+                introduction: None,
+            };
             let mut joined = link.call::<TeamInfo>(req(default_person(person))).await;
             // Nobody gave a name, and the invite is for one person's own machines: it says whose.
             if !named && let Some(p) = joined.as_ref().err().and_then(|e| invited_person(&e.to_string())) {
@@ -713,7 +733,13 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 "(or `{AGENT_NAME} join {}` if it's installed). Works once, within {}h, while this machine is online.",
                 i.code, i.hours
             );
-            println!("If this machine will be offline, use the long form instead: {AGENT_NAME} join {}", i.ticket);
+            println!("Say yes in the pop-up here when they join.");
+            println!(
+                "If this machine will be offline or has no screen, or theirs has Reason Network {} or older, use the \
+                 long form instead: {AGENT_NAME} join {}",
+                invite::LAST_SEARCHABLE,
+                i.ticket
+            );
             if me {
                 println!(
                     "\nFor a cloud agent of yours (Grok Bot, Dots, Muse, …), send it: join my Reason Network team as {}: {}",
@@ -760,7 +786,9 @@ async fn cli(cmd: Cmd) -> Result<()> {
             let t: TeamInfo = link.call(Request::Team).await?;
             print!("{}", shown(&render::team(&t)));
         }
-        Cmd::Proof { jws } => println!("{}", link.call::<String>(Request::Proof { jws }).await?),
+        Cmd::Proof { jws } => {
+            println!("{}", link.call::<String>(Request::Proof { jws, workspace: None, team: None }).await?)
+        }
         Cmd::Remove { who } => println!("{}", shown(&link.call::<String>(Request::Remove { who }).await?)),
         Cmd::Leave { force } => {
             println!("{}", shown(&link.call::<String>(Request::Leave { force }).await?));
