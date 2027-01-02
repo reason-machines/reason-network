@@ -229,9 +229,10 @@ fn apply_in(home: &Path, exe: &Path, remove: bool, dry: bool) -> Result<Report> 
             }
             hooks_only = !removed;
         } else {
+            // ZCode ends a tool call after 30 seconds by default; `check_inbox` and `ask_user` wait longer.
             servers.insert(
                 AGENT_NAME.into(),
-                json!({ "type": "stdio", "command": exe.display().to_string(), "args": ["mcp"], "env": { "REASON_NETWORK_AGENT": "zcode" } }),
+                json!({ "type": "stdio", "command": exe.display().to_string(), "args": ["mcp"], "env": { "REASON_NETWORK_AGENT": "zcode" }, "timeoutMs": 660000 }),
             );
             if let Some(state) = &state {
                 servers.get_mut(AGENT_NAME).unwrap()["env"]["REASON_NETWORK_HOME"] = json!(state);
@@ -307,6 +308,7 @@ mod tests {
         assert_eq!(v["provider"], "keep");
         assert_eq!(v["mcp"]["other"], 7);
         assert_eq!(v["mcp"]["servers"][AGENT_NAME]["args"], json!(["mcp"]));
+        assert_eq!(v["mcp"]["servers"][AGENT_NAME]["timeoutMs"], 660000);
         assert!(!fallback.exists());
         // By name, wherever the binary is now.
         apply_in(&h, Path::new("/elsewhere/reason-network"), true, false).unwrap();
