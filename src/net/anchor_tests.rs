@@ -146,9 +146,13 @@ async fn anchor_frames_require_the_current_connections_matching_capability() {
     };
     let team = daemon.team_state().unwrap();
     let stranger = team.active().find(|m| m.person == "bob").unwrap().endpoint;
-    let Wire::Presence { presence: private } = net.for_peer(&presence, &stranger) else { panic!() };
+    let Wire::Presence { presence: private } = net.for_peer(&presence, &stranger, &net.own_machines(&presence)) else {
+        panic!()
+    };
     assert!(!private.has("anchor") && private.mailboxes.is_empty() && private.anchor_routes.is_empty());
-    let Wire::Presence { presence: own } = net.for_peer(&presence, &peer) else { panic!() };
+    let Wire::Presence { presence: own } = net.for_peer(&presence, &peer, &net.own_machines(&presence)) else {
+        panic!()
+    };
     assert!(own.has("anchor") && !own.anchor_routes.is_empty());
     conn.close(0u32.into(), b"test complete");
     accepted.close(0u32.into(), b"test complete");

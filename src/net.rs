@@ -1486,24 +1486,31 @@ impl Net {
     pub fn tell(&self, peer: &EndpointId, w: &Wire) {
         let tx = self.links.lock().unwrap().get(peer).map(|l| l.tx.clone());
         if let Some(tx) = tx {
-            let _ = tx.try_send(self.for_peer(w, peer));
+            let _ = tx.try_send(self.for_peer(w, peer, &self.own_machines(w)));
         }
     }
 
     pub fn broadcast(&self, w: &Wire) {
-        // Collected first: `for_peer` takes the daemon's lock.
+        // Collected first: `own_machines` takes the daemon's lock.
         let links: Vec<_> = self.links.lock().unwrap().iter().map(|(peer, l)| (*peer, l.clone())).collect();
+        let own = self.own_machines(w);
         for (peer, l) in links {
-            if let Err(mpsc::error::TrySendError::Full(_)) = l.tx.try_send(self.for_peer(w, &peer)) {
+            if let Err(mpsc::error::TrySendError::Full(_)) = l.tx.try_send(self.for_peer(w, &peer, &own)) {
                 l.conn.close(0u32.into(), b"not reading");
             }
         }
     }
 
-    /// `w` as it goes to `peer`: what is the person's own (their anchor and its mailboxes) only to their own machines.
-    fn for_peer(&self, w: &Wire, peer: &EndpointId) -> Wire {
+    /// The person's own machines, for `for_peer`, if `w` holds something only those may see.
+    fn own_machines(&self, w: &Wire) -> HashSet<EndpointId> {
+        let daemon = self.daemon.upgrade().filter(|_| matches!(w, Wire::Presence { .. }));
+        daemon.map(|d| d.own_machines()).unwrap_or_default()
+    }
+
+    /// `w` as it goes to `peer`: what is the person's own (their anchor and its mailboxes) only to `own`, their machines.
+    fn for_peer(&self, w: &Wire, peer: &EndpointId, own: &HashSet<EndpointId>) -> Wire {
         if let Wire::Presence { presence } = w
-            && !self.daemon.upgrade().is_some_and(|d| d.same_owner(peer))
+            && !own.contains(peer)
         {
             let mut presence = presence.clone();
             presence.features.retain(|f| f != "anchor");
@@ -1849,7 +1856,8 @@ impl Net {
         if let Some(state) = daemon.team_state() {
             let _ = tx.try_send(for_peer(&Wire::State { state: Box::new(state) }, &peer));
         }
-        let _ = tx.try_send(self.for_peer(&Wire::Presence { presence: daemon.presence().await }, &peer));
+        let presence = Wire::Presence { presence: daemon.presence().await };
+        let _ = tx.try_send(self.for_peer(&presence, &peer, &self.own_machines(&presence)));
         mail.flush(daemon.outbox_for(&peer));
         // At most half the queue, so what else this machine has to tell the other still fits.
         for ack in daemon.answers_for(&peer, LINK_QUEUE / 2) {

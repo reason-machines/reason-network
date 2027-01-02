@@ -37,6 +37,32 @@ fn configured(cfg: Config) -> Team {
     Team { daemon, source, laptop, stranger }
 }
 
+/// Reading the team checks every member's sign-in proof, and this happens every two seconds and at every change of a
+/// session, for each teammate's machine.
+#[test]
+fn a_team_that_keeps_no_mail_is_not_checked_again_for_it() {
+    use crate::proof::tests::{CHECKS, proof};
+    let checks = |f: &dyn Fn()| {
+        let before = CHECKS.get();
+        f();
+        CHECKS.get() - before
+    };
+    let daemon = Arc::new(test_daemon(Config { person: Some("alex".into()), ..Default::default() }));
+    let mut roster = TeamState::found("acme", "alex", "studio", &daemon.key);
+    assert!(roster.attest(&daemon.key.public(), &proof("u_alex", "alex", &daemon.key.public())));
+    let laptop = SecretKey::generate().public();
+    roster.put_member(&daemon.key, laptop, "alex", "laptop", true);
+    for i in 0..20 {
+        let (id, name) = (SecretKey::generate().public(), format!("bob{i}"));
+        roster.put_member(&daemon.key, id, &name, "desktop", true);
+        assert!(roster.attest(&id, &proof(&format!("u_{name}"), &name, &id)));
+    }
+    daemon.inner.lock().unwrap().team = Some(roster);
+    assert_eq!(checks(&|| assert_eq!(daemon.selected_anchor(), None)), 0, "nobody chose an anchor");
+    let own = HashSet::from([daemon.key.public(), laptop]);
+    assert_eq!(checks(&|| assert_eq!(daemon.own_machines(), own)), 21, "each proof once, for all machines together");
+}
+
 fn message() -> Message {
     Message {
         id: ulid::Ulid::generate().to_string(),

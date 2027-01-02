@@ -9,7 +9,10 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use iroh::EndpointId;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 pub(crate) const FEATURE: &str = "anchor-mail";
 pub(crate) const RECEIPTS: &str = "anchor-receipts";
@@ -114,12 +117,15 @@ impl Daemon {
     }
 
     pub fn same_owner(&self, peer: &EndpointId) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .team
-            .as_ref()
-            .is_some_and(|t| t.member(peer).is_some_and(|m| m.active && m.person == self.person))
+        self.own_machines().contains(peer)
+    }
+
+    /// The person's machines in the team. Reading the team checks every member's sign-in proof, so to look at many
+    /// machines, take this once.
+    pub fn own_machines(&self) -> HashSet<EndpointId> {
+        let g = self.inner.lock().unwrap();
+        let team = g.team.iter().flat_map(|t| t.active());
+        team.filter(|m| m.person == self.person).map(|m| m.endpoint).collect()
     }
 
     pub(super) fn saved_mailboxes(&self, g: &Inner) -> Vec<MailboxRoute> {
@@ -353,6 +359,7 @@ impl Daemon {
             }
         }
         let remotes = net.remotes();
+        let own = self.own_machines();
         let now = util::now_ms();
         let pending = self.inner.lock().unwrap().store.anchor_pending_meta()?;
         for held in pending {
@@ -360,7 +367,7 @@ impl Daemon {
             let target: EndpointId = held.target.parse()?;
             let reason = if held.cancelled {
                 Some("this handoff was cancelled before delivery")
-            } else if !self.same_owner(&source) || !self.same_owner(&target) {
+            } else if !own.contains(&source) || !own.contains(&target) {
                 Some("a machine was removed or revoked")
             } else if held.expires_at <= now {
                 Some("seven days elapsed since the original send")
@@ -399,7 +406,7 @@ impl Daemon {
         if routes.is_empty() {
             return Ok(());
         }
-        for target in self.peer_ids().into_iter().filter(|p| self.same_owner(p) && !net.is_online(p)) {
+        for target in self.peer_ids().into_iter().filter(|p| own.contains(p) && !net.is_online(p)) {
             if !routes.iter().any(|r| r.machine == target) {
                 continue;
             }

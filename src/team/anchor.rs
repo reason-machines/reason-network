@@ -14,6 +14,8 @@ impl TeamState {
     /// Membership and Reason proofs never grant routing authority. Every delegation starts with the local key's
     /// own signature; a fresh computer establishes it through an explicit own-machine invitation or local command.
     pub fn anchor_choice(&self, root: &EndpointId) -> Option<&Signed<AnchorSelection>> {
+        // First, as most machines have chosen nothing: reading a member checks the whole team's proofs.
+        self.anchors.get(&root.to_string())?;
         let person = &self.member(root)?.person;
         let mut signer = *root;
         let mut visited = HashSet::new();
