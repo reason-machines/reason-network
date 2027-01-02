@@ -399,6 +399,7 @@ impl Daemon {
             .collect();
         let mut features = vec![
             crate::files::FEATURE.into(),
+            crate::files::IMAGES.into(),
             super::sessions::TERMINALS.into(),
             super::anchor::FEATURE.into(),
             super::anchor::RECEIPTS.into(),

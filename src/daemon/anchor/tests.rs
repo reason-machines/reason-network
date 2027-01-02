@@ -103,6 +103,7 @@ fn anchor_advertisement_requires_local_opt_in() {
         let presence = t.daemon.presence_of(Vec::new());
         assert_eq!(presence.has("anchor"), enabled);
         assert!(presence.has(FEATURE), "receiving forwards is supported without offering custody");
+        assert!(presence.has("files") && presence.has("images"), "what it takes besides is said as before");
         assert_eq!(t.daemon.anchor_local(), enabled);
     }
 }
