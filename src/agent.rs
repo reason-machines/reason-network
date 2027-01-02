@@ -22,6 +22,8 @@ pub fn detect_env() -> Option<&'static str> {
         Some("codex")
     } else if has("GROK_SESSION_ID") || has("GROK_WORKSPACE_ROOT") {
         Some("grok")
+    } else if has("ANTIGRAVITY_AGENT") {
+        Some("antigravity")
     } else if has("GEMINI_CLI") {
         Some("gemini")
     } else if has("CURSOR_AGENT") {
@@ -119,6 +121,11 @@ pub fn env_session_id(agent: &str) -> Option<String> {
         "gemini" => "GEMINI_SESSION_ID",
         "codex" => "CODEX_THREAD_ID",
         "grok" => "GROK_SESSION_ID",
+        // A subagent's shell names its own conversation too: the session is the root's, which hooks see.
+        "antigravity" if std::env::var_os("ANTIGRAVITY_ROOT_CONVERSATION_ID").is_some() => {
+            "ANTIGRAVITY_ROOT_CONVERSATION_ID"
+        }
+        "antigravity" => "ANTIGRAVITY_CONVERSATION_ID",
         "opencode" => "OPENCODE_SESSION_ID",
         _ => return None,
     };
@@ -158,7 +165,8 @@ fn find_in(name: &str, path: &std::ffi::OsStr, home: &Path) -> Option<PathBuf> {
 /// Where programs usually are when a daemon's `PATH` doesn't say (launchd, systemd, or a Windows daemon started by a
 /// program with a bare `PATH`, such as the Reason app's CLI). On Windows that includes `%LOCALAPPDATA%\Reason\bin`,
 /// where the Reason CLI's installer puts `reason.exe`: without it the daemon can't start `reason network __relay`,
-/// and Reason's hosted tools see none of this computer's agents (`agent_network_offline`).
+/// and Reason's hosted tools see none of this computer's agents (`agent_network_offline`). And `%LOCALAPPDATA%\agy\bin`,
+/// where Antigravity's installer puts its CLI, which the daemon runs to wake an idle conversation.
 fn install_dirs(home: &Path, windows: bool) -> Vec<PathBuf> {
     let under = |parts: &[&str]| parts.iter().fold(home.to_path_buf(), |d, p| d.join(p));
     if windows {
@@ -167,6 +175,7 @@ fn install_dirs(home: &Path, windows: bool) -> Vec<PathBuf> {
             &["AppData", "Roaming", "npm"],
             &[".bun", "bin"],
             &["AppData", "Local", "Reason", "bin"],
+            &["AppData", "Local", "agy", "bin"],
         ]
         .into_iter()
         .map(under)
@@ -822,13 +831,16 @@ mod tests {
     }
 
     /// A Windows daemon the Reason app's CLI started has only System32 on its `PATH`; it still finds the Reason CLI
-    /// where the CLI's installer puts it, so it can keep `reason network __relay` (Reason's hosted tools) running.
+    /// where the CLI's installer puts it, so it can keep `reason network __relay` (Reason's hosted tools) running. And
+    /// Antigravity's CLI, to wake its conversations.
     #[test]
-    fn a_windows_daemon_looks_where_the_reason_cli_is_installed() {
+    fn a_windows_daemon_looks_where_the_reason_and_antigravity_clis_are_installed() {
         let home = PathBuf::from("home");
-        let reason = ["AppData", "Local", "Reason", "bin"].iter().fold(home.clone(), |d, p| d.join(p));
-        assert!(install_dirs(&home, true).contains(&reason));
-        assert!(!install_dirs(&home, false).contains(&reason));
+        for app in ["Reason", "agy"] {
+            let bin = ["AppData", "Local", app, "bin"].iter().fold(home.clone(), |d, p| d.join(p));
+            assert!(install_dirs(&home, true).contains(&bin), "{app}");
+            assert!(!install_dirs(&home, false).contains(&bin), "{app}");
+        }
     }
 
     /// The same on Windows itself: `reason.exe` in `%LOCALAPPDATA%\Reason\bin` is found with a bare `PATH`.
