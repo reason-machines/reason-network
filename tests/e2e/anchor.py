@@ -125,7 +125,10 @@ class Network:
         return machine
 
     def join(self, machine, anchor):
-        invite = re.search(r"One-time code for another machine of yours: (\S+)", anchor.cli("invite", "--me")).group(1)
+        made = anchor.cli("invite", "--me")
+        # An engine from before the four words met this way takes the code's long form.
+        words = r"One-time code for another machine of yours: (\S+)" if machine.binary == self.binary else r"long form\s+instead: .* join (\S+)"
+        invite = re.search(words, made).group(1)
         joined = machine.cli("join", invite, "--as", "alex", "--no-setup")
         # (An engine from before anchors says nothing of them.)
         if machine.binary == self.binary:

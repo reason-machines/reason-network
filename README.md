@@ -211,7 +211,7 @@ anchor = true
 
 Choose it explicitly with `reason-network anchor vps` on that computer (replace `vps` with its machine name from
 `team`). On existing own computers, `reason-network anchor vps --trust` follows the VPS's signed choice. Membership
-or a Reason sign-in proof alone cannot select a custodian. New own computers joining with the private code from
+or a Reason sign-in proof alone cannot select a custodian. New own computers joining with the four words from
 `invite --me` sign that trust in their inviter automatically, and `join`, `team` and `doctor` say so there
 (`anchor: follows studio's choice (none yet)`), also before the inviter has an anchor; a join with a link needs an
 explicit choice or `--trust` command. `team` and `doctor` show the selected anchor and warn about unselected or multiple

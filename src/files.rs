@@ -568,6 +568,20 @@ fn sync_directories(dir: &Path, mut sync: impl FnMut(&Path) -> std::io::Result<(
     }
 }
 
+/// Whether a file's data is on the disk, as far as its file system can say: one that has no such thing (a home on some
+/// network drives) keeps files as it always did.
+fn synced(res: std::io::Result<()>) -> std::io::Result<()> {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
+    #[cfg(unix)]
+    let other = |e: &std::io::Error| matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOTTY));
+    #[cfg(not(unix))]
+    let other = |_: &std::io::Error| false;
+    match res {
+        Err(e) if matches!(e.kind(), Unsupported | InvalidInput) || other(&e) => Ok(()),
+        res => res,
+    }
+}
+
 fn save_one(dir: &Path, f: &Attachment) -> std::io::Result<String> {
     let bytes = if f.image {
         std::borrow::Cow::Owned(BASE64.decode(f.content.as_bytes()).map_err(std::io::Error::other)?)
@@ -584,7 +598,7 @@ fn save_one(dir: &Path, f: &Attachment) -> std::io::Result<String> {
             Ok(mut file) => {
                 std::io::Write::write_all(&mut file, &bytes)?;
                 mark_downloaded(&dir.join(&name));
-                file.sync_all()?;
+                synced(file.sync_all())?;
                 return Ok(name);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n <= 100 => {
@@ -717,6 +731,18 @@ pub fn inline(body: &str, files: &[Attachment], recipient: &str, max: usize) -> 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_cannot_sync_keeps_files_and_one_that_fails_to_does_not() {
+        let failed = |code| synced(Err(std::io::Error::from_raw_os_error(code)));
+        for code in [libc::ENOTSUP, libc::EINVAL, libc::ENOTTY] {
+            assert!(failed(code).is_ok(), "{code}");
+        }
+        for code in [libc::EIO, libc::ENOSPC] {
+            assert!(failed(code).is_err(), "{code}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

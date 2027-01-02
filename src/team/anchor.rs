@@ -56,7 +56,8 @@ impl TeamState {
         let Some(invite) = used.max_by_key(|i| i.body.ts) else { return Ok(()) };
         let inviter = invite.by;
         let mine = self.member(&me).is_some_and(|m| invite.body.person.as_deref() == Some(m.person.as_str()));
-        if !mine || self.admissions.get(&me.to_string()).is_none_or(|a| a.by != inviter) {
+        // (Its entry now, not its admission: that one stays the first machine's that ever let it in.)
+        if !mine || self.members.get(&me.to_string()).is_none_or(|m| m.by != inviter) {
             return Ok(());
         }
         self.trust_anchor(key, inviter)
@@ -204,6 +205,20 @@ mod tests {
         assert_eq!(team.selected_anchor(&cloud.public()), None);
         assert_eq!(says(&team), "anchor: none; it follows studio's choice, and studio is no longer in the team");
         assert_eq!(team.anchor_following(&vps.public()), None, "a choice of its own follows nobody");
+    }
+
+    #[test]
+    fn a_computer_that_joins_again_through_another_of_its_persons_follows_that_one() {
+        let (owner, vps, cloud) = (SecretKey::generate(), SecretKey::generate(), SecretKey::generate());
+        let mut team = TeamState::found("test", "alex", "studio", &owner);
+        team.put_member(&owner, vps.public(), "alex", "vps", true);
+        let_in(&mut team, &owner, &cloud);
+        team.trust_inviter(&cloud).unwrap();
+        team.put_member(&owner, cloud.public(), "alex", "cloud", false);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let_in(&mut team, &vps, &cloud);
+        team.trust_inviter(&cloud).unwrap();
+        assert_eq!(team.anchor_following(&cloud.public()).unwrap(), "anchor: follows vps's choice (none yet)");
     }
 
     #[test]
