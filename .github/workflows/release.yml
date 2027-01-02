@@ -100,10 +100,21 @@ jobs:
           path: dist
           merge-multiple: true
       - run: cp install.sh install.ps1 dist/
-      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
-        with:
-          files: dist/*
-          generate_release_notes: true
+      # With GitHub's own CLI: no outside action gets the token that can write releases.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Never over one that is there, nor a second beside it: its macOS archives may be the signed ones already. (The
+          # list has the drafts too; if it can't be read, the job ends here.)
+          there="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.tag_name == env.TAG) | .id')"
+          if [ -n "$there" ]; then
+            echo "::error::$TAG has a release (or a draft of one) already; delete that first to make it again"
+            exit 1
+          fi
           # v1.2.0-rc.1 and the like: a test release, which installs and auto-updates never pick as "latest".
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          draft: ${{ !contains(github.ref_name, '-') }}
+          case "$TAG" in
+            *-*) kind=--prerelease ;;
+            *) kind=--draft ;;
+          esac
+          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes "$kind"
