@@ -962,7 +962,7 @@ impl Daemon {
                 }
             }
         }
-        log(&format!("pushing to {}: its MCP server knows no inbox; left unread", self.logged(&g, key)));
+        log(&format!("pushing to {} failed; left unread", self.logged(&g, key)));
         drop(g);
         self.arrived.notify_waiters();
     }
