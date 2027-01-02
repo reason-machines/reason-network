@@ -638,8 +638,8 @@ Or paste the invite line into any agent.
   Copilot (hooks), opencode (plugin); `setup [--remove]`, launchd/systemd service, `doctor`. Amp: MCP only, by hand.
 - **M3, ship** (done): GitHub Actions builds for macOS, Linux and Windows; `install.sh` / `install.ps1` (install and
   join in one line, or hand over to the Reason CLI), with the release. Standalone installs update themselves, from
-  the checksums in the release's signed manifest (`src/release.rs`; builds up to 0.12.20 don't have the release key and
-  can't check one); the Reason CLI pins its own. Later: Homebrew.
+  the checksums in the release's signed manifest, and from no release without one (`src/release.rs`; builds up to
+  0.12.22 still do). `upgrade` by hand goes by the `.sha256` files. The Reason CLI pins its own. Later: Homebrew.
 - **M4, team features**: file-overlap warnings ("bob/api-codex is also editing src/auth.rs", from
   `PostToolUse` edit paths), anchor mailbox and history, hold/approve notifications, web dashboard.
 

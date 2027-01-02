@@ -225,7 +225,8 @@ The tray memory check uses synthetic local data and writes its measurements to J
 close it, and reopen it after several updates to verify that the menu still works; see the script's instructions.
 
 A `v*` tag builds the macOS, Linux and Windows archives and the install scripts as a draft release, and publishing the
-draft ships it; the Reason CLI pins the macOS and Linux ones.
+draft ships it; the Reason CLI pins the macOS and Linux ones. The draft first gets its signed manifest
+(`reason-network-manifest.jws`): installs don't update themselves to a release without one.
 
 ## Contributing
 
