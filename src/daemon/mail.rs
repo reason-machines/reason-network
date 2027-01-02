@@ -224,7 +224,7 @@ const UPGRADE: &str =
 const THROUGH_REASON: &str = "queued: this agent is connected through Reason and only sees it the next time it calls \
                               check_inbox (or its wake webhook starts it); it hasn't read it yet";
 
-pub(super) const LOOP_NOTE: &str = "refused: you've sent that session 100 messages in the last 10 minutes, which \
+const LOOP_NOTE: &str = "refused: you've sent that session 100 messages in the last 10 minutes, which \
                                     looks like a loop. If it is one, stop. If not, wait a few minutes and put the rest \
                                     in one message; no need to ask your user.";
 
@@ -542,10 +542,11 @@ impl Daemon {
                 // Set before the first durable write: any later failure must not authorize a reroute.
                 *may_have_dispatched = true;
                 g.store.record_sent(&exclude, &msg, &shown, "queued")?;
-                // A person's signed answer in a pop-up (only `ask` makes one) isn't an agent loop either, though it
-                // goes from the session that was asked.
-                let count =
-                    if msg.approval.is_some() { Some(0) } else { g.count_pair(&msg.from, &msg.to, Instant::now()) };
+                // What a person answers in a pop-up isn't an agent loop either, though it goes from their session.
+                let count = match by {
+                    By::Person { .. } => Some(0),
+                    By::Agent => g.count_pair(&msg.from, &msg.to, Instant::now()),
+                };
                 counts.push((res.recipients.len(), count.unwrap_or(0)));
                 let (state, mut note): (String, String) = match t {
                     _ if count.is_none() => ("refused".into(), LOOP_NOTE.into()),

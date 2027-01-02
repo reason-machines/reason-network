@@ -44,7 +44,6 @@ pub(super) enum Answer {
 
 /// A session's question while it is up.
 pub(super) struct Asking {
-    question: String,
     asked: Asked,
     /// Calls waiting for its answer now.
     waiting: usize,
@@ -62,9 +61,9 @@ struct Asked {
     reply: bool,
 }
 
-/// Whether an answer sent to the one session that asked went: a send that comes back can still be refused, here (a
-/// reply past the loop limit, or an image the asker's engine can't take) or by the asker's machine (that session is
-/// gone, or its person takes nothing from this one), with a note that says why.
+/// Whether an answer sent to the one session that asked went: a send that comes back can still be refused, here (an
+/// image the asker's engine can't take) or by the asker's machine (that session is gone, or its person takes nothing
+/// from this one), with a note that says why.
 fn went(sent: SendResult) -> Result<()> {
     match sent.recipients.into_iter().find(|r| r.state == "refused") {
         Some(r) => Err(anyhow!("{}", r.note.trim_end_matches('.'))),
@@ -164,13 +163,12 @@ impl Daemon {
         let request = request.map(Shown::of);
         let question = clip(&question, if request.is_some() { 400 } else { 900 });
         let asked = request.as_ref().map_or(String::new(), |r| format!("{} asked: {}", r.message.from, r.text));
-        let shown = if asked.is_empty() { question.clone() } else { format!("{asked}\n\nYour agent asks: {question}") };
         {
             let mut asks = self.asks.lock().unwrap();
             match asks.get_mut(&key) {
                 Some(up) if up.asked != same => bail!(
                     "your question \"{}\" is still up for {}: ask it again to keep waiting for its answer",
-                    util::one_line(&up.question, 200),
+                    util::one_line(&up.asked.question, 200),
                     self.person
                 ),
                 Some(up) => up.waiting += 1,
@@ -198,7 +196,7 @@ impl Daemon {
                             self.person
                         )
                     })?;
-                    let up = Asking { question: shown, asked: same, waiting: 1, answer: None, taken: false };
+                    let up = Asking { asked: same, waiting: 1, answer: None, taken: false };
                     asks.insert(key.clone(), up);
                     tokio::spawn(self.clone().pop_up(key.clone(), question, request, reply, cmd));
                 }
@@ -943,7 +941,6 @@ mod tests {
         }
         let long = "x".repeat(1000);
         let up = |question: &str, about: Option<&str>| Asking {
-            question: String::new(),
             asked: Asked { question: question.into(), about: about.map(str::to_string), reply: false },
             waiting: 1,
             answer: Some((Answer::Approved(String::new()), String::new())),
@@ -961,7 +958,9 @@ mod tests {
             ("ok?", Some(&*one.id), true),
             ("ok now?", Some(&*one.id), false),
         ] {
-            assert!(ask(question, about, reply).await.unwrap_err().to_string().contains("still up"), "{question}");
+            let refused = ask(question, about, reply).await.unwrap_err().to_string();
+            // In the words it was asked in: that is what it has to ask again.
+            assert!(refused.starts_with("your question \"ok?\" is still up"), "{question}: {refused}");
         }
         d.asks.lock().unwrap().insert("codex:1".into(), up(&format!("{long}a"), None));
         assert!(ask(&format!("{long}a"), None, false).await.unwrap().contains("approved"));
@@ -1033,10 +1032,12 @@ mod tests {
         assert_eq!(said, format!(" (Sent to {asker}, signed.)"));
         let unread = d.inner.lock().unwrap().store.unread(&asker).unwrap();
         assert!(unread.last().is_some_and(|m| m.approval.is_some() && m.body.starts_with("alex approved.")));
-        // A reply typed in the pop-up is counted (it is signed as no approval): refused, and says so in one sentence.
+        // So does a reply typed there.
         let said = d.send_reply("codex:1", &asked.message, "not yet", None, None).await;
-        let loop_note = super::super::mail::LOOP_NOTE.trim_end_matches('.');
-        assert_eq!(said, Err(format!(" (Couldn't send it to {asker}: {loop_note}.)")));
+        assert_eq!(said, Ok(format!(" (Sent to {asker}.)")));
+        // The session's own next message is still one too many.
+        let sent = d.send("codex:1".into(), &asker, "more", None, true, false, None, Vec::new()).await.unwrap();
+        assert_eq!(sent.recipients[0].state, "refused");
     }
 
     #[test]
