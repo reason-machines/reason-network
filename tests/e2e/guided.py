@@ -25,7 +25,7 @@ def env(who):
     os.makedirs(os.path.join(home, ".codex"), exist_ok=True)  # a "Codex" to set up
     # As a person's terminal: none of the variables agents set for their commands.
     agents = ("CLAUDE", "CODEX_", "GEMINI_CLI", "AI_AGENT", "REASON_NETWORK_AGENT", "TINCAN_AGENT", "GROK_", "CURSOR_AGENT",
-              "OPENCODE", "COPILOT_")
+              "OPENCODE", "COPILOT_", "XDG_CONFIG_HOME")
     e = {k: v for k, v in os.environ.items() if not k.startswith(agents)}
     e.update(HOME=home, REASON_NETWORK_HOME=os.path.join(D, who, "Reason Network"), REASON_NETWORK_MACHINE=who + "-box", REASON_NETWORK_NO_MDNS="1",
              REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_NO_SERVICE="1", TERM="xterm-256color")
