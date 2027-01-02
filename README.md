@@ -119,7 +119,8 @@ What differs from signing in:
   `~/.reason/network/config.toml` and run `reason-network stop`. On macOS each then opens in a small window on top of
   your apps; with five open, the next is a notification. A message to you has a reply box: what you write goes to its
   sender, and to your agent it was for.
-- **A menu bar icon** on macOS shows who's online and what they're doing.
+- **A menu bar icon** on macOS shows who's online and what they're doing, and copies a line that adds another computer
+  of yours.
 - **A window** on Windows shows the same: `reason-network desktop`. Search the sessions, and copy one's address or the
   team link. It opens only when you run it, and only reads: messages stay in their agents' inboxes.
 - **No setup to maintain.** It runs in the background and stays up to date (on its own, or with the Reason CLI), and
