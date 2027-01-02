@@ -1081,3 +1081,59 @@ fn mail_held_for_approval_at_its_recipient_says_so_until_that_machine_says_what_
         assert_eq!(stage(), settled, "{word:?} {answer}");
     }
 }
+
+/// The sender's registration makes a tick, which can hand its message to the anchor before the send itself does: the
+/// receipt says it is stored all the same, whether the anchor has answered by then or not.
+#[tokio::test]
+async fn a_send_says_stored_when_a_tick_handed_its_message_over_first() {
+    let t = team(false);
+    let (anchor, laptop) = (t.source.public(), t.laptop.public());
+    {
+        let mut g = t.daemon.inner.lock().unwrap();
+        let state = g.team.as_mut().unwrap();
+        for key in [&t.daemon.key, &t.source, &t.laptop] {
+            state.select_anchor(key, Some(anchor)).unwrap();
+        }
+    }
+    let bind = async |key: &SecretKey| {
+        let ends = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(key.clone());
+        ends.bind_addr("127.0.0.1:0").unwrap().alpns(vec![crate::net::ALPN.to_vec()]).bind().await.unwrap()
+    };
+    let (endpoint, other) = (bind(&t.daemon.key).await, bind(&t.source).await);
+    let net = Net::isolated(&t.daemon, endpoint.clone());
+    let (mut frames, _connection) = net.test_connect(&other, advertised(laptop, &["inbox"]).presence).await;
+    // (Questions about one it took before go there too.)
+    let offers = |frames: &mut tokio::sync::mpsc::Receiver<Wire>| -> Vec<String> {
+        let sent = std::iter::from_fn(|| frames.try_recv().ok());
+        sent.filter_map(|w| if let Wire::Anchor { msg, .. } = w { Some(msg.id) } else { None }).collect()
+    };
+    for answered_first in [false, true] {
+        let msg = message();
+        t.daemon.inner.lock().unwrap().store.outbox_add(&laptop.to_string(), &msg, None).unwrap();
+        t.daemon.anchor_flush(&net).unwrap();
+        assert_eq!(offers(&mut frames), [msg.id.clone()]);
+        let stored = Wire::Anchored { target: laptop, id: msg.id.clone(), state: "stored".into(), note: String::new() };
+        let said = if answered_first {
+            net.test_receive(anchor, stored).await;
+            net.send_anchor(laptop, "laptop", &msg).await
+        } else {
+            tokio::join!(net.send_anchor(laptop, "laptop", &msg), net.test_receive(anchor, stored)).0
+        };
+        let (state, note) = said.expect("an answer");
+        assert_eq!(
+            (state.as_str(), note.as_str()),
+            ("stored", "stored on cloud, your anchor; it goes to laptop once that is online")
+        );
+        assert!(offers(&mut frames).is_empty(), "offered once");
+    }
+    // One it doesn't take stays here, and the receipt says why.
+    let msg = message();
+    t.daemon.inner.lock().unwrap().store.outbox_add(&laptop.to_string(), &msg, None).unwrap();
+    let full =
+        Wire::Anchored { target: laptop, id: msg.id.clone(), state: "retry".into(), note: "anchor is full".into() };
+    let (state, note) =
+        tokio::join!(net.send_anchor(laptop, "laptop", &msg), net.test_receive(anchor, full)).0.expect("an answer");
+    assert!(state == "queued" && note.contains("didn't take it") && note.contains("anchor is full"), "{state}: {note}");
+    endpoint.close().await;
+    other.close().await;
+}

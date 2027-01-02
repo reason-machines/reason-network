@@ -318,6 +318,16 @@ impl Daemon {
         self.inner.lock().unwrap().store.outbox_anchored(&anchor.to_string(), &target.to_string(), id)
     }
 
+    /// Whether the person's anchor took message `id`, sent here.
+    pub fn anchored(&self, id: &str) -> bool {
+        self.inner.lock().unwrap().store.anchored(id).unwrap_or(false)
+    }
+
+    /// A machine's name in the team, for the person.
+    pub fn machine_name(&self, id: &EndpointId) -> String {
+        self.team_state().and_then(|t| t.member(id)).map_or_else(|| id.fmt_short().to_string(), |m| m.machine)
+    }
+
     pub fn anchor_result(&self, source: &EndpointId, target: &EndpointId, id: &str) -> Result<Option<String>> {
         self.inner.lock().unwrap().store.anchor_result(&source.to_string(), &target.to_string(), id, util::now_ms())
     }

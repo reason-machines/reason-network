@@ -275,6 +275,11 @@ impl Mail {
         true
     }
 
+    /// Whether the frame its answer calls `named` is on the link, and not answered yet.
+    fn waits_for(&self, named: &str) -> bool {
+        self.turns.lock().unwrap().unanswered.contains(named)
+    }
+
     fn has_room(&self) -> bool {
         self.turns.lock().unwrap().unanswered.len() < LINK_QUEUE / 2
     }
@@ -1341,6 +1346,14 @@ impl Net {
         (Link { id: 1, tx, mail, conn, dialer: self.me, since: Instant::now(), presence_seen }, rx)
     }
 
+    /// The machine at the other end of `test_connect` sent `w`.
+    #[cfg(test)]
+    pub(crate) async fn test_receive(&self, peer: EndpointId, w: Wire) {
+        let mail = self.links.lock().unwrap()[&peer].mail.clone();
+        let (answers, _answered) = mpsc::channel(1);
+        self.on_wire(peer, &answers, &mail, w).await.unwrap();
+    }
+
     /// The machine at the other end of `test_connect` answered for message `id`.
     #[cfg(test)]
     pub(crate) fn test_answered(&self, peer: &EndpointId, id: &str) {
@@ -1626,43 +1639,55 @@ impl Net {
             return None;
         }
         let daemon = self.daemon.upgrade()?;
-        if daemon.anchor_local() {
-            if !self.anchor_attempt(self.me, &msg.id, Some(target)) {
-                return None;
-            }
-            return match daemon.accept_anchor(self.me, target, msg.clone()) {
-                Ok(()) => {
-                    if let Err(e) = daemon.anchor_stored(&self.me, &target, &msg.id) {
-                        return Some((
-                            "queued".into(),
-                            format!("queued: couldn't store it here as your anchor: {e:#}"),
-                        ));
-                    }
-                    self.anchor_attempt_done(self.me, &msg.id);
-                    daemon.anchor_tick(self);
-                    Some(("stored".into(), format!("stored here, your anchor; it goes to {name} once that is online")))
-                }
-                Err(e) => Some((
-                    "queued".into(),
-                    format!("queued: not stored here as your anchor ({e:#}); it goes to {name} once that is online"),
-                )),
-            };
+        let local = daemon.anchor_local();
+        let anchor = if local { self.me } else { daemon.anchor_peer(&self.remotes(), &target)? };
+        // Whoever hands it over: a tick may have, between the outbox and here (its sender's own registration makes one).
+        let refused = if daemon.anchored(&msg.id) {
+            None
+        } else if local {
+            self.keep_here(&daemon, target, msg)
+        } else {
+            self.hand_over(anchor, target, msg).await.filter(|(state, _)| state != "stored").map(|(_, note)| note)
+        };
+        if daemon.anchored(&msg.id) {
+            let place = if local { "here".into() } else { format!("on {}", daemon.machine_name(&anchor)) };
+            return Some((
+                "stored".into(),
+                format!("stored {place}, your anchor; it goes to {name} once that is online"),
+            ));
         }
-        let peer = daemon.anchor_peer(&self.remotes(), &target)?;
+        // The anchor's own words: shown as said.
+        let said = crate::render::quoted(&refused?, 300).map_or_else(String::new, |s| format!(", saying {s}"));
+        let who = if local { "this computer".into() } else { daemon.machine_name(&anchor) };
+        Some(("queued".into(), format!("queued: your anchor ({who}) didn't take it{said}; it waits here for {name}")))
+    }
+
+    /// This machine is the anchor: keeps the message. Why not, if it can't.
+    fn keep_here(&self, daemon: &Arc<Daemon>, target: EndpointId, msg: &Message) -> Option<String> {
+        if !self.anchor_attempt(self.me, &msg.id, Some(target)) {
+            return None;
+        }
+        let kept = daemon
+            .accept_anchor(self.me, target, msg.clone())
+            .and_then(|()| daemon.anchor_stored(&self.me, &target, &msg.id));
+        if let Err(e) = kept {
+            return Some(format!("{e:#}"));
+        }
+        self.anchor_attempt_done(self.me, &msg.id);
+        daemon.anchor_tick(self);
+        None
+    }
+
+    /// Offers the message to the anchor `peer` and waits briefly for its answer, also to an offer on its way already.
+    async fn hand_over(&self, peer: EndpointId, target: EndpointId, msg: &Message) -> Option<(String, String)> {
         let (tx, rx) = oneshot::channel();
-        self.acks.lock().unwrap().insert((peer, msg.id.clone()), tx);
-        let sent = self.anchor_send(peer, &msg.id, Wire::Anchor { target, msg: msg.clone() });
-        let verdict = if sent { tokio::time::timeout(ACK_TIMEOUT, rx).await.ok().and_then(Result::ok) } else { None };
-        self.acks.lock().unwrap().remove(&(peer, msg.id.clone()));
-        let anchor = daemon.team_state().and_then(|t| t.member(&peer).map(|m| m.machine.clone())).unwrap_or_default();
-        verdict.map(|(state, note)| {
-            if state == "stored" {
-                return (state, format!("stored on {anchor}, your anchor; it goes to {name} once that is online"));
-            }
-            // The anchor's own words: shown as said by it.
-            let said = crate::render::quoted(&note, 300).map_or_else(String::new, |s| format!(" ({anchor} says: {s})"));
-            ("queued".into(), format!("queued: your anchor {anchor} didn't take it{said}; it waits here for {name}"))
-        })
+        let waiting = (peer, msg.id.clone());
+        self.acks.lock().unwrap().insert(waiting.clone(), tx);
+        let offered = self.anchor_send(peer, &msg.id, Wire::Anchor { target, msg: msg.clone() })
+            || self.links.lock().unwrap().get(&peer).is_some_and(|l| l.mail.waits_for(&anchor_answer(&msg.id)));
+        let answer = if offered { tokio::time::timeout(ACK_TIMEOUT, rx).await.ok().and_then(Result::ok) } else { None };
+        self.acks.lock().unwrap().remove(&waiting);
+        answer
     }
 
     async fn dial_loop(self: Arc<Self>) {

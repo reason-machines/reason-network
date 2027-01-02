@@ -82,8 +82,10 @@ class Machine:
     def inbox(self):
         return self.rows("SELECT id, body, sender FROM messages WHERE recipient = 'alex/inbox' ORDER BY rowid")
 
-    def send(self, body, *args):
+    def send(self, body, *args, stored=False):
         output = self.cli("send", "alex/inbox@laptop", body, *args)
+        if stored:
+            assert "stored on vps, your anchor" in output, output
         return re.search(r"message id ([0-9A-Z]{26})", output).group(1)
 
     def restore_unacked(self, target, held):
@@ -129,6 +131,8 @@ class Network:
         # An engine from before the four words met this way takes the code's long form.
         words = r"One-time code for another machine of yours: (\S+)" if machine.binary == self.binary else r"long form\s+instead: .* join (\S+)"
         invite = re.search(words, made).group(1)
+        if machine.binary != self.binary and re.search(r" 0\.10\.", machine.cli("--version")):
+            invite = invite.replace("rn1-", "tincan1")  # the same, as engines before 0.11 write it
         joined = machine.cli("join", invite, "--as", "alex", "--no-setup")
         # (An engine from before anchors says nothing of them.)
         if machine.binary == self.binary:
@@ -238,7 +242,7 @@ def explicit_anchor_trust(network, sender, anchor):
 def handoff_and_restart(sender, anchor, laptop):
     attachment = sender.home / "task.md"
     attachment.write_text("durable attachment\n")
-    message_id = sender.send("offline handoff", "--file", str(attachment))
+    message_id = sender.send("offline handoff", "--file", str(attachment), stored=True)
     held = wait_for(anchor.pending, "anchor durably accepts the offline handoff")
     assert json.loads(held[0][3])["files"][0]["content"] == "durable attachment\n"
     wait_for(lambda: not sender.rows("SELECT id FROM outbox WHERE id = ?", (message_id,)),

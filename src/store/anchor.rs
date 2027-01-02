@@ -298,6 +298,10 @@ impl Store {
         Ok(true)
     }
 
+    pub fn anchored(&self, id: &str) -> Result<bool> {
+        Ok(self.db.prepare_cached("SELECT 1 FROM anchor_sends WHERE id = ?1")?.exists([id])?)
+    }
+
     pub fn anchor_queries(&self, now: i64) -> Result<Vec<(String, String, String)>> {
         let mut st =
             self.db.prepare("SELECT id,anchor,target FROM anchor_sends WHERE complete=0 AND retain_until>?1")?;
