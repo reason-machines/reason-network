@@ -219,6 +219,8 @@ pub(crate) fn signed_claims(
     let Some((_, key)) = keys.iter().find(|(kid, _)| *kid == header.kid) else {
         bail!("this {what} is signed with a key this version doesn't know (update Reason Network)");
     };
+    #[cfg(test)]
+    tests::CHECKS.set(tests::CHECKS.get() + 1);
     if key.verify(&RSA_PKCS1_2048_8192_SHA256, format!("{h}.{c}").as_bytes(), &decode(s)?).is_err() {
         bail!("this {what}'s signature doesn't verify");
     }
@@ -230,6 +232,11 @@ pub(crate) mod tests {
     use super::*;
     use iroh::SecretKey;
     use serde_json::json;
+
+    thread_local! {
+        /// How many signatures this thread has checked.
+        pub static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     use ring::signature::RsaKeyPair;
     use std::sync::OnceLock;
