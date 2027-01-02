@@ -69,7 +69,7 @@ curl -fsSL https://github.com/reason-machines/reason-network/releases/latest/dow
 ```
 
 To see it work before any agent is involved (if the installer says `~/.local/bin` is not on your PATH, add it as it
-shows first):
+shows first, then open a new terminal):
 
 ```sh
 reason-network team                               # every computer in the team, and how each is reached
