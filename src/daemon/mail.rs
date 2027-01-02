@@ -174,6 +174,16 @@ fn answered(r: &mut Recipient, name: &str, verdict: Option<(String, String)>) {
     }
 }
 
+/// What came of sending a message to another machine.
+enum Verdict {
+    /// What that machine answered, if it did.
+    Machine(Option<(String, String)>),
+    /// It isn't connected, and the person's anchor was asked to keep the message: what the receipt says, as is.
+    Anchor((String, String)),
+    /// It isn't connected.
+    Waits,
+}
+
 /// `msgs` as the texts that go to an agent's CLI (`agent` is its name), in order, as many messages in each as fit in
 /// `max` bytes. A message too long to go alone is left out: its hooks or its inbox show it.
 fn handoffs(msgs: &[Message], agent: &str, max: usize) -> Vec<Handoff> {
@@ -461,6 +471,14 @@ impl Daemon {
                 } else {
                     Ulid::generate().to_string()
                 };
+                if send_key.is_some()
+                    && let Some(receipt) = g.store.retry_remote_send(&id)?
+                {
+                    *may_have_dispatched = true;
+                    res.ids.push(id);
+                    res.recipients.push(receipt);
+                    continue;
+                }
                 if let Some(old) = g.store.message(&id)? {
                     *may_have_dispatched = true;
                     res.ids.push(id);
@@ -565,7 +583,9 @@ impl Daemon {
                         self.deliver_offline(&mut g, r.as_ref(), vec![msg.clone()], wake)
                     }
                     Target::Remote { machine, .. } => {
-                        let takes = |f| remotes.get(&machine).is_some_and(|r| r.presence.has(f));
+                        // An offline machine whose mail the person's anchor keeps: every engine that says so takes both.
+                        let kept = self.learned_routes(&g, &remotes).iter().any(|r| r.machine == machine);
+                        let takes = |f| kept || remotes.get(&machine).is_some_and(|r| r.presence.has(f));
                         match for_machine(msg.clone(), takes(files::FEATURE), takes(files::IMAGES)) {
                             Ok(m) => {
                                 msg = m;
@@ -611,15 +631,31 @@ impl Daemon {
         self.arrived.notify_waiters();
 
         if let Some(net) = net {
-            let sends = remote_jobs.into_iter().filter(|j| j.3).map(|(i, machine, name, _, msg)| {
+            let sends = remote_jobs.into_iter().map(|(i, machine, name, online, msg)| {
                 let net = net.clone();
                 async move {
-                    let verdict = net.send_msg(&machine, &msg).await;
+                    let verdict = if online { net.send_msg(&machine, &msg).await } else { None };
+                    let anchored = if verdict.is_none() && !net.is_online(&machine) {
+                        net.send_anchor(machine, &name, &msg).await
+                    } else {
+                        None
+                    };
+                    let verdict = match anchored {
+                        Some(anchored) => Verdict::Anchor(anchored),
+                        None if online => Verdict::Machine(verdict),
+                        None => Verdict::Waits,
+                    };
                     (i, name, verdict)
                 }
             });
             for (i, name, verdict) in futures_join(sends).await {
-                answered(&mut res.recipients[i], &name, verdict);
+                match verdict {
+                    Verdict::Machine(verdict) => answered(&mut res.recipients[i], &name, verdict),
+                    // This machine's own words (see `Net::send_anchor`).
+                    Verdict::Anchor((state, note)) => (res.recipients[i].state, res.recipients[i].note) = (state, note),
+                    // Not connected, and no anchor took it: it waits here, as the receipt says already.
+                    Verdict::Waits => {}
+                }
             }
         }
         // After a teammate's machine answered: its answer replaces the note.
@@ -1166,7 +1202,7 @@ impl Daemon {
     ) -> Result<(String, String)> {
         let (sender, machine) = self
             .team_state()
-            .and_then(|t| t.member(&peer).map(|m| (m.person.clone(), m.machine.clone())))
+            .and_then(|t| t.member(&peer).filter(|m| m.active).map(|m| (m.person.clone(), m.machine.clone())))
             .ok_or_else(|| anyhow!("not a team member"))?;
         let mut msg = clean(msg)?;
         // Messages go between agent sessions (or, with notify, to a person's screen); an older Reason Network may still send
@@ -1401,8 +1437,12 @@ impl Daemon {
                 // By its current name: a rename while waiting frees the old one for another session.
                 let address = self.addr(&l.name);
                 // ZCode hooks only lease mail; an explicit inbox read must also recover leased messages immediately.
-                let messages =
+                let mut messages =
                     if agent.as_deref() == Some("zcode") { g.store.unread(&address)? } else { g.pending(&address)? };
+                if key == "cli:terminal" {
+                    messages.extend(g.pending(&self.addr(super::anchor::NOTICE_INBOX))?);
+                    messages.sort_by_key(|m| m.sent_at);
+                }
                 if !messages.is_empty() && !peek {
                     let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
                     let changed = g.store.mark_read(&ids, util::now_ms())?;
@@ -1641,7 +1681,7 @@ fn fits(body: &str) -> Result<()> {
 }
 
 /// Validates a message from a peer and strips its metadata down to safe characters.
-fn clean(m: Message) -> Result<Message> {
+pub(super) fn clean(m: Message) -> Result<Message> {
     let ok = |s: &str, extra: &str| {
         !s.is_empty() && s.len() <= 120 && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
     };

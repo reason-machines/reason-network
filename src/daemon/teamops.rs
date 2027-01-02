@@ -237,6 +237,9 @@ impl Daemon {
     }
 
     pub fn save_presence(&self, id: &EndpointId, rem: &Remote) {
+        if let Err(e) = self.learn_mailboxes(id, &rem.presence) {
+            log(&format!("remembering permanent mailboxes: {e:#}"));
+        }
         if let Ok(s) = serde_json::to_string(rem) {
             let mut g = self.inner.lock().unwrap();
             let _ = g.store.set(&format!("presence:{id}"), &s);
@@ -260,10 +263,20 @@ impl Daemon {
         messages
     }
 
-    /// `peer` answered for message `id`. True if that took it out of the outbox for that machine.
+    /// `peer` answered for message `id`. True if that took it out of the outbox for that machine, or settled one that
+    /// this person's anchor keeps for it: the machine has it, whatever the anchor says later.
     pub fn outbox_done(&self, peer: &EndpointId, id: &str, taken: bool, seen: bool, note: &str) -> bool {
-        let done =
-            self.inner.lock().unwrap().store.outbox_done(&peer.to_string(), id, taken, seen, note).unwrap_or(false);
+        let done = {
+            let store = &self.inner.lock().unwrap().store;
+            store.outbox_done(&peer.to_string(), id, taken, seen, note).and_then(|done| {
+                let anchored = !done && taken && store.anchor_direct_done(&peer.to_string(), id)?;
+                Ok(done || anchored)
+            })
+        }
+        .unwrap_or_else(|e| {
+            log(&format!("confirming sent mail: {e:#}"));
+            false
+        });
         if done {
             self.usage.stage(id, if taken { "accepted" } else { "rejected" });
         }
@@ -291,6 +304,11 @@ impl Daemon {
             let state = team.clone();
             let relay_changed = state.relay() != relay.as_deref();
             let gone = !after.contains(&me);
+            for id in before.difference(&after) {
+                if let Err(e) = self.remove_anchor_machine(&g, id) {
+                    log(&format!("removing anchor mail: {e:#}"));
+                }
+            }
             // Removed: what came with the news (a team link that replaced the one this machine knew, from a teammate
             // on an older build) is never written here, not even to the database's log.
             if !gone {
@@ -486,6 +504,7 @@ impl Daemon {
             machine: self.machine.clone(),
             machines: Vec::new(),
             features: vec![crate::files::FEATURE.into(), "usage-v1".into(), "workspace-v1".into()],
+            anchor: Vec::new(),
             messages: Vec::new(),
             udp: None,
         })
@@ -597,6 +616,13 @@ impl Daemon {
         // A machine that signed in before goes by that name, also when it asks for another without signing in.
         let person = state.member(&me).map_or(person, |m| m.person);
         log(&format!("joined team {} as {person}: let in by {who}", state.shown_name()));
+        // Only the private own-machine code establishes routing trust. A public team link and a Reason proof don't.
+        if code.is_some()
+            && let Err(e) = state.trust_inviter(&self.key)
+        {
+            // It is in the team all the same: `anchor <machine> --trust` can still choose one.
+            log(&format!("following the inviter's anchor choice: {e:#}"));
+        }
         let info = TeamInfo {
             id: state.id.clone(),
             name: state.whole_name(),
@@ -607,6 +633,7 @@ impl Daemon {
             machine: self.machine.clone(),
             machines: Vec::new(),
             features: vec![crate::files::FEATURE.into(), "usage-v1".into(), "workspace-v1".into()],
+            anchor: state.anchor_following(&me).into_iter().collect(),
             messages: Vec::new(),
             udp: None,
         };
@@ -807,6 +834,7 @@ impl Daemon {
             machine: self.machine.clone(),
             machines: self.machines(),
             features: vec![crate::files::FEATURE.into(), "usage-v1".into(), "workspace-v1".into()],
+            anchor: self.anchor_status(),
             messages: self.inner.lock().unwrap().store.counts(util::now_ms()).unwrap_or_default(),
             udp: self.net().map(|n| n.udp()),
         })
@@ -892,6 +920,11 @@ impl Daemon {
             // They knew the team link; make a new one.
             team.new_link(&self.key);
             let state = team.clone();
+            for (id, ..) in &hits {
+                if let Err(e) = self.remove_anchor_machine(&g, id) {
+                    log(&format!("removing anchor mail: {e:#}"));
+                }
+            }
             self.save_team(&g)?;
             (state, hits)
         };
@@ -925,6 +958,9 @@ impl Daemon {
             let mut g = self.inner.lock().unwrap();
             g.team = None;
             self.save_team(&g)?;
+            if let Err(e) = self.remove_anchor_machine(&g, &self.key.public()) {
+                log(&format!("removing anchor mail: {e:#}"));
+            }
             g.store.delete_prefix("presence:")?;
         }
         self.restart_soon();
@@ -958,7 +994,11 @@ impl Daemon {
         }
         let _one = self.net_lock.lock().await;
         self.stop_net_now().await;
-        let _ = self.inner.lock().unwrap().store.delete_prefix("presence:");
+        let g = self.inner.lock().unwrap();
+        if let Err(e) = self.remove_anchor_machine(&g, &self.key.public()) {
+            log(&format!("removing anchor mail: {e:#}"));
+        }
+        let _ = g.store.delete_prefix("presence:");
     }
 
     pub(super) async fn set_relay(self: &Arc<Self>, url: Option<String>) -> Result<String> {

@@ -354,8 +354,52 @@ Both daemons check that, and give the name the type's extension, so it opens as 
 stripped from one: a photo keeps its metadata. A machine that takes them lists `images` in `features`; one that doesn't
 is sent none, and the sender is told.
 
-Later (M4): an **anchor** is just a member daemon on an always-on box (VPS, Pi) with `role=anchor` that
-also holds mail for offline machines and keeps searchable team history. Same binary, no special server.
+An **anchor** is an opt-in member daemon on an always-on box (VPS, Pi), enabled locally with `anchor = true`.
+It announces `anchor` in `Presence.features`; upgraded engines also announce `anchor-mail` and their permanent
+`mailboxes`. The anchor remembers only direct, same-person mailbox announcements in SQLite and advertises those
+`anchor_routes` to that person's other computers. Fresh workspaces can discover the offline destinations without a
+registration step. Direct presence wins over a cached route. Missing or downgraded presence withdraws routes but does
+not cancel accepted custody; roster revocation still cancels it.
+
+An `anchors` map in team state holds choices signed under the `anchor` domain, keyed by the selecting machine.
+`reason-network anchor <machine>` signs a local selection; `--trust` delegates to another own computer's signed choice.
+Resolution starts only from the local key's record and follows active, same-person delegations; missing records,
+cycles, removal or a different person fail closed, without choosing an older record or a machine advertising itself.
+Private `invite --me` code enrollment signs the joiner's delegation to its authenticated inviter. A failure to sign it
+is logged and never fails the join. A standing delegation shows in `join`, `team` and `doctor` while there is no anchor yet. Public team links and
+Reason identity proofs do not establish anchor authority. Existing machines opt into a selection or trusted selector
+explicitly. Old engines ignore the map and cannot erase it by omitting it. Re-admitting the same key restores its
+existing delegation. `team` and `doctor` expose the selected endpoint and extra claims; anchor presence/routes are sent
+only to own computers.
+Route learning, advertisement and new custody require the destination's signed choice as well as the source's.
+Withdrawal hides cached routes immediately; previously accepted custody keeps its original expiry.
+
+Direct delivery is tried first. For an offline own machine, `Anchor` carries its endpoint and the complete original
+message. `Anchored` confirms only after a durable SQLite transaction. `Forward` retains the original source endpoint,
+checked against the active same-person roster, so replies and approvals still name the original computer. The recipient
+uses its normal validation, policy, file storage and ID deduplication before acknowledging. Final acknowledgments are
+matched to the destination computer; anchor acceptance is a separate, correlated acknowledgment. These frames count
+with messages among the unanswered ones a link takes (each is answered once, a query about unknown mail with `none`). New frames only go to
+engines advertising support; old engines and machines without an anchor use their existing path.
+
+The anchor keeps at most 1,000 pending envelopes, 64 MB of serialized payloads, and 10,000 receipts. Each sending machine
+has a quarter of each limit. Full storage refuses acceptance explicitly. A refused or unanswered payload keeps its
+retry guard, backing off from 30 seconds to ten minutes. File data sync is required; unsupported directory fsync does
+not refuse an otherwise saved attachment.
+
+The source atomically replaces its outbox payload with compact custodian/target metadata and an `anchored` receipt.
+`AnchorQuery`, gated by `anchor-receipts`, retrieves results through `Anchored`; results are correlated to the recorded
+custodian, source, target and ID, independently of later pin changes. Small queries have a fixed 30-second cadence.
+The anchor commits its terminal result with payload release and any local notice. Compact results/digests and their
+source receipts remain until seven days after the original seven-day payload expiry. This does not extend payload
+lifetime. Recipient storage changes the source receipt to `accepted`; mail held there for the person's approval to
+`held`, until that computer says itself what came of it; final refusal/revocation or expiry changes it
+to `rejected` or `expired`. Lost responses and failed source writes are retried after restart. Expiry and revocation
+also leave an owner notice on the anchor. Changing the selected anchor does not authorize the old one to impersonate
+a source: its undelivered custody waits until it is selected again or expires, with the original result route retained.
+This is trusted same-person custody over encrypted transport: the anchor can read the stored content. It is not an
+untrusted ciphertext store or searchable team history. Reason already keeps hosted inboxes centrally; handing mail from
+computer-bound sessions to Reason across a carrier change remains a separate follow-up.
 
 ## Local layer (M0)
 

@@ -271,6 +271,9 @@ pub fn team(t: &TeamInfo) -> String {
     let now = util::now_ms();
     let mut out = String::new();
     let _ = writeln!(out, "team {} · relay: {}", crate::team::shown_name(&t.name), relay(t.relay.as_deref()));
+    for line in &t.anchor {
+        let _ = writeln!(out, "  {line}");
+    }
     let pw = t.machines.iter().map(|m| person(m).chars().count()).max().unwrap_or(0);
     let mw = t.machines.iter().map(|m| m.machine.chars().count()).max().unwrap_or(0);
     for m in &t.machines {
@@ -582,6 +585,7 @@ mod tests {
             machine: "mbp".into(),
             machines: Vec::new(),
             features: Vec::new(),
+            anchor: Vec::new(),
             messages: Vec::new(),
             udp: None,
         };

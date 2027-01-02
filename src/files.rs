@@ -555,7 +555,31 @@ pub fn save(dir: &Path, files: &[Attachment]) -> Result<Vec<Attachment>> {
             }
         }
     }
+    // File data is synced by save_one. Directory metadata is best effort: some filesystems don't support fsync.
+    #[cfg(unix)]
+    sync_directories(dir, |path| std::fs::File::open(path).and_then(|file| file.sync_all()));
     Ok(saved)
+}
+
+#[cfg(unix)]
+fn sync_directories(dir: &Path, mut sync: impl FnMut(&Path) -> std::io::Result<()>) {
+    for path in [Some(dir), dir.parent(), dir.parent().and_then(Path::parent)].into_iter().flatten() {
+        let _ = sync(path);
+    }
+}
+
+/// Whether a file's data is on the disk, as far as its file system can say: one that has no such thing (a home on some
+/// network drives) keeps files as it always did.
+fn synced(res: std::io::Result<()>) -> std::io::Result<()> {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
+    #[cfg(unix)]
+    let other = |e: &std::io::Error| matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOTTY));
+    #[cfg(not(unix))]
+    let other = |_: &std::io::Error| false;
+    match res {
+        Err(e) if matches!(e.kind(), Unsupported | InvalidInput) || other(&e) => Ok(()),
+        res => res,
+    }
 }
 
 fn save_one(dir: &Path, f: &Attachment) -> std::io::Result<String> {
@@ -574,6 +598,7 @@ fn save_one(dir: &Path, f: &Attachment) -> std::io::Result<String> {
             Ok(mut file) => {
                 std::io::Write::write_all(&mut file, &bytes)?;
                 mark_downloaded(&dir.join(&name));
+                synced(file.sync_all())?;
                 return Ok(name);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n <= 100 => {
@@ -706,6 +731,29 @@ pub fn inline(body: &str, files: &[Attachment], recipient: &str, max: usize) -> 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_cannot_sync_keeps_files_and_one_that_fails_to_does_not() {
+        let failed = |code| synced(Err(std::io::Error::from_raw_os_error(code)));
+        for code in [libc::ENOTSUP, libc::EINVAL, libc::ENOTTY] {
+            assert!(failed(code).is_ok(), "{code}");
+        }
+        for code in [libc::EIO, libc::ENOSPC] {
+            assert!(failed(code).is_err(), "{code}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_directory_sync_does_not_refuse_already_saved_files() {
+        let mut tried = Vec::new();
+        sync_directories(Path::new("/inbox/message"), |path| {
+            tried.push(path.to_path_buf());
+            Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+        });
+        assert_eq!(tried, [Path::new("/inbox/message"), Path::new("/inbox"), Path::new("/")]);
+    }
 
     fn file(name: &str, content: &str) -> Attachment {
         Attachment { name: name.into(), content: content.into(), image: false, path: None }

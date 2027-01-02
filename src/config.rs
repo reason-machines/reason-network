@@ -47,6 +47,9 @@ pub struct Config {
     /// (read when the daemon starts). Off by default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub debug_log: bool,
+    /// Durably hold this person's mail for offline permanent mailboxes on their other machines.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub anchor: bool,
     pub inbound: Inbound,
     /// Folders whose sessions stay off the network, e.g. `"~/personal" = "off"` (`reason-network folder`), and folders
     /// in those that don't (`"on"`). The deepest entry that holds a session's folder decides.
@@ -113,6 +116,7 @@ impl Default for Config {
             port: None,
             relay_tls: RelayTls::default(),
             debug_log: false,
+            anchor: false,
             inbound: Inbound::default(),
             folders: BTreeMap::new(),
         }
@@ -210,6 +214,7 @@ impl Config {
         key!(port, None);
         key!(relay_tls, RelayTls::Embedded);
         key!(debug_log, false);
+        key!(anchor, false);
         if let Some(value) = table.get("folders") {
             if let Some(folders) = value.as_table() {
                 for (folder, value) in folders {
@@ -747,10 +752,15 @@ mod tests {
 
     #[test]
     fn a_setting_that_cannot_be_read_never_turns_sharing_on_or_updates_off() {
-        for key in ["lan", "share_paths", "share_unmanaged", "reason", "debug_log"] {
+        for key in ["lan", "share_paths", "share_unmanaged", "reason", "debug_log", "anchor"] {
             let cfg = Config::read_private(&format!("{key} = \"yes\"\n"));
             assert!(cfg.warning().is_some(), "{key}");
             assert!(!cfg.lan && !cfg.share_paths && !cfg.share_unmanaged && !cfg.reason && !cfg.debug_log, "{key}");
+            assert!(!cfg.anchor, "{key}");
+            // And one that can be read counts whatever is wrong with another: an anchor keeps taking mail.
+            if key != "anchor" {
+                assert!(Config::read_private(&format!("anchor = true\n{key} = \"yes\"\n")).anchor, "{key}");
+            }
         }
         assert!(Config::read_private("auto_update = \"no\"\n").auto_update);
     }

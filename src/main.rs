@@ -149,6 +149,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Select your trusted anchor by machine name (or `none` to disable handoffs)
+    Anchor {
+        machine: String,
+        /// Follow this trusted own computer's signed choice instead of selecting a custodian directly
+        #[arg(long)]
+        trust: bool,
+    },
     /// Show who is working on what, across the team
     Who {
         /// Only sessions matching this text
@@ -782,6 +789,9 @@ async fn cli(cmd: Cmd) -> Result<()> {
         Cmd::Team { json: true } => {
             println!("{}", shown(&serde_json::to_string_pretty(&team_json(&link, None, false).await?)?))
         }
+        Cmd::Anchor { machine, trust } => {
+            println!("{}", shown(&link.call::<String>(Request::SetAnchor { machine, trust }).await?));
+        }
         Cmd::Team { json: false } => {
             let t: TeamInfo = link.call(Request::Team).await?;
             print!("{}", shown(&render::team(&t)));
@@ -916,6 +926,9 @@ fn team_value(t: &TeamInfo, l: Option<&LinkInfo>, set_up_for: Option<Vec<&str>>)
         "team_id": t.id, "team_name": team::shown_name(&t.name),
         "person": t.person, "machine": t.machine, "endpoint": endpoint, "members": members,
     });
+    if !t.anchor.is_empty() {
+        out["anchor"] = serde_json::json!(t.anchor);
+    }
     if let Some(l) = l {
         out["link"] = serde_json::json!(l.url);
         out["invite_line"] = serde_json::json!(invite_line(&l.url));
@@ -1340,6 +1353,7 @@ Add-Type -TypeDefinition $env:RN_TEST_SOURCE -OutputAssembly $env:RN_TEST_BUILD 
             machine: "mbp".into(),
             machines: vec![me],
             features: vec![],
+            anchor: Vec::new(),
             messages: vec![],
             udp: None,
         };
@@ -1357,6 +1371,9 @@ Add-Type -TypeDefinition $env:RN_TEST_SOURCE -OutputAssembly $env:RN_TEST_BUILD 
             (Some(true), Some(true))
         );
         assert_eq!(v["set_up_for"], serde_json::json!(["Claude Code"]));
+        assert!(v.get("anchor").is_none(), "{v}");
+        t.anchor = vec!["anchor: follows studio's choice (none yet)".into()];
+        assert_eq!(team_value(&t, Some(&l), None).unwrap()["anchor"], serde_json::json!(t.anchor));
         // `team --json`, which agents run: the team without its link, and its name as it is shown.
         t.name = format!("vibes {}", "z".repeat(100));
         let v = team_value(&t, None, None).unwrap();
