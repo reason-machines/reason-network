@@ -25,7 +25,7 @@ import os,sys,json,time
 with open({str(agy_log)!r},"a") as f: print(json.dumps([sys.argv[1:],os.environ.get("ANTIGRAVITY_LS_ADDRESS"),os.environ.get("ANTIGRAVITY_CSRF_TOKEN")]),file=f)
 if os.path.exists({str(agy_hang)!r}):
     open({str(agy_pid)!r},"w").write(str(os.getpid())); time.sleep(60)
-if os.path.exists({str(agy_fail)!r}): sys.exit("no such conversation")
+if os.path.exists({str(agy_fail)!r}): sys.exit(f"no conversation {{sys.argv[3]}} with "+os.environ["ANTIGRAVITY_CSRF_TOKEN"])
 ''')
         agy.chmod(0o700)
         def cli(*args,payload=None):
@@ -230,6 +230,8 @@ def idle_cli(env,cli,call,hooks,sessions,receipt,wait,log,fail,hang,pid,app):
     fail.touch();ids=woken('Nobody answers')
     wait(lambda:any(s['address']==me and s['tier']=='turn' for s in sessions()))
     fail.unlink();assert receipt(ids)[0]['stage']=='queued'
+    logged=(pathlib.Path(env['REASON_NETWORK_HOME'])/'daemon.log').read_text()
+    assert "agentapi didn't wake" in logged and sid not in logged and 'token-1' not in logged, 'the log names no conversation or token'
     shown=prompt()
     assert 'Nobody answers' in shown and ask in shown,shown
     assert wake(**shell(sid)).returncode==0

@@ -58,15 +58,17 @@ pub async fn send(
     id: &str,
     text: &str,
 ) -> Result<Result<(), String>, tokio::time::error::Elapsed> {
-    let out = util::no_window(tokio::process::Command::from(agentapi))
+    let status = util::no_window(tokio::process::Command::from(agentapi))
         .args(["send-message", id, text])
         .stdin(Stdio::null())
+        // What it prints can name the conversation, which stays out of the log.
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(Duration::from_secs(30), out).await?;
-    Ok(match out {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err(util::one_line(&String::from_utf8_lossy(&[o.stderr, o.stdout].concat()), 300)),
+        .status();
+    Ok(match tokio::time::timeout(Duration::from_secs(30), status).await? {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(status.to_string()),
         Err(e) => Err(e.to_string()),
     })
 }
