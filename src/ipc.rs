@@ -3,6 +3,8 @@
 use crate::paths;
 use anyhow::{Context, Result};
 use std::io;
+#[cfg(windows)]
+use std::path::Path;
 
 #[cfg(unix)]
 pub use tokio::net::UnixStream as Stream;
@@ -62,10 +64,10 @@ impl Listener {
         Ok(Listener(listener))
     }
 
-    /// The first instance of the pipe, so nobody else holds its name.
     #[cfg(windows)]
     pub fn bind() -> Result<Self> {
-        Ok(Listener(pipe(true).with_context(|| format!("creating {}", paths::socket().display()))?))
+        let name = paths::socket();
+        Ok(Listener(first(&name).with_context(|| format!("creating {}", name.display()))?))
     }
 
     #[cfg(unix)]
@@ -78,7 +80,7 @@ impl Listener {
     pub async fn accept(&mut self) -> io::Result<Accepted> {
         loop {
             let connected = self.0.connect().await;
-            let this = std::mem::replace(&mut self.0, pipe(false)?);
+            let this = std::mem::replace(&mut self.0, pipe(&paths::socket(), false)?);
             // One that left before we got to it is dropped.
             if connected.is_ok() {
                 return Ok(this);
@@ -87,7 +89,44 @@ impl Listener {
     }
 }
 
+/// The first instance of the pipe, so nobody else holds its name. A daemon that exits lets go of its lock some
+/// milliseconds before its pipe, so the one taking over can find the name still held: it tries again for a moment, then
+/// gives up, as the name is some other program's.
 #[cfg(windows)]
-fn pipe(first: bool) -> io::Result<Accepted> {
-    tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(first).create(paths::socket())
+fn first(name: &Path) -> io::Result<Accepted> {
+    let denied = Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32);
+    let mut tries = 0;
+    loop {
+        match pipe(name, true) {
+            Err(e) if e.raw_os_error() == denied && tries < 100 => tries += 1,
+            r => return r,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(windows)]
+fn pipe(name: &Path, first: bool) -> io::Result<Accepted> {
+    tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(first).create(name)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_daemon_taking_over_waits_for_the_pipe_of_the_one_that_exits() {
+        let name = std::path::PathBuf::from(format!(r"\\.\pipe\reason-network-test-{}", std::process::id()));
+        let old = pipe(&name, true).unwrap();
+        let client = tokio::net::windows::named_pipe::ClientOptions::new().open(&name).unwrap();
+        assert!(pipe(&name, true).is_err(), "the name is held");
+        let next = tokio::task::spawn_blocking(move || first(&name));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!next.is_finished(), "it gave up while the old daemon was exiting");
+        // A client that is still connected doesn't hold the name.
+        drop(old);
+        tokio::time::timeout(Duration::from_secs(5), next).await.unwrap().unwrap().unwrap();
+        drop(client);
+    }
 }

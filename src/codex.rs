@@ -49,7 +49,8 @@ pub fn turn(path: &Path) -> Option<Turn> {
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
+    // Written only once a read is done, so it is whole also after a read that panicked.
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     // Rollouts only grow: a shorter one was rewritten, and is read again.

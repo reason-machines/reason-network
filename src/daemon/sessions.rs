@@ -57,6 +57,18 @@ impl Daemon {
         }
     }
 
+    /// Whether the session `key` in `cwd` stays off the network. The person's own terminal goes by no folder (`/`) in one
+    /// that is off, and that isn't held to `/` being off: only a config file that can't be read stops it.
+    pub(super) fn off(&self, key: &str, cwd: &str) -> bool {
+        if key == TERMINAL && cwd == "/" { self.cfg.all_folders_off } else { self.cfg.off_in(cwd) }
+    }
+
+    /// Whether a session gone for now stays off the network. The terminal, wherever it was last used, can still get an
+    /// answer: it goes by no folder when it is back.
+    pub(super) fn off_remembered(&self, r: &Remembered) -> bool {
+        self.off(&r.key, if r.key == TERMINAL { "/" } else { &r.cwd })
+    }
+
     /// Registers (or refreshes) a session. Returns its mail that is waiting, for the caller to deliver.
     pub(super) fn register(self: &Arc<Self>, conn: Option<u64>, reg: SessionReg, git: GitInfo) -> Result<Registered> {
         let (registered, pending) = self.register_quiet(conn, reg, git)?;
@@ -86,7 +98,7 @@ impl Daemon {
         others: Elsewhere,
     ) -> Result<(Registered, (String, Vec<Message>))> {
         // Every session comes in here: one in a folder that is off never does.
-        if self.cfg.off_in(&reg.cwd) {
+        if self.off(&reg.key, &reg.cwd) {
             bail!(OFF_HERE);
         }
         let now = util::now_ms();
@@ -205,6 +217,8 @@ impl Daemon {
             if !self.forgetting() && !key.starts_with("proc:") {
                 g.seen_since_start.insert(key.clone());
             }
+            // The one its hooks last named, until the next one does.
+            let codex_home = g.store.codex_home(&key)?;
             g.live.insert(
                 key.clone(),
                 Live {
@@ -216,7 +230,10 @@ impl Daemon {
                     doing: None,
                     since: now,
                     status: None,
-                    last_hook: None,
+                    // Without a connection, only its hooks (or Reason) vouch for it, and one just did. Set here and not
+                    // once the caller has the lock again: anything that prunes in between would drop the session, and
+                    // lose that first hook.
+                    last_hook: conn.is_none().then_some(now),
                     busy_turns: Vec::new(),
                     push_failed: false,
                     transcript: None,
@@ -225,7 +242,7 @@ impl Daemon {
                     attached,
                     mcp_push,
                     mailbox: key == TERMINAL,
-                    codex_home: None,
+                    codex_home,
                     introduced: false,
                     told_renamed: former.as_ref().is_some_and(|(_, told)| *told),
                     former: former.map(|(f, _)| f),
@@ -493,6 +510,11 @@ impl Daemon {
 
     /// A hook fired in an agent: keep its session alive, track busy/idle, hand back mail to inject.
     pub(super) async fn hook(self: &Arc<Self>, h: HookCall) -> Result<HookReply> {
+        let limit = if h.agent == "zcode" { crate::hook::zcode::output_limit() } else { 0 };
+        self.hook_with_limit(h, limit).await
+    }
+
+    async fn hook_with_limit(self: &Arc<Self>, h: HookCall, limit: usize) -> Result<HookReply> {
         let HookCall {
             agent,
             event,
@@ -514,7 +536,7 @@ impl Daemon {
         let now = util::now_ms();
         let mut native_dirs: Vec<String> = cwd.iter().chain(&dirs).cloned().collect();
         // In a folder that is off, by any folder the agent names: never a session here, only noted as off.
-        if cwd.iter().chain(&dirs).any(|d| self.cfg.off_in(d)) {
+        if cwd.iter().chain(&dirs).any(|d| self.off(&key, d)) {
             let mut g = self.inner.lock().unwrap();
             if agent == "antigravity" {
                 g.store.remember_native_app(&key, None, &[])?;
@@ -612,6 +634,10 @@ impl Daemon {
                 let d = crate::team::without_tickets(d.trim());
                 l.doing = Some(d.chars().take(200).collect::<String>()).filter(|d| !d.is_empty());
             }
+            // Nor does it vouch for a session nothing else has told of (opencode renaming an old one).
+            if !known && l.status.is_none() {
+                l.last_hook = None;
+            }
             return Ok(HookReply::default());
         }
         l.through_reason = through_reason;
@@ -648,9 +674,29 @@ impl Daemon {
         } else {
             Vec::new()
         };
-        // Not marked read here: the hook confirms with `Delivered` once it has printed them. Until then they are in
-        // flight, so a hook asking at the same moment (opencode 2.x can run two plugin instances) doesn't get them too.
-        let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
+        let (ids, mut text) = if agent == "zcode" {
+            // FYI mail never goes out here, so one that is too long holds nothing back.
+            let waking = g.store.unread(&address)?.into_iter().filter(|m| m.wake).collect();
+            let prefix: HashSet<String> =
+                crate::hook::zcode::before_oversized(waking, limit).into_iter().map(|m| m.id).collect();
+            let mut eligible = Vec::new();
+            for message in msgs {
+                if prefix.contains(&message.id) && g.store.zcode_hook_available(&message.id)? {
+                    eligible.push(message);
+                }
+            }
+            let (ids, text) = crate::hook::zcode::batch(eligible, limit);
+            g.store.lease_zcode_hook(&ids)?;
+            (ids, text)
+        } else {
+            let ids = msgs.iter().map(|m| m.id.clone()).collect();
+            let text = (!msgs.is_empty()).then(|| render::for_agent(&msgs, Some(&agent_kind), false));
+            (ids, text)
+        };
+        // Not marked read here: the hook confirms with `Delivered` once it has printed them (ZCode has no such
+        // confirmation: at most one automatic retry, and unread mail stays available through the explicit inbox).
+        // Until then they are in flight, so a hook asking at the same moment (opencode 2.x can run two plugin
+        // instances) doesn't get them too.
         for id in &ids {
             g.in_flight.insert(id.clone(), Instant::now());
         }
@@ -658,7 +704,6 @@ impl Daemon {
         if !ids.is_empty() {
             self.reached(g, &key);
         }
-        let mut text = (!msgs.is_empty()).then(|| render::for_agent(&msgs, Some(&agent_kind), false));
         // Its title named it since it was told who it is: say the new name once, as it starts a turn (a stop's or a
         // tool's output may not reach the model, or would keep it going).
         if matches!(event, "start" | "prompt")
@@ -709,8 +754,15 @@ impl Daemon {
                 crate::codex::turn(rollout).is_some_and(|t| !t.running && t.since >= *from)
             };
             busy.into_iter().filter(|(_, turns)| turns.iter().all(ended)).collect::<Vec<_>>()
-        })
-        .await?;
+        });
+        // A panic while reading one leaves these sessions busy until the next look, not everyone without a directory.
+        let ended = match ended.await {
+            Ok(ended) => ended,
+            Err(e) => {
+                log(&format!("reading Codex rollouts: {e}"));
+                return Ok(());
+            }
+        };
         let now = util::now_ms();
         let mut g = self.inner.lock().unwrap();
         for (key, turns) in ended {
@@ -796,8 +848,10 @@ impl Daemon {
     /// A session that the MCP server on `conn` found without registering it (`Attach`, Antigravity's conversation, one
     /// of its agent's process): unlisted or listed from now on as that server says, like one it registers.
     pub(super) fn mark_found(&self, conn: u64, key: Option<&str>) -> Result<()> {
-        let mut g = self.inner.lock().unwrap();
-        let g = &mut *g;
+        self.mark_in(&mut self.inner.lock().unwrap(), conn, key)
+    }
+
+    fn mark_in(&self, g: &mut Inner, conn: u64, key: Option<&str>) -> Result<()> {
         // Gone already (as in `register`): its flag went with it.
         if conn <= g.next_conn && !g.conns.contains_key(&conn) {
             return Ok(());
@@ -815,10 +869,10 @@ impl Daemon {
     }
 
     /// As [`Self::mark_found`], for what `Attach` found: its agent's only busy session, as the client named none, so it
-    /// may be another server's. One of another agent process than a `mcp --no-register` server serves stays listed, and
-    /// one a connected `mcp --no-register` server holds (its own, or its agent's process's) stays unlisted.
+    /// may be another server's. One of another agent process than a `mcp --no-register` server serves stays as it was,
+    /// and one a connected `mcp --no-register` server holds (its own, or its agent's process's) stays unlisted.
     pub(super) fn mark_attached(&self, conn: u64, key: Option<&str>) -> Result<()> {
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
         let held = |l: &Live| {
             l.conn.is_some_and(|c| g.unlisted_conns.contains_key(&c))
                 || l.reg.pid.is_some_and(|p| g.unlisted_conns.values().any(|served| *served == Some(p)))
@@ -827,8 +881,7 @@ impl Daemon {
             Some(served) => served.zip(l.reg.pid).is_some_and(|(ours, its)| ours != its),
             None => held(l),
         });
-        drop(g);
-        if others { Ok(()) } else { self.mark_found(conn, key) }
+        if others { Ok(()) } else { self.mark_in(&mut g, conn, key) }
     }
 
     pub(super) fn drop_conn(&self, conn: u64) {
@@ -1053,6 +1106,68 @@ mod tests {
 
     const DAY: i64 = 24 * 3_600_000;
 
+    #[tokio::test]
+    async fn zcode_mail_is_injected_at_most_twice_and_remains_recoverable() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let call = || HookCall { agent: "zcode".into(), ..gemini("bounded", "tool") };
+        let address = d.hook_with_limit(call(), 4096).await.unwrap().address.unwrap();
+        let name = address.split_once('/').unwrap().1;
+        mail(&d, "bounded-mail", name);
+        assert_eq!(d.hook_with_limit(call(), 4096).await.unwrap().ids, ["bounded-mail"]);
+        assert!(d.hook_with_limit(call(), 4096).await.unwrap().ids.is_empty());
+        for attempt in 1..5 {
+            d.inner
+                .lock()
+                .unwrap()
+                .in_flight
+                .insert("bounded-mail".into(), Instant::now() - std::time::Duration::from_secs(91));
+            let injected = d.hook_with_limit(call(), 4096).await.unwrap();
+            assert_eq!(injected.ids.len(), usize::from(attempt == 1));
+            assert_eq!(d.inner.lock().unwrap().store.unread_count(&address).unwrap(), 1);
+        }
+        assert_eq!(d.inbox("zcode:bounded".into(), 0, false).await.unwrap().messages.len(), 1);
+        assert!(d.hook_with_limit(call(), 4096).await.unwrap().text.is_none());
+    }
+
+    #[tokio::test]
+    async fn oversized_zcode_mail_holds_later_messages_for_the_explicit_inbox() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let call = || HookCall { agent: "zcode".into(), ..gemini("large", "tool") };
+        let address = d.hook_with_limit(call(), 256).await.unwrap().address.unwrap();
+        let mut large = Message {
+            id: "large".into(),
+            from: "sven/web-codex".into(),
+            to: address.clone(),
+            body: "large body ".repeat(1000),
+            from_agent: None,
+            from_repo: None,
+            via: None,
+            reply_to: None,
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: vec![],
+        };
+        let mut fyi = Message { id: "fyi".into(), wake: false, ..large.clone() };
+        d.inner.lock().unwrap().store.insert(&mut fyi, false).unwrap();
+        d.inner.lock().unwrap().store.insert(&mut large, false).unwrap();
+        mail(&d, "later", address.split_once('/').unwrap().1);
+        // The full body exceeds the configured cap, which still fits the recovery notice.
+        for n in 0..4 {
+            d.inner.lock().unwrap().in_flight.clear();
+            let r = d.hook_with_limit(call(), 256).await.unwrap();
+            if n < 2 {
+                assert_eq!(r.ids, ["large"]);
+                assert!(r.text.unwrap().contains("check_inbox"));
+            } else {
+                assert!(r.ids.is_empty());
+            }
+        }
+        let inbox = d.inbox("zcode:large".into(), 0, false).await.unwrap();
+        assert_eq!(inbox.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["fyi", "large", "later"]);
+    }
+
     fn claude(id: &str) -> SessionReg {
         SessionReg {
             key: format!("claude-code:{id}"),
@@ -1142,6 +1257,72 @@ mod tests {
             files: Vec::new(),
         };
         d.inner.lock().unwrap().store.insert(&mut m, false).unwrap();
+    }
+
+    /// A hook registers its session, and takes the lock again to note what the hook said. Whatever prunes in between (a
+    /// `who`, a send) must leave the session there.
+    #[test]
+    fn a_session_its_first_hook_just_registered_is_not_pruned_before_the_hook_is_noted() {
+        let d = super::super::test_daemon(Default::default());
+        d.register_quiet(None, named("codex:a", "codex", None), GitInfo::default()).unwrap();
+        d.register_quiet(Some(1), named("codex:b", "codex", None), GitInfo::default()).unwrap();
+        let mut g = d.inner.lock().unwrap();
+        d.prune(&mut g);
+        assert!(g.live.contains_key("codex:a"));
+        // One that has a connection is vouched for by that, not by a hook it never ran.
+        assert!(g.live["codex:b"].last_hook.is_none());
+        // A hook-only session still goes once its hooks have been quiet too long.
+        g.live.get_mut("codex:a").unwrap().last_hook = Some(util::now_ms() - HOOK_TTL_MS - 1);
+        d.prune(&mut g);
+        assert!(!g.live.contains_key("codex:a"));
+    }
+
+    /// What a session is doing says nothing of whether it runs: alone, it keeps no session listed.
+    #[tokio::test]
+    async fn a_session_only_a_doing_report_tells_of_does_not_stay_listed() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let hook = |event: &str| HookCall {
+            through_reason: Some(false),
+            agent: "opencode".into(),
+            event: event.into(),
+            session_id: "old".into(),
+            cwd: Some("/work/api".into()),
+            pid: None,
+            mail: false,
+            transcript: None,
+            doing: Some("a new title".into()),
+            name: None,
+            dirs: Vec::new(),
+            keep: false,
+            codex_home: None,
+            no_transcript: false,
+        };
+        let listed = || {
+            let mut g = d.inner.lock().unwrap();
+            d.prune(&mut g);
+            g.live.contains_key("opencode:old")
+        };
+        d.hook(hook("doing")).await.unwrap();
+        assert!(!listed());
+        // One its hooks told of stays, whatever it reports.
+        d.hook(hook("prompt")).await.unwrap();
+        d.hook(hook("doing")).await.unwrap();
+        assert!(listed());
+    }
+
+    /// Mail can reach a resumed Codex thread before its first hook is noted: it goes to the thread's own `CODEX_HOME`.
+    #[test]
+    fn a_codex_thread_that_is_back_has_the_codex_home_it_had() {
+        let d = super::super::test_daemon(Default::default());
+        let reg = || named("codex:a", "codex", None);
+        d.register_quiet(None, reg(), GitInfo::default()).unwrap();
+        {
+            let mut g = d.inner.lock().unwrap();
+            g.store.remember_codex_home("codex:a", Some("/work/.codex-b")).unwrap();
+            g.live.clear();
+        }
+        d.register_quiet(None, reg(), GitInfo::default()).unwrap();
+        assert_eq!(d.inner.lock().unwrap().live["codex:a"].codex_home.as_deref(), Some("/work/.codex-b"));
     }
 
     #[test]
@@ -1881,6 +2062,37 @@ mod tests {
         assert!(!g.live.contains_key("claude-code:a"), "its process is gone, but the session stays live");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_waits_until_the_replies_under_way_are_written() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(d.clone().serve(server));
+        let (rd, mut wr) = client.into_split();
+        // A request that can't be answered yet: an invite waits for the network's lock.
+        let busy = d.net_lock.lock().await;
+        let line = serde_json::to_string(&Frame { id: 1, body: Request::Invite { me: false, hours: 1 } }).unwrap();
+        wr.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        while Arc::strong_count(&d.replies) == 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let out = tokio::spawn({
+            let d = d.clone();
+            async move { d.replies_out(Duration::from_secs(30)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!out.is_finished(), "a restart now would cut the reply off");
+        drop(busy);
+        let reply = BufReader::new(rd).lines().next_line().await.unwrap().unwrap();
+        assert!(reply.contains("\"id\":1"), "{reply}");
+        out.await.unwrap();
+
+        // A reply that never comes doesn't hold a restart up for good.
+        let _stuck = d.replies.clone();
+        d.replies_out(Duration::from_millis(50)).await;
+    }
+
     #[tokio::test]
     async fn geminis_mcp_server_goes_by_the_session_its_hooks_registered() {
         // Gemini gives its MCP servers no session id, only its hooks: its MCP server asks for the session the hooks of
@@ -2129,15 +2341,17 @@ mod tests {
         let told = d.told.lock().unwrap().clone();
         // Kept for Bob's machine, and sent again on each new link to it: nothing says one arrived.
         let kept: Vec<String> = d
-            .answers_for(&bob.public())
+            .answers_for(&bob.public(), 2)
             .into_iter()
             .map(|w| match w {
                 crate::net::Wire::Ack { id, state, .. } => format!("{id} {state}"),
                 _ => panic!("not an ack"),
             })
             .collect();
-        assert_eq!(kept, [format!("{} released", keep.id), format!("{} turned_down", drop.id)]);
-        assert_eq!(d.answers_for(&bob.public()).len(), 2);
+        // The newest first, and those when not all may go.
+        assert_eq!(kept, [format!("{} turned_down", drop.id), format!("{} released", keep.id)]);
+        let newest = d.answers_for(&bob.public(), 1);
+        assert!(matches!(&newest[..], [crate::net::Wire::Ack { id, .. }] if *id == drop.id));
         let bob = bob.public().to_string();
         assert_eq!(told, [(bob.clone(), keep.id, "released".to_string()), (bob, drop.id, "turned_down".to_string())]);
     }
@@ -2187,6 +2401,19 @@ mod tests {
         d.acked(&bob.public(), &taken.id, "held", "", None, true);
         d.acked(&carol.public(), &kept, "held", "", None, true);
         assert_eq!([stage(&d, &taken.id), stage(&d, &kept)], ["accepted", "accepted"]);
+        // The second answer, with the first lost or still to come, counts as both: the message leaves the outbox.
+        for (answer, came_of_it) in [("released", "accepted"), ("turned_down", "rejected")] {
+            let m =
+                Message { from: d.addr("api"), to: "bob/web".into(), sent_at: util::now_ms(), ..from_bob(&d, "api") };
+            d.inner.lock().unwrap().store.record_sent("codex:1", &m, "bob/web", "queued").unwrap();
+            d.inner.lock().unwrap().store.outbox_add(&bob.public().to_string(), &m, Some("codex:1")).unwrap();
+            d.acked(&carol.public(), &m.id, answer, "", None, false);
+            assert_eq!((stage(&d, &m.id), d.outbox_for(&bob.public()).len()), ("queued".into(), 1));
+            d.acked(&bob.public(), &m.id, answer, "", None, false);
+            assert_eq!((stage(&d, &m.id), d.outbox_for(&bob.public()).len()), (came_of_it.into(), 0));
+            d.acked(&bob.public(), &m.id, "held", "", None, false);
+            assert_eq!(stage(&d, &m.id), came_of_it);
+        }
     }
 
     /// Alex's daemon, with Bob's machine in the team and mail from teammates held when `hold`.
@@ -2827,6 +3054,40 @@ mod tests {
         let g = d.inner.lock().unwrap();
         assert_eq!(g.live.keys().collect::<Vec<_>>(), ["codex:2"]);
         assert!(g.store.session_by_key("codex:1").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn with_every_folder_off_the_persons_terminal_still_works_and_a_session_with_no_folder_is_off() {
+        let folders = [("/".to_string(), "off".to_string()), ("/work/api".to_string(), "on".to_string())];
+        let d = Arc::new(super::super::test_daemon(crate::config::Config {
+            folders: folders.into(),
+            ..Default::default()
+        }));
+        let call = |agent: &str, id: &str, cwd: Option<&str>| HookCall {
+            through_reason: Some(false),
+            agent: agent.into(),
+            event: "start".into(),
+            session_id: id.into(),
+            cwd: cwd.map(str::to_string),
+            pid: None,
+            mail: false,
+            transcript: None,
+            doing: None,
+            name: (agent == "cli").then(|| id.to_string()),
+            dirs: Vec::new(),
+            keep: agent == "cli",
+            codex_home: None,
+            no_transcript: false,
+        };
+        assert!(d.hook(call("cli", "terminal", Some("/"))).await.unwrap().address.is_some());
+        assert!(d.hook(call("codex", "on", Some("/work/api/src"))).await.unwrap().address.is_some());
+        // Not known where, at `/` itself, or a mailbox that isn't the terminal's.
+        for off in [call("codex", "a", None), call("codex", "b", Some("/")), call("cli", "reviews", Some("/"))] {
+            assert_eq!(d.hook(off).await.unwrap_err().to_string(), OFF_HERE);
+        }
+        let mut live: Vec<String> = d.inner.lock().unwrap().live.keys().cloned().collect();
+        live.sort();
+        assert_eq!(live, ["cli:terminal", "codex:on"]);
     }
 
     #[test]

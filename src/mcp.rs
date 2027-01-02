@@ -250,7 +250,13 @@ impl ReasonNetworkMcp {
             Err(e) => return Ok(failure(e)),
         };
         let notify = a.notify.unwrap_or(false);
-        let files = match agent_files(&a.files.unwrap_or_default()) {
+        let paths = a.files.unwrap_or_default();
+        let files = match if self.agent(&ctx.peer, Some(&ctx.meta)) == "zcode" {
+            let cwd = agent::zcode_context(&ctx.meta).map_or_else(agent::cwd, |(_, cwd)| cwd);
+            agent_files_in(&paths, &cwd)
+        } else {
+            agent_files(&paths)
+        } {
             Ok(f) => f,
             Err(e) => return Ok(failure(e)),
         };
@@ -353,7 +359,8 @@ impl ServerHandler for ReasonNetworkMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let mut tools = self.tool_router.list_all();
-        if self.pushed(self.agent(&ctx.peer, None)) {
+        // The first request that names a client which skips the handshake: kept for the registration at start-up.
+        if self.pushed(self.agent(&ctx.peer, Some(&ctx.meta))) {
             tools.retain(|t| t.name != "check_inbox");
         }
         Ok(ListToolsResult::with_all_items(tools))
@@ -419,6 +426,23 @@ impl ReasonNetworkMcp {
             };
             return found.ok_or_else(|| anyhow::anyhow!("Antigravity conversation is not identified. Pass the session_id from this conversation's Reason Network hook; if absent, reload the configured hooks and start a new invocation."));
         }
+        if agent == "zcode" {
+            // Never guess between two conversations sharing a workspace or inherit another agent's session id.
+            let context = ["com.zcode/request-context", "workspace_path", "session_id"];
+            let (id, cwd) = match agent::zcode_context(&ctx.meta) {
+                Some((id, cwd)) => (Some(id), cwd),
+                None if context.iter().any(|k| ctx.meta.contains_key(*k)) => {
+                    anyhow::bail!("ZCode MCP call has incomplete session_id/workspace_path metadata")
+                }
+                // Older clients send no metadata: they keep their process's mailbox, never another chat's.
+                None => (None, agent::cwd()),
+            };
+            let cfg = crate::config::Config::load();
+            if cfg.off_in(&cwd) {
+                anyhow::bail!(cfg.off_message(&cwd));
+            }
+            return self.register_session(agent, id, cwd).await;
+        }
         self.session(agent, agent::meta_session_id(&ctx.meta)).await
     }
 
@@ -450,6 +474,10 @@ impl ReasonNetworkMcp {
             // Waited for once per gap: a next conversation that never starts doesn't slow every later call.
             self.hooks_linked.store(id.is_some(), Ordering::Relaxed);
         }
+        self.register_session(agent, id, cwd).await
+    }
+
+    async fn register_session(&self, agent: &'static str, id: Option<String>, cwd: String) -> Result<String> {
         let key = match &id {
             Some(id) => conversation_key(agent, id),
             None => format!("proc:{}", std::process::id()),
@@ -462,7 +490,7 @@ impl ReasonNetworkMcp {
         let reg = SessionReg {
             key: key.clone(),
             agent: agent.to_string(),
-            cwd: agent::cwd(),
+            cwd,
             agent_session_id: id,
             // Claude Code's own process, as its registry names it: the daemon's scan of the registry matches it. None
             // when that isn't known: any other process (a parent's) would get this session ended as that one moves on.
@@ -498,7 +526,7 @@ impl ReasonNetworkMcp {
         notice: Option<&RequestContext<RoleServer>>,
     ) -> CallToolResult {
         let join = match self.link.call::<TeamInfo>(Request::Team).await {
-            Err(e) if e.to_string().contains("not in a team") => Some(join_hint()),
+            Err(e) if e.to_string().contains("not in a team") => Some(join_hint(&e.to_string())),
             _ => None,
         };
         match res {
@@ -615,14 +643,18 @@ fn failure(e: anyhow::Error) -> CallToolResult {
 }
 
 /// Getting this machine into a team: the Reason CLI does it, or a team link with this binary's own path.
-fn join_hint() -> String {
+/// `why`: the daemon's error, which says so if the machine was in a team and was removed.
+fn join_hint(why: &str) -> String {
+    let removed = why.contains(crate::daemon::REMOVED);
     if crate::managed() {
-        return "This machine isn't on a Reason Network yet: ask your user to run `reason network`.".into();
+        let why = if removed { "was removed from its Reason Network" } else { "isn't on a Reason Network yet" };
+        return format!("This machine {why}: ask your user to run `reason network`.");
     }
+    let why = if removed { "was removed from its team" } else { "isn't in a team yet" };
     let exe = crate::setup::exe()
         .map_or_else(|_| crate::AGENT_NAME.into(), |p| crate::setup::shell_cmd(&p, "").trim_end().to_string());
     format!(
-        "This machine isn't in a team yet. Ask your user for the team link and the name teammates should see, then run \
+        "This machine {why}. Ask your user for the team link and the name teammates should see, then run \
          `{exe} join '<link>' --as <name>`; to start a team instead, `{exe} init <team> --as <name>`."
     )
 }
@@ -634,6 +666,13 @@ fn claude_dir_of(agent: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_removed_machines_agents_hear_why_it_has_no_team() {
+        let why = format!("not in a team any more: join. {}the team \"acme\".", crate::daemon::REMOVED);
+        assert!(super::join_hint(&why).starts_with("This machine was removed from its"), "{}", super::join_hint(&why));
+        assert!(super::join_hint("not in a team yet").starts_with("This machine isn't "));
+    }
+
     #[test]
     fn the_instructions_ask_for_an_approval() {
         let rules = super::SKILL.split_whitespace().collect::<Vec<_>>().join(" ");

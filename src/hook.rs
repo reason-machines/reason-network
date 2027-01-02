@@ -9,7 +9,13 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod zcode;
+
 pub async fn run(agent_name: &str, event: &str, session: Option<String>, state: Option<String>, doing: Option<String>) {
+    if agent_name == "zcode" {
+        zcode::run(event).await;
+        return;
+    }
     let cfg = crate::config::Config::load();
     let input = if session.is_none() { read_stdin(Duration::from_secs(3)) } else { String::new() };
     let link = Link::new(None);
@@ -202,7 +208,8 @@ fn format_for(agent: &str, event: &str, ev: &str, text: &str) -> String {
         ("cmd", "stop") => block(),
         ("codex", "prompt") => specific("UserPromptSubmit"),
         ("codex", "tool") => specific("PostToolUse"),
-        ("grok", "tool") => specific("PostToolUse"),
+        ("grok" | "zcode", "tool") => specific("PostToolUse"),
+        ("zcode", "start") => specific("SessionStart"),
         ("gemini", "start") => specific("SessionStart"),
         ("gemini", "prompt") => specific("BeforeAgent"),
         ("gemini", "tool") => specific("AfterTool"),

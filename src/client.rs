@@ -100,8 +100,8 @@ pub struct Link {
     /// `mcp --no-register`: says so to each daemon it connects to, before it registers anything, with the agent
     /// process it serves once that is known (see [`Request::Unlisted`]). `None` for every other client.
     unlisted: Option<Mutex<Option<u32>>>,
-    /// The last call made with [`Link::keep`]: made again first on each new connection, so a restarted daemon knows
-    /// whoever this client speaks for before anything else is asked.
+    /// The last call made with [`Link::keep`]: made again on each new connection, after `Unlisted` and the sessions
+    /// registered again, so a restarted daemon knows whoever this client speaks for before anything else is asked.
     kept: Mutex<Option<Request>>,
 }
 
@@ -160,7 +160,15 @@ impl Link {
         Ok(serde_json::from_value(v)?)
     }
 
-    /// A call that is made again on every new connection (the latest one kept), before any other call there.
+    /// A bounded local query for interactive views; timed-out requests leave no pending reply behind.
+    #[cfg(windows)]
+    pub async fn call_within<T: DeserializeOwned>(self: &Arc<Self>, req: Request, limit: Duration) -> Result<T> {
+        let conn = tokio::time::timeout(limit, self.connect()).await.context("daemon connection timed out")??;
+        let value = self.raw_within(&conn, &req, limit).await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// A call that is made again on every new connection (the latest one kept), before any new call there.
     pub async fn keep<T: DeserializeOwned>(self: &Arc<Self>, req: Request) -> Result<T> {
         let r = self.call(req.clone()).await?;
         *self.kept.lock().unwrap() = Some(req);
@@ -428,7 +436,7 @@ pub fn start_daemon(service: bool) -> Result<std::process::Child> {
 /// Nor any other handle we inherited: Windows PowerShell capturing our output hands us its own standard handles
 /// as well. Also out of the starter's job when the job allows it: an SSH session's job ends everything at logout.
 #[cfg(windows)]
-fn detach(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+pub fn detach(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     use std::os::windows::{io::AsRawHandle, process::CommandExt};
     use windows_sys::Win32::{Foundation::*, System::Threading::*};
     let ours = [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()];

@@ -2735,7 +2735,7 @@ dependencies = [
 
 [[package]]
 name = "reason-network"
-version = "0.12.19"
+version = "0.12.21"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3866,9 +3866,9 @@ dependencies = [
 
 [[package]]
 name = "tray-icon"
-version = "0.28.0"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c4ea5f492c12baa44222dfec8412992f5f5ddec759282c5d270e52ab0211ebd"
+checksum = "c6f6f00d909e03460178f4cefdaf7e92bd1ce0d4dff2316c525631ee673da5ed"
 dependencies = [
  "crossbeam-channel",
  "muda",

@@ -4,7 +4,7 @@ use crate::{
     proto::{SessionReg, Tier},
     util,
 };
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::{sync::Arc, time::Instant};
 
 impl Daemon {
@@ -51,6 +51,10 @@ impl Daemon {
         }
         let mut g = self.inner.lock().unwrap();
         self.prune(&mut g);
+        // It hung up while this was under way (see `register_quiet`): mail would go to a sidecar that is gone.
+        if conn <= g.next_conn && !g.conns.contains_key(&conn) {
+            bail!("the sidecar's connection has closed");
+        }
         g.antigravity_conn = Some(conn);
         let keys: Vec<String> = g
             .live
@@ -82,5 +86,22 @@ impl Daemon {
             self.presence_changed();
         }
         Ok(keys.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    #[test]
+    fn a_sidecar_that_hung_up_while_it_attached_is_not_attached() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        // Connection 1 has come and gone.
+        d.inner.lock().unwrap().next_conn = 1;
+        assert!(d.attach_antigravity(1).is_err());
+        assert_eq!(d.inner.lock().unwrap().antigravity_conn, None);
+        // One that is there is.
+        d.attach_antigravity(2).unwrap();
+        assert_eq!(d.inner.lock().unwrap().antigravity_conn, Some(2));
     }
 }

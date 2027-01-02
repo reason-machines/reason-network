@@ -86,19 +86,8 @@ pub fn directory(d: &Directory, agent: bool, fold: bool, paint: Paint) -> String
     );
     let _ = writeln!(out, "{team} {}", paint.on(DIM, &format!("· you are {} on {}", d.person, d.machine)));
 
-    let cells: Vec<[String; 4]> = d
-        .sessions
-        .iter()
-        .map(|s| {
-            let age = s.since.map(|t| util::ago(t, now));
-            let status = match (s.status.as_str(), age) {
-                ("live", Some(a)) => format!("up {a}"),
-                (st, Some(a)) => format!("{st} {a}"),
-                (st, None) => st.to_string(),
-            };
-            [s.name.clone(), s.agent.clone(), status, place(s)]
-        })
-        .collect();
+    let cells: Vec<[String; 4]> =
+        d.sessions.iter().map(|s| [s.name.clone(), s.agent.clone(), status(s, now), place(s)]).collect();
     let mut width = [0; 4];
     let listed = |i: usize| !folded[i] && (!agent || d.sessions[i].tier != Tier::None);
     for (_, row) in cells.iter().enumerate().filter(|(i, _)| listed(*i)) {
@@ -219,6 +208,7 @@ impl Layout {
         let tier = match s.tier {
             Tier::None => paint.on(DIM, "not on Reason Network"),
             Tier::Push => paint.on(GREEN, "push"),
+            Tier::Turn if s.agent == "zcode" => paint.on(CYAN, "after tool (no idle wake)"),
             Tier::Turn => paint.on(CYAN, "turn"),
             t => paint.on(DIM, t.as_str()),
         };
@@ -499,6 +489,15 @@ fn spells_reason(word: &[char]) -> bool {
     false
 }
 
+/// What it is doing and for how long: `busy 2m`, `idle 3h`, `up 5m` (running, activity unknown).
+pub fn status(s: &SessionInfo, now: i64) -> String {
+    match (s.status.as_str(), s.since.map(|t| util::ago(t, now))) {
+        ("live", Some(a)) => format!("up {a}"),
+        (st, Some(a)) => format!("{st} {a}"),
+        (st, None) => st.to_string(),
+    }
+}
+
 /// Where a session works: `repo@branch`, else its directory, shortened to the last two components.
 fn place(s: &SessionInfo) -> String {
     match (&s.repo, &s.branch) {
@@ -605,6 +604,16 @@ mod tests {
         // `port = 0` reaches the daemon as no port: random, not a missed fixed one.
         let zero: crate::config::Config = toml::from_str("port = 0\n").unwrap();
         assert_eq!(u(53211, zero.port(), false), "UDP port 53211 (random)");
+    }
+
+    #[test]
+    fn zcode_hooks_are_described_as_after_tool_delivery() {
+        let mut d = bobs("team", "bob", "repo", "branch", "work");
+        d.sessions[0].agent = "zcode".into();
+        d.sessions[0].tier = Tier::Turn;
+        let text = directory_for_agent(&d, false);
+        assert!(text.contains("after tool (no idle wake)"));
+        assert!(!text.contains("turn ends"));
     }
 
     /// A directory of one teammate's session, with these fields as its machine and presence gave them.

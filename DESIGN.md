@@ -113,7 +113,7 @@ isn't kept, and it doesn't push later sessions to `-2`, `-3`.
   terminal named `terminal` while none was takes the next free name the next time it is used, once one is.
 - Names are kept per machine: the same conversation turning up on another machine is a new session there, and mail
   queued for it stays where it was.
-- A session whose agent gives it no id (`proc:<pid>`, one per MCP process: DeepSeek Harness, ZCode, and MCP clients
+- A session whose agent gives it no id (`proc:<pid>`, one per MCP process: DeepSeek Harness, and MCP clients
   such as Claude Desktop, Zed or Amp) can't come back, so its name isn't kept: a new session in the same place with the
   same agent takes the stale name and its unread mail, so "tell the api agent X" survives restarts (idea from
   agentbus).
@@ -215,7 +215,9 @@ the machine that made them and are single use. Entries stamped more than a day a
 machine can no longer connect, but it is not made cryptographically powerless: this is for friends.
 
 **Gate.** Incoming connections on the team protocol are dropped unless the peer is an active member. A machine
-that was removed while away is first sent the state that says so; strangers learn nothing.
+that was removed while away is first sent the state that says so; strangers learn nothing. A machine that learns it was
+removed tells its person once: a notification, on macOS a small window (notifications there show only once allowed).
+`team` and its agents' tools say it until it is in a team again.
 
 **Invites.** The main way in is the **team link**: `https://<site>/join/#<ticket>`, where the ticket packs the
 team id, the team link's secret, the inviting machine's relay and LAN address hints, and the keys of the inviting
@@ -227,7 +229,9 @@ sign in with Reason, and their computer joins with a sign-in proof (see below). 
 (`reason-network invite --code`, ~41 bits) derive a temporary iroh key the inviting machine listens on, for joining
 without signing in. A code can't show the joiner which team answers it (whoever listens on
 the code's key knows the code, so could make up a team), so a sign-in never joins with one: only with a link, which
-names the team. Links are `rn1-…` (older builds wrote `tincan1…`, with the same payload; both are read). After `init`
+names the team. An invite made with `--me` lets in only another of that person's own machines: any other name is refused,
+with whose invite it is, which `join` without `--as` then takes as the name (the guided join asks first).
+Links are `rn1-…` (older builds wrote `tincan1…`, with the same payload; both are read). After `init`
 and `join` the CLI prints the invite line, `Join the Reason Network: <team link>`, and `link` (or `invite`) shows it
 again. Agents never get it from `list_team`, `who` or `team --json`: a reusable way in has no place in an agent's
 context, which ends up in its provider's logs; `list_team` tells them their user runs `reason-network invite`.
@@ -267,8 +271,10 @@ machine on ALPN `tincan/1`, length-prefixed JSON frames. The receiver persists, 
 `stored | delivered | held | refused`; later receipts (`delivered`, `read`) flow back. A held message gets a second
 ack once its person settles it (`released`, `turned_down`), so its sender's `message_status` moves from `held` to
 `accepted` or `rejected`; an engine from before that finds it out of its outbox, and ignores it. The second ack goes
-at once and again on each new link to the sender's machine, for as long as a receipt is kept (a week): nothing says it
-arrived, and a repeat changes nothing. Only the machine a message went to sets `held`, as it takes the message out of
+at once and again on each new link to the sender's machine (the newest 256), for as long as a receipt is kept (a week):
+nothing says it arrived, and a repeat changes nothing. If more than that went unheard, the older ones aren't sent
+again, and their receipts stay at `held`. One that finds the message still in the outbox counts as the first ack too,
+and takes it out of there. Only the machine a message went to sets `held`, as it takes the message out of
 the outbox; only a machine of the person it went to moves it on, and only from `held`. The sender keeps an
 outbox and retries when the target machine comes back. A message's text is at most 64 KB; the receiver holds a
 teammate's message to that as well (and its files to theirs, below): one past it is refused, not retried, and none of it
@@ -317,7 +323,8 @@ also holds mail for offline machines and keeps searchable team history. Same bin
 session connection also receives pushed `deliver` events for its sessions.
 
 **Session registration**, by priority:
-1. Per-call `_meta`: Codex `sessionId` (the root thread, same id its hooks see), opencode V2 `ai.opencode/sessionID`.
+1. Per-call `_meta`: Codex `sessionId` (the root thread, same id its hooks see), opencode V2 `ai.opencode/sessionID`,
+   ZCode `com.zcode/request-context` (with the workspace; an older ZCode sends none and gets the fallback).
 2. Env: `REASON_NETWORK_SESSION` (set by our pi extension), else the agent's own: `CLAUDE_CODE_SESSION_ID` (Claude),
    `CODEX_THREAD_ID` (Codex), `OPENCODE_SESSION_ID` (opencode), `COPILOT_AGENT_SESSION_ID` (Copilot),
    `GROK_SESSION_ID` (Grok).
@@ -341,9 +348,10 @@ The key is `<agent>:<id>`, and it is what a name is kept for (above). Where each
 | Command Code | session id | hooks' `session_id` (its user-scoped MCP server takes the session its process's hooks registered) |
 | Copilot CLI | session id | `COPILOT_AGENT_SESSION_ID`, hooks' `sessionId` |
 | Grok CLI | session id | `GROK_SESSION_ID`, hooks' `session_id` |
+| ZCode | session id | `_meta["com.zcode/request-context"]`, hooks' `session_id` |
 | Reason | session id | `reason session list` |
 | `listen --as <name>`, `terminal` | the name | `cli:<name>` |
-| DeepSeek Harness, ZCode, other MCP clients | none | `proc:<pid>` (`REASON_NETWORK_SESSION`, when set, gives one) |
+| DeepSeek Harness, other MCP clients | none | `proc:<pid>` (`REASON_NETWORK_SESSION`, when set, gives one) |
 
 `mcp --no-register` (`REASON_NETWORK_NO_REGISTER`) changes none of this: the session gets the key, name and mailbox it
 would have, and is marked unlisted. The server says so on its connection before it registers anything (`Unlisted`,
@@ -351,12 +359,12 @@ which an older daemon refuses), with its agent's process once it knows it. A ses
 finds, and one that process's hooks or Claude Code's registry make known while it is connected, carries the mark, kept
 with the remembered session, so it holds when its hooks bring it back, until a server without the flag registers or
 finds it. A client that names no session gets its agent's only busy one, which may be another server's: a server with
-the flag then leaves another agent process's session listed, and one without it leaves unlisted what a connected
-`--no-register` server holds. An unlisted session is left out of `who` (live or offline), of group sends, and of the
-sessions presence carries; presence names it among `known` and `kept`, as it does an offline session, so teammates'
-replies still resolve and the person's other machines don't give its name away. Sending, replies, `check_inbox`,
-`ask_user`, folders that are
-off and the repository on its messages are as for any session.
+the flag then leaves another agent process's session as it was, and one without it leaves unlisted what a connected
+`--no-register` server holds (checked and marked in one step, so one that registers it meanwhile isn't overruled).
+An unlisted session is left out of `who` (live or offline), of group sends, and of the sessions presence carries;
+presence names it among `known` and `kept`, as it does an offline session, so teammates' replies still resolve and the
+person's other machines don't give its name away. Sending, replies, `check_inbox`, `ask_user`, folders that are off and
+the repository on its messages are as for any session.
 
 A conversation keeps its name across a resume as long as its agent keeps the id (Claude Code does unless told to fork
 the session; `/clear` starts a new one).
@@ -417,7 +425,7 @@ The hard part. Each session advertises a **delivery tier** so senders know when 
 | opencode | push | Plugin (one file for 1.x and 2.x): `client.session.promptAsync` (1.x), `ctx.session.prompt` (2.x, where busy/idle come from `session.execution.*` events). |
 | pi | push | Extension (`~/.pi/agent/extensions/reason-network.ts`): registers the MCP server per session (`deferred`, with `REASON_NETWORK_SESSION`), `sendUserMessage` (`deliverAs: "steer"` mid-run, a new turn when idle), busy/idle from `agent_start`/`agent_settled`, the session name as `doing`. |
 | Hermes | pull by default; optional push | Native profile plugin over `reason-network bridge`. Explicit wake uses Hermes's permission-checked input queue and captured conversation route. Requires the companion, unreleased Hermes session APIs; see [setup and delivery](integrations/hermes/README.md). Queue acceptance acknowledges delivery, without claiming model completion; rejection leaves mail unread. |
-| Reason | push | Its agent runs in Reason's cloud: the daemon lists live sessions (`reason session list --json`, when `reason = true`) and sends with `reason session send`. Replies go through the CLI: `reason-network send <to> --from <its address>`. |
+| Reason | push | Its agent runs in Reason's cloud: the daemon lists live sessions (when `reason = true`; the CLI's relay, which it keeps running, prints them, and `reason session list --json` where it doesn't) and sends with `reason session send`. Replies go through the CLI: `reason-network send <to> --from <its address>`. |
 | Amp | push | Plugin: `thread.appendUserMessage(…, {steer:true})`. |
 | Cursor | turn | `postToolUse` `additional_context`; `stop` `followup_message`. Idle: background `reason-network wait`. |
 | Gemini CLI | turn | `BeforeAgent` / `AfterTool` `additionalContext`; `AfterAgent` deny continues with mail. Idle waits for the next prompt. |
@@ -425,6 +433,7 @@ The hard part. Each session advertises a **delivery tier** so senders know when 
 | Command Code | turn | `SessionStart` context; `PostToolUse` `additionalContext`; `Stop` `decision:block`. The MCP server follows the session registered by its hooks. |
 | Copilot CLI | turn | `postToolUse` `additionalContext`; `agentStop` block; `notification` hook. |
 | Grok CLI | turn | `PostToolUse` `additionalContext`; `Stop` (`end_turn`) block. SessionStart and prompt-submit output are dropped; subagents' hooks are ignored. |
+| ZCode | turn, after tools only | `PostToolUse` `additionalContext`; setup installs no Stop hook. Nothing says ZCode took a hook's output, so a hook leaves mail unread: it offers each message twice at most, and `check_inbox` or a reply to it marks it read. The hook carries `--network-home` or `--v2`, which an engine from before these hooks rejects rather than take the mail. |
 | DeepSeek Harness | pull | MCP only: `setup` adds our server to `$DSH_HOME/cordis.patch.yml`, which dsh applies to every profile. |
 | any MCP client | pull | Tools + unread notice on every tool result + `check_inbox(wait_secs)` long-poll. |
 | App connected through Reason | pull | The Reason CLI's relay registers it with hooks marked `through_reason` and holds `check_inbox` waits on it, which only hand the mail to Reason's inbox for the app: it sees it at its next `check_inbox` there (or when its wake webhook starts it). Senders of wake mail get `queued` saying so, never `delivered`, whatever waits are open. The person's own Reason sessions are not these: their mail is sent into them with `reason session send`. |
@@ -548,7 +557,8 @@ not approve. Nothing changes how an agent works when it isn't messaging.
   another, each send's note says how many there were and asks for several points in one message; they are all delivered,
   as some work needs that many. The 101st is refused by the sender's own machine, with a note that says to stop if it is
   a loop and to wait a few minutes if not. Each direction has its own count, and a person's terminal
-  (`<person>/terminal`) isn't counted. An engine up to 0.12.18 still refuses the 13th message to its sessions.
+  (`<person>/terminal`) and a person's signed answer in a pop-up, sent from the session that was asked, aren't counted.
+  An engine up to 0.12.18 still refuses the 13th message to its sessions.
 - Rate limit: a machine takes 60 messages a minute from one teammate's machine; more are deferred, not dropped.
 - Group guard: an agent's `*`, `person/*` or `repo:` message is refused before it goes anywhere, so it picks one
   session. Only a sender that is `<person>/terminal` may use them: the CLI without `--from` when someone sits at the
@@ -588,8 +598,8 @@ Or paste the invite line into any agent.
   Copilot (hooks), opencode (plugin); `setup [--remove]`, launchd/systemd service, `doctor`. Amp: MCP only, by hand.
 - **M3, ship** (done): GitHub Actions builds for macOS, Linux and Windows; `install.sh` / `install.ps1` (install and
   join in one line, or hand over to the Reason CLI), with the release. Standalone installs update themselves, from
-  the checksums in the release's signed manifest (`src/release.rs`) once a build has the release key; the Reason CLI
-  pins its own. Later: Homebrew.
+  the checksums in the release's signed manifest (`src/release.rs`; builds up to 0.12.20 don't have the release key and
+  can't check one); the Reason CLI pins its own. Later: Homebrew.
 - **M4, team features**: file-overlap warnings ("bob/api-codex is also editing src/auth.rs", from
   `PostToolUse` edit paths), anchor mailbox and history, hold/approve notifications, web dashboard.
 
@@ -622,22 +632,25 @@ Or paste the invite line into any agent.
 | `share_paths` | `false` | show teammates full working directories |
 | `share_unmanaged` | `false` | show teammates Claude Code sessions that don't have Reason Network loaded |
 | `tray` | `true` | macOS: show the menu bar icon while the background service runs |
+| `popups` | `false` | pop up every message between this computer's sessions and teammates, both ways (but not this person's answers in a pop-up), not only those sent with `notify`, and without its limit of one a minute; on macOS in a floating window that closes after 30 seconds (an hour for a `notify` to this person; longer while they write a reply), up to 5 at a time and notifications beyond that. One for this person or a session of theirs has a reply box: the reply goes to the sender as an ordinary message that says it is no approval, and to the session the message was for; both are told what the window didn't show of the message (its end, its files). A new window opens beside one being written in, not behind it, and leaves the mouse alone for its first half second: opening under the pointer, it could take the keyboard (read when the daemon starts) |
 | `lan` | `true` | find teammates on the local network (mDNS) |
 | `auto_update` | `true` | install new releases when they come out (checked every few hours). A folder set by `REASON_NETWORK_HOME` (or `TINCAN_HOME`) needs a `config.toml` or team membership |
 | `reason` | `false` | list your live Reason sessions (set by `reason-network setup`) |
 | `relay_tls` | `embedded` | `"system"` verifies relay and other non-peer TLS (e.g. pkarr publishing) against the operating system's certificate store instead of the compiled-in roots; for a TLS-inspecting proxy (read when the daemon starts) |
 | `debug_log` | `false` | write the networking library's events to `debug.log`, on this computer only (read when the daemon starts) |
 | `inbound` | accept | see above |
-| `folders` | none | folders whose sessions are never shared, e.g. `"~/personal" = "off"` (`reason-network folder <path> off`, `on` undoes it) |
+| `folders` | none | folders whose sessions are never shared, e.g. `"~/personal" = "off"` (`reason-network folder <path> off`, `on` undoes it); `"on"` puts back one inside a folder that is off, so `"/" = "off"` and `"~/work" = "on"` share only `~/work` |
 
 A session in a folder that is off (by its own folder or any other its agent names, links followed) never registers:
 its tools say its user turned Reason Network off for the folder, its hooks print nothing, and its agent sends no files
-from there. The person's own terminal isn't held to it (an agent's shell is). Agents that share one MCP process across
+from there. The person's own terminal isn't held to it (an agent's shell is). With `/` off, a
+session whose folder isn't known is off too. Releases up to 0.12.18 ignore `on`: there the folder stays off. Agents that share one MCP process across
 sessions (Cursor, opencode, Codex's app-server) don't tell it which folder a call comes from: the session's hooks mark
 it off by its id, and while one of them is mid-turn (until its turn ends, at most 10 minutes after its last prompt or
 tool call), every call of that agent that names no session, from folders that are on too, is refused with "try again
 in a few minutes", never handed another session's identity. Known limit: a session of such an agent whose hooks don't
-run (Codex before `/hooks` trusts them) is judged by the MCP process's folder.
+run (Codex before `/hooks` trusts them) is judged by the MCP process's folder; and one whose MCP process works in a
+folder that is off (`/`, the home folder) has no tools, though the session's own folder is on.
 
 ## Troubleshooting
 
