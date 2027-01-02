@@ -378,9 +378,14 @@ def full_anchor_keeps_the_sender_copy(machines):
                    SELECT 'capacity-'||n,'test','test','test',NULL,? FROM numbers""", (expires,))
     anchor.cli("team")
     wait_for(lambda: any(row["online"] and row["machine"] == "vps" for row in json.loads(sender.cli("who", "--json"))["machines"]), "full anchor is connected")
-    output = sender.cli("send", "alex/inbox@laptop", "full anchor must retain the sender copy")
-    assert "full" in output.lower(), output
-    assert sender.rows("SELECT id FROM outbox WHERE json_extract(msg,'$.body') = 'full anchor must retain the sender copy'")
+
+    def refused():
+        output = sender.cli("send", "alex/inbox@laptop", "full anchor must retain the sender copy")
+        return "full" in output.lower() and re.search(r"message id (\S+)", output).group(1)
+
+    # Just connected, it may not have said yet what it keeps mail for: until then the receipt names no anchor.
+    message_id = wait_for(refused, "the sender's receipt gives the full anchor's reason")
+    assert sender.rows("SELECT id FROM outbox WHERE id = ?", (message_id,))
     assert not anchor.pending()
     print("PASS: a full anchor explicitly refuses acceptance while sender retains custody", flush=True)
     anchor.stop()

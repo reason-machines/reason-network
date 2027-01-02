@@ -359,9 +359,10 @@ impl Daemon {
             }
         }
         let remotes = net.remotes();
-        let own = self.own_machines();
         let now = util::now_ms();
         let pending = self.inner.lock().unwrap().store.anchor_pending_meta()?;
+        // After the mail: a machine whose mail was taken just before is in it then.
+        let own = self.own_machines();
         for held in pending {
             let source: EndpointId = held.source.parse()?;
             let target: EndpointId = held.target.parse()?;
