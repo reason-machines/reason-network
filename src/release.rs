@@ -1,7 +1,7 @@
 //! What a release says it contains, signed: the update checks it before it installs anything.
 //!
-//! Every release carries `reason-network-manifest.jws`, a compact JWS (RS256, `typ` `reason-network-release`) whose
-//! claims name the release and the SHA-256 of each of its archives:
+//! Every release from 0.12.20 on carries `reason-network-manifest.jws`, a compact JWS (RS256, `typ`
+//! `reason-network-release`) whose claims name the release and the SHA-256 of each of its archives:
 //!
 //! ```json
 //! {"version": "0.12.20", "tag": "v0.12.20", "assets": {"reason-network-<target>.tar.gz": "<sha256, hex>", …}}
@@ -15,8 +15,8 @@
 //! An update that finds a manifest it can check takes the archive checksums from it, not from the `.sha256` files next
 //! to the archives, and only from the release the manifest names. Whatever the manifest says that isn't right (another
 //! release's, an older version, a checksum that isn't one) refuses the update, and a signature that doesn't verify does
-//! too. What isn't checked yet, and installs as before: no manifest, or one signed with a key this build doesn't know
-//! (`KEYS` is empty until Reason has one). `REQUIRED` ends that.
+//! too. What isn't checked yet, and installs as before: no manifest, or one signed with a key this build doesn't know.
+//! `REQUIRED` ends that.
 
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
@@ -35,13 +35,18 @@ const MAX_ASSETS: usize = 64;
 /// The release keys: key id, then the RSA modulus `n` and exponent `e` in base64url (as in a JWK). Like Reason's proof
 /// keys these are never removed, and a new key is added next to the old.
 ///
-/// None yet: until the first release is signed with one, no build can tell a signed manifest from a forged one, and
-/// updates go on as they did. In tests `trusted` adds a key of their own.
-const KEYS: &[(&str, &str, &str)] = &[];
+/// `release-1` is a KMS key that only the release job on `main` can sign with, made on 2026-12-27.
+/// `the_release_key_is_pinned` pins it to a hash of its modulus. In tests `trusted` adds a key of their own.
+const KEYS: &[(&str, &str, &str)] = &[(
+    "release-1",
+    "s-kgJ68Jknzh8iZGjUgvgsZzPa8FGW5E8VZe3DJo-lwNgtp35M3lW4SlSCeEiUlLSwG9q6F585KjNOVnHNt1ZR2ox9HlUpQGE29ZMMRzR6rrmYt4LEYEBKBsNKVmqcTQ3pQyY0SFyKA_4LkiOTu7hPw_yAPwj3FQdvpaNCuDG0SQWgJDDcaCyjp-WSAvTMrCuo_N6J4uFbTMoNyukONtMkjFqvwtyThYNIUsqPeJVmqMnpiJIvoXwhNlHEu0uuPhmT-g23h94MqF1tUHU69c0JJWrNg-mV4hMcx5PTfXd2C2_RRfAT9STA0pza4GT04dUuLGzYa2Sy76SS8aBIeFfa8zIkla_Q2fRpN_83HAnLMBRrxpYsdialx3CqRgpgPVAseMZw29S1J-teOrXXNKYGJFaILuXiUtpknLf5e78v9bdE4n66dqCAAOhU-fMaojybba_0zq6Hw5wSsTk8eIAPSwBfuRAiUpsBfTw1oKNMMXGGNFbKJs2_yh2j0UZTZV",
+    "AQAB",
+)];
 
 /// Whether an update needs a manifest this build can check: no manifest, or one signed with a key this build doesn't
-/// know, refuses it. Off while the first releases are signed: a build that doesn't have the key (every build before it
-/// was added) has to go on updating to one that does. Turned on once no build is left that can't check one.
+/// know, refuses it. It binds only the builds made with it on: older ones go on updating either way. Off until a build
+/// that has the key has updated to a signed release: with it on, a release whose manifest is missing or can't be
+/// checked leaves every install where it is.
 const REQUIRED: bool = false;
 
 /// What the manifest claims. Anything it says beyond these is ignored: the signature covers all of it.
@@ -247,6 +252,26 @@ mod tests {
         let other =
             sign_with(release_signer(), json!({"alg": "RS256", "kid": KID, "typ": "reason-network-proof"}), claims());
         assert!(refused(&other).contains("not a Reason Network release manifest"));
+    }
+
+    #[test]
+    fn the_release_key_is_pinned() {
+        // SHA-256 of the modulus, as KMS gave it for `alias/network-release-signing` on 2026-12-27: an accidental edit
+        // to `KEYS` fails here.
+        let pins = [("release-1", "52e6f8f4d16f8e557d020023dbf611343662abee4834232e800f0e9f72632784")];
+        assert_eq!(KEYS.len(), pins.len());
+        for ((kid, n, e), (pinned_kid, pinned)) in KEYS.iter().zip(pins) {
+            assert_eq!(*kid, pinned_kid);
+            let k = proof::key(n, e).expect("an RSA key of at least 2048 bits");
+            let hash = data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, &k.n).as_ref());
+            assert_eq!(hash, pinned, "{kid}");
+            assert_eq!(k.e, [1, 0, 1], "{kid}");
+            // The one an update checks with; and a manifest that only says it is signed with it is refused.
+            assert!(trusted().iter().any(|(t, _)| t == kid));
+            let forged = sign_with(forger(), json!({"alg": "RS256", "kid": kid, "typ": TYPE}), claims());
+            let err = check(Ok(&forged), trusted(), "0.12.20", "0.12.18", false).unwrap_err().to_string();
+            assert!(err.contains("signature doesn't verify"), "{err}");
+        }
     }
 
     #[test]
