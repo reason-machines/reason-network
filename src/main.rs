@@ -379,6 +379,9 @@ enum Cmd {
         #[arg(long, hide = true)]
         window: bool,
     },
+    /// Let messages wake this conversation of Antigravity's CLI while it is idle: run once in its shell (it returns at
+    /// once). Only that shell is told what this takes, and the daemon keeps it in memory
+    Wake,
     /// Run the App-managed Antigravity delivery sidecar
     #[command(hide = true)]
     AntigravitySidecar,
@@ -876,6 +879,10 @@ async fn cli(cmd: Cmd) -> Result<()> {
             if !stop_daemon().await {
                 println!("The daemon is not running.");
             }
+        }
+        Cmd::Wake => {
+            let address = antigravity::wake(&link).await?;
+            println!("Done: teammates' messages now wake {address} while it is idle. Nothing keeps running.");
         }
         Cmd::Daemon { .. }
         | Cmd::RefreshWiring { .. }

@@ -61,7 +61,7 @@ pub(super) fn apply(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report
         report.write_json(&sidecar, &data, dry)?;
         // Preserve an explicit decision to disable this sidecar.
         sidecars.entry(AGENT_NAME).or_insert_with(|| json!({"enabled": true}));
-        report.notes.push("Reload Antigravity's MCP configuration and start a new conversation. App idle delivery needs the Reason Network sidecar enabled; CLI conversations receive mail at their next invocation.".into());
+        report.notes.push("Reload Antigravity's MCP configuration and start a new conversation. App idle delivery needs the Reason Network sidecar enabled; CLI conversations that have had or sent a message are asked to run `reason-network wake` once, for mail to reach them while idle.".into());
     }
     report.write_json(&config, &value, dry)?;
     Ok(Some(report))
