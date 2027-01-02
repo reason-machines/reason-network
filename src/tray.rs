@@ -45,6 +45,10 @@ mod mac {
     enum Action {
         Copy(String),
         CopyLink,
+        /// The line that adds another computer of this person's, for Windows or not.
+        CopyAdd {
+            windows: bool,
+        },
     }
 
     pub fn run() -> Result<()> {
@@ -93,6 +97,9 @@ mod mac {
                     match ev.id.as_ref() {
                         "link" => {
                             let _ = act.send(Action::CopyLink);
+                        }
+                        "add:unix" | "add:windows" => {
+                            let _ = act.send(Action::CopyAdd { windows: ev.id.as_ref() == "add:windows" });
                         }
                         "hide" => hide(),
                         id => {
@@ -191,6 +198,13 @@ mod mac {
         items.push(Box::new(sep()));
         if v.team.is_some() {
             items.push(Box::new(MenuItem::with_id("link", "Copy team link", true, None)));
+            let add = Submenu::new("Add another computer of yours", true);
+            let _ = add.append(&MenuItem::with_id("add:unix", "Copy the line for macOS or Linux", true, None));
+            let _ = add.append(&MenuItem::with_id("add:windows", "Copy the line for Windows (PowerShell)", true, None));
+            let _ = add.append(&sep());
+            let _ = add.append(&info("Paste it in a terminal there, and say yes here if asked"));
+            let _ = add.append(&info("Works once, within 24 hours, while this Mac is online"));
+            items.push(Box::new(add));
         }
         items.push(Box::new(MenuItem::with_id("hide", "Hide menu bar icon", true, None)));
         let refs: Vec<&dyn IsMenuItem> = items.iter().map(|i| i.as_ref()).collect();
@@ -258,6 +272,15 @@ mod mac {
                         Ok(l) if wizard::copy(&l.url) => Update::Flash("team link copied"),
                         _ => Update::Flash("couldn't copy"),
                     },
+                    Action::CopyAdd { windows } => {
+                        match link.call::<InviteInfo>(Request::Invite { me: true, hours: 24 }).await {
+                            Ok(i) if wizard::copy(&crate::install_lines(&i.code)[usize::from(windows)]) => {
+                                Update::Flash("line copied")
+                            }
+                            Ok(_) => Update::Flash("couldn't copy"),
+                            Err(_) => Update::Flash("not connected"),
+                        }
+                    }
                 },
             };
             if tx.send(update).is_err() {

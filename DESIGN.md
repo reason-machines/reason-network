@@ -245,7 +245,8 @@ words, which whoever sees that lookup can search for them. A machine that update
 made before, which could be searched. A code can't show the joiner which team answers it (whoever answers knows the code, so could make up a team),
 so a sign-in never joins with one: only with a link, which names the team.
 An invite made with `--me` lets in only another of that person's own machines: any other name is refused,
-with whose invite it is, which `join` without `--as` then takes as the name (the guided join asks first).
+with whose invite it is, which `join` without `--as` then takes as the name (the guided join asks first). On macOS the
+menu bar icon makes one too ("Add another computer of yours") and copies the line that installs and joins with it.
 Links are `rn1-…` (older builds wrote `tincan1…`, with the same payload; both are read). After `init`
 and `join` the CLI prints the invite line, `Join the Reason Network: <team link>`, and `link` (or `invite`) shows it
 again. Agents never get it from `list_team`, `who` or `team --json`: a reusable way in has no place in an agent's
