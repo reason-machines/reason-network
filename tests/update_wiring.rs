@@ -271,3 +271,43 @@ fn an_update_adds_zcodes_hooks_unless_the_person_changed_them() {
         assert!(home.unchanged().is_empty(), "{changed}");
     }
 }
+
+/// ZCode's entry as builds from before its hooks wrote it: without a state folder, even when setup had one.
+#[test]
+fn an_update_adds_zcodes_hooks_only_from_the_engine_the_entry_belongs_to() {
+    let home = Home::new();
+    let path = home.0.join(".zcode/cli/config.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let entry =
+        json!({ "type": "stdio", "command": exe(), "args": ["mcp"], "env": { "REASON_NETWORK_AGENT": "zcode" } });
+    let before = json!({ "mcp": { "servers": { "reason-network": entry } } }).to_string();
+    fs::write(&path, &before).unwrap();
+    let refresh = |state: Option<&str>| {
+        let out = home.command(state).args(["refresh-wiring", "zcode"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    // An engine with a state folder of its own would move ZCode to that folder's team.
+    refresh(Some("other"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+    refresh(None);
+    let after = config(&path);
+    for event in ["SessionStart", "PostToolUse"] {
+        let args = &after["hooks"]["events"][event][0]["hooks"][0]["args"];
+        assert_eq!(args[3], "--v2", "{after}");
+    }
+    assert!(after["mcp"]["servers"]["reason-network"]["env"].get("REASON_NETWORK_HOME").is_none());
+
+    // The other way round: an entry with a folder, and no hooks yet, is only for the engine that runs with that folder.
+    let mut foldered: Value = serde_json::from_str(&before).unwrap();
+    foldered["mcp"]["servers"]["reason-network"]["env"]["REASON_NETWORK_HOME"] = json!(home.0.join("state"));
+    let foldered = foldered.to_string();
+    fs::write(&path, &foldered).unwrap();
+    for state in [None, Some("other")] {
+        refresh(state);
+        assert_eq!(fs::read_to_string(&path).unwrap(), foldered, "{state:?}");
+    }
+    refresh(Some("state"));
+    assert_eq!(config(&path)["hooks"]["events"]["PostToolUse"][0]["hooks"][0]["args"][3], "--network-home");
+}
