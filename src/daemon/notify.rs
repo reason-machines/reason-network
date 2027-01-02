@@ -561,6 +561,7 @@ mod reply_tests {
 
         // Its session has gone since.
         let gone = session(None, "codex:3", "/work/gone");
+        d.inner.lock().unwrap().live.get_mut("codex:3").unwrap().last_hook = None;
         d.reply(&message(&sender, &gone), 600, "no").await.unwrap();
         assert_eq!(unread(&sender)[2].from, "ann/terminal");
 
