@@ -1460,6 +1460,9 @@ fn tidy_presence(mut p: Presence) -> Presence {
         s.branch = s.branch.as_deref().map(|b| line(b, 100));
         // A machine on a build from before titles and tasks lost the team links in them.
         s.doing = s.doing.as_deref().map(|d| crate::team::without_tickets(&line(d, 200))).filter(|d| !d.is_empty());
+        // It becomes part of a link: an id's letters and digits, or nothing.
+        let id = |s: &String| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        s.reason_session = s.reason_session.take().filter(|s| !s.is_empty() && id(s));
     }
     p.sessions.retain(|s| !s.name.is_empty());
     p.known = p
@@ -1646,6 +1649,7 @@ mod tests {
             tier: crate::proto::Tier::Push,
             unread: 0,
             is_me: false,
+            reason_session: None,
         };
         let p = tidy_presence(Presence { sessions: vec![s], ..Default::default() });
         let d = crate::proto::Directory {
@@ -1681,6 +1685,7 @@ mod tests {
             tier: crate::proto::Tier::Push,
             unread: 0,
             is_me: false,
+            reason_session: None,
         };
         let p = tidy_presence(Presence { sessions: vec![s], ..Default::default() });
         assert_eq!(p.sessions[0].doing.as_deref(), Some("Join the Reason Network: (team link)"));

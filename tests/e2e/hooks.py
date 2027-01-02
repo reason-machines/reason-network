@@ -2,7 +2,7 @@
 
     cargo build && python3 tests/e2e/hooks.py
 """
-import base64, json, os, re, socket, sqlite3, subprocess, tempfile, threading, time
+import base64, json, os, re, shutil, socket, sqlite3, subprocess, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, "target", "debug", "reason-network")
@@ -244,7 +244,8 @@ run("stop")
 run("who")
 time.sleep(2)
 out = run("who")
-check("live Reason sessions are listed with their title, finished ones aren't",
+# This list also holds sessions others started, so the finished ones aren't taken from it (the relay's are: below).
+check("live Reason sessions are listed with their title, finished ones of the CLI's own list aren't",
       "fix-flaky-billing-reason" in out and "↳ Fix flaky billing test" in out and "Something finished" not in out, out)
 out = run("send", "fix-flaky-billing-reason", "reason: the billing test is flaky on main too")
 time.sleep(1)
@@ -263,6 +264,77 @@ while time.time() < deadline and open(reason_log).read().count("second try neede
     time.sleep(1)
 check("a Reason push that fails is retried at a later sync", first == 0 and open(reason_log).read().count("second try needed") == 1,
       f"first={first} log={open(reason_log).read()[-300:]}")
+
+# Installed by the Reason CLI, the engine keeps the CLI's relay running, which lists the sessions this person started:
+# one that wrote to someone here stays between its replies, idle, and the others go offline when they finish.
+managed_home = os.path.join(D, "managed")
+managed_bin = os.path.join(managed_home, ".reason", "bin", "reason-network")
+os.makedirs(os.path.dirname(managed_bin))
+shutil.copy(BIN, managed_bin)
+relay_reason, relay_log = os.path.join(D, "relay-reason.sh"), os.path.join(D, "relay-reason.log")
+finished = {"status": "exit", "finished_at": "2026-10-01T00:00:00Z"}
+working = {"status": "running", "finished_at": None, "is_archived": False}
+relay_list = os.path.join(D, "relay-list.json")
+def relay_lists(waiting_there):
+    with open(relay_list + ".new", "w") as f:
+        json.dump({"type": "sessions", "items": [
+            dict(working, session_id="m-1", title="Working now"),
+            dict(waiting_there, session_id="m-2", title="Waiting there", is_archived=False),
+            dict(finished, session_id="m-3", title="Never wrote", is_archived=False),
+        ]}, f)
+        f.write("\n")
+    os.replace(relay_list + ".new", relay_list)
+relay_lists(working)
+with open(relay_reason, "w") as f:
+    f.write(f"""#!/bin/sh
+if [ "$1 $2" = "network __relay" ]; then while cat {relay_list}; do sleep 1; done; exit 0; fi
+if [ "$1 $2" = "session send" ]; then printf '%s\\n' "$*" >> {relay_log}; exit 0; fi
+exit 1
+""")
+os.chmod(relay_reason, 0o755)
+managed_env = dict(HOME=managed_home, USERPROFILE=managed_home, PATH="/usr/bin:/bin", REASON_NETWORK_HOME=os.path.join(D, "managed-network"),
+                   REASON_NETWORK_MACHINE="managed", REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_REASON_BIN=relay_reason,
+                   REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+def managed(*args, **env):
+    r = subprocess.run([managed_bin, *args], env=dict(managed_env, **env), capture_output=True, text=True, timeout=30)
+    return (r.stdout + r.stderr).strip()
+def relay_sent():
+    return open(relay_log).read() if os.path.exists(relay_log) else ""
+managed("init", "managed", "--as", "mia", "--no-setup")
+managed("stop")
+managed_cfg = os.path.join(managed_env["REASON_NETWORK_HOME"], "config.toml")
+with open(managed_cfg) as f:
+    text = f.read()
+with open(managed_cfg, "w") as f:
+    f.write(text.replace("reason = false", "reason = true"))
+# As one of the person's own agents here, which are shown the finished ones too.
+own_agent = dict(REASON_NETWORK_AGENT="codex", REASON_NETWORK_SESSION="own")
+def managed_rows(**env):
+    try:
+        return {s["reason_session"]: s["status"] for s in json.loads(managed("who", "--json", **env))["sessions"] if s.get("reason_session")}
+    except (ValueError, KeyError):
+        return {}
+managed("who")
+time.sleep(3)
+rows = managed_rows()
+check("Reason sessions at work are listed, a finished one that never wrote to anyone isn't", rows == {"m-1": "busy", "m-2": "busy"}, rows)
+managed("listen", "--as", "terminal", "--wait", "1")
+out = managed("send", "mia/terminal", "--from", "mia/waiting-there-reason", "which branch?")
+relay_lists(finished)
+time.sleep(3)
+rows = managed_rows(**own_agent)
+check("one that wrote to someone stays when it finishes, idle", rows == {"m-1": "busy", "m-2": "idle"}, f"{rows} {out}")
+rows = managed_rows()
+check("…and only the person's own agents are shown it", rows == {"m-1": "busy"}, rows)
+out = managed("send", "*", "deploying at 5", "--from", "mia/terminal")
+time.sleep(2)
+sent = relay_sent()
+check("a group message reaches the working Reason session, and waits for the idle one instead of starting it",
+      "session send m-1 " in sent and "m-2" not in sent and "doesn't start a finished Reason session" in out, out + sent)
+out = managed("send", "waiting-there-reason", "go on, please")
+time.sleep(2)
+check("a message to the idle one alone starts it", "session send m-2 " in relay_sent() and "go on, please" in relay_sent(), out + relay_sent())
+managed("stop")
 
 # A Claude session that was open before Reason Network was set up: no restart needed. It's on the team at once, gets
 # messages through its own socket, and replies with the CLI.

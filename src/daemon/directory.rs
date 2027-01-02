@@ -67,7 +67,9 @@ enum Place {
 }
 
 impl Daemon {
-    /// This machine's sessions: running ones, plus (if `unmanaged`) Claude Code sessions without Reason Network.
+    /// This machine's sessions: running ones, plus (if `unmanaged`) Claude Code sessions without Reason Network. Finished
+    /// Reason sessions (see `Live::finished`) only where `me`, a session here, asks: without one the rows may be for a
+    /// teammate, as presence is, and the `who` with which the CLI's relay answers Reason's cloud agents.
     pub(super) async fn local_rows(self: &Arc<Self>, me: Option<&str>, unmanaged: bool) -> Result<Vec<SessionInfo>> {
         // Sessions of Claude Code run with another `CLAUDE_CONFIG_DIR` than ours are listed in that directory.
         let dirs: Vec<std::path::PathBuf> = {
@@ -188,7 +190,7 @@ impl Daemon {
             let in_registry = claude.iter().find(|c| claude_match(c, &l.reg));
             matched.extend(in_registry.map(|c| c.pid));
             // In no directory (`mcp --no-register`): no row, nor one for its Claude Code process.
-            if l.unlisted {
+            if l.unlisted || (l.finished && me.is_none()) {
                 continue;
             }
             if let Some(c) = in_registry
@@ -201,6 +203,7 @@ impl Daemon {
             row.tier = l.reg.tier;
             row.unread = g.store.unread_count(&row.address)?;
             row.is_me = me == Some(l.reg.key.as_str());
+            row.reason_session = l.reg.agent_session_id.clone().filter(|_| l.reg.agent == "reason");
             rows.push(row);
         }
         if unmanaged {
@@ -313,6 +316,7 @@ impl Daemon {
             tier: Tier::None,
             unread: 0,
             is_me: false,
+            reason_session: None,
         }
     }
 
@@ -356,10 +360,10 @@ impl Daemon {
         // A session's former default name (see `Live::former`) reaches it from teammates' machines too, and stays its
         // own on the person's other machines: a live one's, and an offline one's while its name is kept.
         let offline_formers = g.store.formers().unwrap_or_default();
-        // So does the name of a live session that is in no directory (`mcp --no-register`), which is not among
-        // `sessions`: teammates' machines hear it as they do an offline session's, so a reply to what it sent reaches
-        // it and nobody is shown it.
-        let unlisted = g.live.values().filter(|l| l.unlisted).map(|l| l.name.clone());
+        // So does the name of a live session that is in no directory (`mcp --no-register`), and of a finished Reason
+        // session, neither of which is among `sessions`: teammates' machines hear it as they do an offline session's, so
+        // a reply to what it sent reaches it and nobody is shown it.
+        let unlisted = g.live.values().filter(|l| l.unlisted || l.finished).map(|l| l.name.clone());
         let formers: Vec<String> = g.live.values().filter_map(|l| l.former.clone()).chain(unlisted).collect();
         let kept: Vec<String> = formers
             .iter()

@@ -645,6 +645,7 @@ mod tests {
             tier: Tier::Push,
             unread: 0,
             is_me: false,
+            reason_session: None,
         };
         Directory {
             config_warning: None,

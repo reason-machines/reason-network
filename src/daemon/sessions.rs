@@ -80,7 +80,7 @@ impl Daemon {
         Ok(registered)
     }
 
-    fn register_quiet(
+    pub(super) fn register_quiet(
         &self,
         conn: Option<u64>,
         reg: SessionReg,
@@ -247,6 +247,7 @@ impl Daemon {
                     told_renamed: former.as_ref().is_some_and(|(_, told)| *told),
                     former: former.map(|(f, _)| f),
                     unlisted,
+                    finished: false,
                 },
             );
             self.presence_changed();
@@ -2854,6 +2855,7 @@ mod tests {
                     tier: Tier::Pull,
                     unread: 0,
                     is_me: false,
+                    reason_session: None,
                 }],
                 known: vec![kept.into()],
                 kept: vec![kept.into()],

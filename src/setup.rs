@@ -1055,7 +1055,7 @@ fn dsh(exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
 
 // ---- Reason ----
 
-/// Reason's agent runs in its cloud: nothing to install there. The daemon lists your live Reason sessions and
+/// Reason's agent runs in its cloud: nothing to install there. The daemon lists your Reason sessions and
 /// delivers with `reason session send`; they reply with the reason CLI.
 fn reason(_exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
     if agent::find_bin("reason").is_none() {
@@ -1070,7 +1070,7 @@ fn reason(_exe: &Path, remove: bool, dry: bool) -> Result<Option<Report>> {
             cfg.reason = !remove;
             cfg.save()?;
         }
-        r.did(if remove { "stopped listing Reason sessions" } else { "lists your live Reason sessions" }.into());
+        r.did(if remove { "stopped listing Reason sessions" } else { "lists your Reason sessions" }.into());
     }
     Ok(Some(r))
 }

@@ -31,7 +31,8 @@ pub struct Config {
     /// Pop up every message to and from teammates on this machine's screen, not only those sent with `notify`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub popups: bool,
-    /// List your live Reason sessions and deliver to them (`reason session list`/`send`).
+    /// List your Reason sessions (at work, or finished and in touch with someone here) and deliver to them
+    /// (`reason session list`/`send`).
     pub reason: bool,
     /// Install new releases when they come out (the daemon checks every few hours).
     pub auto_update: bool,
