@@ -12,11 +12,14 @@
 //! Without it, whoever can change a release's files can change its checksums to match, so a checksum file next to the
 //! archive proves nothing.
 //!
-//! An update that finds a manifest it can check takes the archive checksums from it, not from the `.sha256` files next
-//! to the archives, and only from the release the manifest names. Whatever the manifest says that isn't right (another
-//! release's, an older version, a checksum that isn't one) refuses the update, and a signature that doesn't verify does
-//! too. What isn't checked yet, and installs as before: no manifest, or one signed with a key this build doesn't know.
-//! `REQUIRED` ends that.
+//! An update takes the archive checksums from the manifest, not from the `.sha256` files next to the archives, and only
+//! from the release the manifest names. It installs nothing without one: a manifest that is missing, signed with a key
+//! this build doesn't know or not signed by the key it names, or that says something that isn't right (another
+//! release's, an older version, a checksum that isn't one) refuses the update.
+//!
+//! So a release gets its manifest before it is published: without one, installs wait for the next that has it. An
+//! update goes straight to the latest release, so an install that was off while a new key shipped doesn't know it:
+//! go on signing with the old key long after that. With that key lost, every install needs `upgrade` by hand.
 
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
@@ -43,12 +46,6 @@ const KEYS: &[(&str, &str, &str)] = &[(
     "AQAB",
 )];
 
-/// Whether an update needs a manifest this build can check: no manifest, or one signed with a key this build doesn't
-/// know, refuses it. It binds only the builds made with it on: older ones go on updating either way. Off until a build
-/// that has the key has updated to a signed release: with it on, a release whose manifest is missing or can't be
-/// checked leaves every install where it is.
-const REQUIRED: bool = false;
-
 /// What the manifest claims. Anything it says beyond these is ignored: the signature covers all of it.
 #[derive(Deserialize)]
 struct Manifest {
@@ -70,23 +67,10 @@ fn trusted() -> &'static [(String, Key)] {
     })
 }
 
-/// What the check of a release comes to, when it isn't a refusal.
-#[derive(Debug, PartialEq)]
-pub enum Checked {
-    /// What the release is signed to contain, as the lines `<sha256>  <archive>` a checksum file has them.
-    Signed(String),
-    /// This build can't tell (and why): the update goes on as it did before there were manifests.
-    Unchecked(String),
-}
-
-/// Checks the release `version`, which `running` is to be updated to. An error: the release is not what it is signed
-/// to be, or is to be signed and can't be shown to be, and must not be installed.
-pub async fn check_release(version: &str, running: &str) -> Result<Checked> {
-    if trusted().is_empty() && !REQUIRED {
-        return Ok(Checked::Unchecked("this version has no release key yet".into()));
-    }
-    let doc = fetch(version).await;
-    check(doc.as_deref().map_err(|e| anyhow!("{e:#}")), trusted(), version, running, REQUIRED)
+/// What the release `version`, which `running` is to be updated to, is signed to contain, as the lines
+/// `<sha256>  <archive>` a checksum file has them. An error: it can't be shown to be that, and must not be installed.
+pub async fn check_release(version: &str, running: &str) -> Result<String> {
+    check(&fetch(version).await?, trusted(), version, running)
 }
 
 /// The manifest of the release `version`, from where the release is: over HTTPS only, at most `MAX_LEN` bytes.
@@ -105,32 +89,17 @@ async fn fetch(version: &str) -> Result<String> {
         .output();
     let out = tokio::time::timeout(Duration::from_secs(60), out).await??;
     if !out.status.success() {
-        bail!("no manifest at {url}");
+        bail!("no manifest from {url} ({}); not installing", String::from_utf8_lossy(&out.stderr).trim());
     }
     String::from_utf8(out.stdout).map_err(|_| anyhow!("the manifest at {url} isn't text"))
 }
 
-/// The check of the release `version`, which `running` is to be updated to, by its manifest `doc` (the error: why there
-/// is none), as far as `keys` can tell. With `required`, a manifest that can't be checked is an error too.
-fn check(
-    doc: std::result::Result<&str, anyhow::Error>,
-    keys: &[(String, Key)],
-    version: &str,
-    running: &str,
-    required: bool,
-) -> Result<Checked> {
-    let unchecked =
-        |why: String| if required { Err(anyhow!("{why}; not installing")) } else { Ok(Checked::Unchecked(why)) };
-    let doc = match doc {
-        Ok(doc) => doc,
-        Err(e) => return unchecked(format!("can't check this release ({e:#})")),
-    };
-    // A manifest signed with a key this build has never heard of can't be checked, but one that is damaged, or that a
-    // key it knows didn't sign, is not that.
+/// The check of the release `version`, which `running` is to be updated to, by its manifest `doc`.
+fn check(doc: &str, keys: &[(String, Key)], version: &str, running: &str) -> Result<String> {
     if let Some(kid) = proof::key_id(doc)
         && !keys.iter().any(|(k, _)| *k == kid)
     {
-        return unchecked(format!("this release's manifest is signed with a key this version doesn't know ({kid})"));
+        bail!("this release's manifest is signed with a key this version doesn't know ({kid}); not installing");
     }
     let claims = proof::signed_claims(doc, TYPE, "release manifest", MAX_LEN, keys)?;
     let m: Manifest = serde_json::from_slice(&claims).map_err(|_| anyhow!("this release manifest is damaged"))?;
@@ -155,7 +124,7 @@ fn check(
         }
         sums.push_str(&format!("{sum}  {name}\n"));
     }
-    Ok(Checked::Signed(sums))
+    Ok(sums)
 }
 
 #[cfg(test)]
@@ -201,39 +170,28 @@ mod tests {
         sign_with(release_signer(), header(), claims)
     }
 
-    /// `check` of `doc` for 0.12.20, running 0.12.18: the checksums it gives, `None` where it can't be checked.
-    fn checked(doc: &str, required: bool) -> Result<Option<String>> {
-        sums_of(check(Ok(doc), &keys(), "0.12.20", "0.12.18", required))
-    }
-
-    fn sums_of(checked: Result<Checked>) -> Result<Option<String>> {
-        checked.map(|c| match c {
-            Checked::Signed(sums) => Some(sums),
-            Checked::Unchecked(_) => None,
-        })
+    /// `check` of `doc` for 0.12.20, running 0.12.18.
+    fn checked(doc: &str) -> Result<String> {
+        check(doc, &keys(), "0.12.20", "0.12.18")
     }
 
     fn refused(doc: &str) -> String {
-        for required in [false, true] {
-            assert!(checked(doc, required).is_err(), "required: {required}");
-        }
-        checked(doc, false).unwrap_err().to_string()
+        checked(doc).unwrap_err().to_string()
     }
 
     #[test]
     fn a_manifest_signed_with_the_release_key_gives_its_checksums_as_a_checksum_file_has_them() {
-        let sums = checked(&manifest(claims()), false).unwrap().unwrap();
+        let sums = checked(&manifest(claims())).unwrap();
         assert_eq!(
             sums,
             format!(
                 "{SUM1}  reason-network-aarch64-apple-darwin.tar.gz\n{SUM2}  reason-network-x86_64-pc-windows-msvc.zip\n"
             )
         );
-        assert_eq!(checked(&manifest(claims()), true).unwrap().unwrap(), sums);
         // Whitespace around it, as a downloaded file may have; and more in the claims than are read.
         let mut more = claims();
         more["built"] = json!("2026-12-22");
-        assert_eq!(checked(&format!("{}\n", manifest(more)), true).unwrap().unwrap(), sums);
+        assert_eq!(checked(&format!("{}\n", manifest(more))).unwrap(), sums);
     }
 
     #[test]
@@ -243,11 +201,10 @@ mod tests {
         // A sign-in proof, signed with the key that signs those.
         let proof =
             sign_with(signer(), json!({"alg": "RS256", "kid": "test-1", "typ": "reason-network-proof"}), claims());
-        assert_eq!(checked(&proof, false).unwrap(), None);
-        assert!(checked(&proof, true).is_err());
+        assert!(refused(&proof).contains("doesn't know (test-1)"));
         // The proof key's id on a manifest the release key signed.
         let as_proof = sign_with(release_signer(), json!({"alg": "RS256", "kid": "test-1", "typ": TYPE}), claims());
-        assert_eq!(checked(&as_proof, false).unwrap(), None);
+        assert!(refused(&as_proof).contains("doesn't know (test-1)"));
         // Another kind of document, signed with the release key.
         let other =
             sign_with(release_signer(), json!({"alg": "RS256", "kid": KID, "typ": "reason-network-proof"}), claims());
@@ -269,16 +226,16 @@ mod tests {
             // The one an update checks with; and a manifest that only says it is signed with it is refused.
             assert!(trusted().iter().any(|(t, _)| t == kid));
             let forged = sign_with(forger(), json!({"alg": "RS256", "kid": kid, "typ": TYPE}), claims());
-            let err = check(Ok(&forged), trusted(), "0.12.20", "0.12.18", false).unwrap_err().to_string();
+            let err = check(&forged, trusted(), "0.12.20", "0.12.18").unwrap_err().to_string();
             assert!(err.contains("signature doesn't verify"), "{err}");
         }
     }
 
-    /// The manifest 0.12.20 was published with, checked as an update does it, with a manifest required.
+    /// The manifest 0.12.20 was published with, checked as an update does it.
     #[test]
     fn a_published_manifest_passes_with_the_release_key() {
         let doc = include_str!("testdata/release-0.12.20.jws");
-        let sums = sums_of(check(Ok(doc), trusted(), "0.12.20", "0.12.19", true)).unwrap().unwrap();
+        let sums = check(doc, trusted(), "0.12.20", "0.12.19").unwrap();
         // One line for each archive the install scripts ask for.
         let archives: Vec<&str> = sums.lines().map(|l| l.split_once("  ").unwrap().1).collect();
         let targets = [
@@ -291,7 +248,7 @@ mod tests {
         ];
         assert_eq!(archives, targets.map(|t| format!("reason-network-{t}")));
         // For no other release.
-        let err = check(Ok(doc), trusted(), "0.12.21", "0.12.19", true).unwrap_err().to_string();
+        let err = check(doc, trusted(), "0.12.21", "0.12.19").unwrap_err().to_string();
         assert!(err.contains("manifest of 0.12.20"), "{err}");
     }
 
@@ -318,20 +275,15 @@ mod tests {
     }
 
     #[test]
-    fn a_key_this_build_doesnt_know_leaves_an_update_as_it_was_until_one_is_required() {
+    fn a_key_this_build_doesnt_know_refuses_the_update() {
         let new_key = sign_with(release_signer(), json!({"alg": "RS256", "kid": "release-9", "typ": TYPE}), claims());
-        assert_eq!(checked(&new_key, false).unwrap(), None);
-        let err = checked(&new_key, true).unwrap_err().to_string();
+        let err = refused(&new_key);
         assert!(err.contains("release-9") && err.contains("not installing"), "{err}");
-        // No manifest in the release, or none to be had.
-        let none = check(Err(anyhow!("404")), &keys(), "0.12.20", "0.12.18", false).unwrap();
-        assert_eq!(none, Checked::Unchecked("can't check this release (404)".into()));
-        let err = check(Err(anyhow!("404")), &keys(), "0.12.20", "0.12.18", true).unwrap_err().to_string();
-        assert!(err.contains("404") && err.contains("not installing"), "{err}");
+        // Nor does one without a manifest go through (this asks the network nothing: it is no version).
+        let none = tokio::runtime::Runtime::new().unwrap().block_on(check_release("0.12.20/..", "0.12.18"));
+        assert!(none.unwrap_err().to_string().contains("is no version"));
         // A build with no keys at all can check none.
-        let signed = manifest(claims());
-        assert_eq!(sums_of(check(Ok(&signed), &[], "0.12.20", "0.12.18", false)).unwrap(), None);
-        assert!(check(Ok(&signed), &[], "0.12.20", "0.12.18", true).is_err());
+        assert!(check(&manifest(claims()), &[], "0.12.20", "0.12.18").is_err());
     }
 
     /// A manifest the key signed that is for another release, or an older one, is the way back to a build with a hole
@@ -353,7 +305,7 @@ mod tests {
         assert!(refused(&with(&|c| c["version"] = json!("0.12.21"))).contains("not of 0.12.20"));
         // The release asked for is the one the update found, but this build is not older than it.
         for running in ["0.12.20", "0.12.21", "1.0.0"] {
-            let err = check(Ok(&manifest(claims())), &keys(), "0.12.20", running, false).unwrap_err().to_string();
+            let err = check(&manifest(claims()), &keys(), "0.12.20", running).unwrap_err().to_string();
             assert!(err.contains("not newer"), "{running}: {err}");
         }
     }
@@ -366,7 +318,7 @@ mod tests {
             manifest(c)
         };
         let archive = "reason-network-x86_64-unknown-linux-musl.tar.gz";
-        assert!(checked(&with(archive, SUM1), true).unwrap().unwrap().contains(&format!("{SUM1}  {archive}\n")));
+        assert!(checked(&with(archive, SUM1)).unwrap().contains(&format!("{SUM1}  {archive}\n")));
         let not_sums = [
             String::new(),
             "abc".into(),
