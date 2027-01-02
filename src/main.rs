@@ -263,7 +263,8 @@ enum Cmd {
     },
     /// Use your own iroh relay for the team, so its machines never contact n0 (or `default` for Reason's relays)
     Relay { url: String },
-    /// Keep the agent sessions in a folder (and the folders in it) off the network, or put them back on
+    /// Keep the agent sessions in a folder (and the folders in it) off the network, or put them back on. `/` is every
+    /// folder: with it off, only the ones you turn on are shared
     Folder {
         path: String,
         #[arg(value_parser = ["off", "on"])]
@@ -318,6 +319,13 @@ enum Cmd {
         state: Option<String>,
         #[arg(long)]
         doing: Option<String>,
+        /// State directory for a ZCode process hook (which has no environment-variable config field).
+        #[arg(long)]
+        network_home: Option<std::path::PathBuf>,
+        /// Does nothing: setup writes it into a ZCode hook that has no `--network-home`, so an engine from before ZCode
+        /// hooks rejects the hook instead of running it.
+        #[arg(long)]
+        v2: bool,
     },
     /// Run the daemon in the foreground (normally started on demand or by the service)
     Daemon {
@@ -382,6 +390,13 @@ fn main() -> Result<()> {
 }
 
 async fn command(cmd: Option<Cmd>) -> Result<()> {
+    if let Some(Cmd::Hook { agent, event, network_home: Some(home), .. }) = &cmd
+        && agent == "zcode"
+    {
+        // Resolve the explicit hook state before touching the default profile's migration paths.
+        hook::zcode::at_home(event, home.clone()).await;
+        std::process::exit(0)
+    }
     if !matches!(cmd, Some(Cmd::Doctor | Cmd::RefreshWiring { .. })) {
         paths::migrate();
     }
@@ -407,7 +422,7 @@ async fn command(cmd: Option<Cmd>) -> Result<()> {
             println!("{}", daemon::load_key()?.public());
             Ok(())
         }
-        Some(Cmd::Hook { agent, event, session, state, doing }) => {
+        Some(Cmd::Hook { agent, event, session, state, doing, .. }) => {
             hook::run(&agent, &event, session, state, doing).await;
             // Don't wait on anything left behind (a stuck stdin read): the agent is waiting on us.
             std::process::exit(0)
@@ -467,6 +482,7 @@ fn cli_hook(id: &str, event: &str) -> Result<Request> {
         dirs: Vec::new(),
         keep: true,
         codex_home: None,
+        no_transcript: false,
     }))
 }
 
@@ -763,9 +779,17 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 let _ = Link::new(None).call::<TeamInfo>(Request::Team).await;
             }
             if off {
+                let place = if name == "/" { "every folder" } else { &name };
+                let but = match config::on_inside(&name) {
+                    on if on.is_empty() => String::new(),
+                    on => format!(", but on in {}", on.join(", ")),
+                };
                 println!(
-                    "Reason Network is off in {name}: teammates don't see its sessions and can't message them. `{CLI} folder {name} on` undoes it."
+                    "Reason Network is off in {place}{but}: teammates don't see its sessions and can't message them. `{CLI} folder {name} on` undoes it."
                 );
+                if name == "/" {
+                    println!("`{CLI} folder <path> on` shares the sessions in one folder.");
+                }
             } else if let Some(by) = config::off_by(&name) {
                 println!("{name} is still off: it is in {by}.");
             } else {

@@ -9,7 +9,13 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod zcode;
+
 pub async fn run(agent_name: &str, event: &str, session: Option<String>, state: Option<String>, doing: Option<String>) {
+    if agent_name == "zcode" {
+        zcode::run(event).await;
+        return;
+    }
     let cfg = crate::config::Config::load();
     let input = if session.is_none() { read_stdin(Duration::from_secs(3)) } else { String::new() };
     let link = Link::new(None);
@@ -119,6 +125,7 @@ async fn handle(
         dirs: dirs.into_iter().skip(1).collect(),
         keep: false,
         codex_home: (agent == "codex").then(|| codex_home(std::env::var_os("CODEX_HOME"))).flatten(),
+        no_transcript: agent == "codex" && codex_ephemeral(&v),
     });
     let reply: HookReply = link.call(req).await.ok()?;
     if off {
@@ -180,6 +187,13 @@ fn grok_ignores(event: &str, v: &Value) -> bool {
     !v["subagentType"].is_null() || (event == "stop" && v["reason"] != "end_turn")
 }
 
+/// Codex's ephemeral threads (the Codex app names a chat with one, for instance) keep no rollout, so their hooks name no
+/// transcript: their hooks never put a session here, nor take a name from the chats that are, yet serve one its MCP
+/// server registered (an `--ephemeral` run that calls a tool). Older Codex, whose hooks don't name one at all, is not this.
+fn codex_ephemeral(v: &Value) -> bool {
+    v.get("transcript_path").is_some_and(Value::is_null)
+}
+
 /// The JSON (or text) each agent expects from this hook to put `text` in front of the model.
 fn format_for(agent: &str, event: &str, ev: &str, text: &str) -> String {
     let specific = |name: &str| json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } });
@@ -194,7 +208,8 @@ fn format_for(agent: &str, event: &str, ev: &str, text: &str) -> String {
         ("cmd", "stop") => block(),
         ("codex", "prompt") => specific("UserPromptSubmit"),
         ("codex", "tool") => specific("PostToolUse"),
-        ("grok", "tool") => specific("PostToolUse"),
+        ("grok" | "zcode", "tool") => specific("PostToolUse"),
+        ("zcode", "start") => specific("SessionStart"),
         ("gemini", "start") => specific("SessionStart"),
         ("gemini", "prompt") => specific("BeforeAgent"),
         ("gemini", "tool") => specific("AfterTool"),
@@ -224,7 +239,9 @@ fn format_for(agent: &str, event: &str, ev: &str, text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{antigravity_holds_mail, codex_home, format_for, grok_ignores, takes_mail, transcript_of};
+    use super::{
+        antigravity_holds_mail, codex_ephemeral, codex_home, format_for, grok_ignores, takes_mail, transcript_of,
+    };
     use serde_json::json;
 
     #[test]
@@ -292,6 +309,16 @@ mod tests {
         assert_eq!(codex_home(Some("".into())), None);
         assert_eq!(codex_home(None), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_codex_thread_without_a_transcript_is_ephemeral() {
+        assert!(codex_ephemeral(&json!({ "session_id": "t", "transcript_path": null })));
+        assert!(!codex_ephemeral(
+            &json!({ "session_id": "t", "transcript_path": "/h/.codex/sessions/rollout-t.jsonl" })
+        ));
+        assert!(!codex_ephemeral(&json!({ "session_id": "t" })));
+        assert!(!codex_ephemeral(&serde_json::Value::Null));
     }
 
     #[test]

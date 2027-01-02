@@ -50,11 +50,23 @@ impl Daemon {
         match agent {
             // Native Hermes queues push events, otherwise its explicit inbox tool is the reader.
             "hermes" => Tier::Pull,
-            "codex" if !push_failed && agent::find_bin("codex").is_some() => Tier::Push,
+            "codex" if !push_failed && self.agent_bin("codex").is_some() => Tier::Push,
             // Their plugin or extension delivers into idle sessions; Reason's CLI sends into its sessions.
             "opencode" | "pi" | "reason" => Tier::Push,
             _ => Tier::Turn,
         }
+    }
+
+    /// Whether the session `key` in `cwd` stays off the network. The person's own terminal goes by no folder (`/`) in one
+    /// that is off, and that isn't held to `/` being off: only a config file that can't be read stops it.
+    pub(super) fn off(&self, key: &str, cwd: &str) -> bool {
+        if key == TERMINAL && cwd == "/" { self.cfg.all_folders_off } else { self.cfg.off_in(cwd) }
+    }
+
+    /// Whether a session gone for now stays off the network. The terminal, wherever it was last used, can still get an
+    /// answer: it goes by no folder when it is back.
+    pub(super) fn off_remembered(&self, r: &Remembered) -> bool {
+        self.off(&r.key, if r.key == TERMINAL { "/" } else { &r.cwd })
     }
 
     /// Registers (or refreshes) a session. Returns its mail that is waiting, for the caller to deliver.
@@ -86,7 +98,7 @@ impl Daemon {
         others: Elsewhere,
     ) -> Result<(Registered, (String, Vec<Message>))> {
         // Every session comes in here: one in a folder that is off never does.
-        if self.cfg.off_in(&reg.cwd) {
+        if self.off(&reg.key, &reg.cwd) {
             bail!(OFF_HERE);
         }
         let now = util::now_ms();
@@ -205,6 +217,8 @@ impl Daemon {
             if !self.forgetting() && !key.starts_with("proc:") {
                 g.seen_since_start.insert(key.clone());
             }
+            // The one its hooks last named, until the next one does.
+            let codex_home = g.store.codex_home(&key)?;
             g.live.insert(
                 key.clone(),
                 Live {
@@ -216,7 +230,10 @@ impl Daemon {
                     doing: None,
                     since: now,
                     status: None,
-                    last_hook: None,
+                    // Without a connection, only its hooks (or Reason) vouch for it, and one just did. Set here and not
+                    // once the caller has the lock again: anything that prunes in between would drop the session, and
+                    // lose that first hook.
+                    last_hook: conn.is_none().then_some(now),
                     busy_turns: Vec::new(),
                     push_failed: false,
                     transcript: None,
@@ -225,7 +242,7 @@ impl Daemon {
                     attached,
                     mcp_push,
                     mailbox: key == TERMINAL,
-                    codex_home: None,
+                    codex_home,
                     introduced: false,
                     told_renamed: former.as_ref().is_some_and(|(_, told)| *told),
                     former: former.map(|(f, _)| f),
@@ -494,6 +511,11 @@ impl Daemon {
 
     /// A hook fired in an agent: keep its session alive, track busy/idle, hand back mail to inject.
     pub(super) async fn hook(self: &Arc<Self>, h: HookCall) -> Result<HookReply> {
+        let limit = if h.agent == "zcode" { crate::hook::zcode::output_limit() } else { 0 };
+        self.hook_with_limit(h, limit).await
+    }
+
+    async fn hook_with_limit(self: &Arc<Self>, h: HookCall, limit: usize) -> Result<HookReply> {
         let HookCall {
             agent,
             event,
@@ -508,13 +530,14 @@ impl Daemon {
             keep,
             through_reason,
             codex_home,
+            no_transcript,
         } = h;
         let (agent, event) = (agent.as_str(), event.as_str());
         let key = format!("{agent}:{session_id}");
         let now = util::now_ms();
         let mut native_dirs: Vec<String> = cwd.iter().chain(&dirs).cloned().collect();
         // In a folder that is off, by any folder the agent names: never a session here, only noted as off.
-        if cwd.iter().chain(&dirs).any(|d| self.cfg.off_in(d)) {
+        if cwd.iter().chain(&dirs).any(|d| self.off(&key, d)) {
             let mut g = self.inner.lock().unwrap();
             if agent == "antigravity" {
                 g.store.remember_native_app(&key, None, &[])?;
@@ -560,6 +583,11 @@ impl Daemon {
         }
         if !known {
             let remembered_cwd = self.inner.lock().unwrap().store.session_by_key(&key)?.map(|r| r.cwd);
+            // A thread that keeps no transcript: its hooks never make it a session, only serve one its MCP server made,
+            // and bring that one back (after a daemon restart, say) as any session's hooks do.
+            if no_transcript && remembered_cwd.is_none() {
+                return Ok(HookReply::default());
+            }
             let cwd = cwd.or(remembered_cwd).unwrap_or_else(|| "/".into());
             let git = self.git(&cwd).await;
             let reg = SessionReg {
@@ -607,6 +635,10 @@ impl Daemon {
                 let d = crate::team::without_tickets(d.trim());
                 l.doing = Some(d.chars().take(200).collect::<String>()).filter(|d| !d.is_empty());
             }
+            // Nor does it vouch for a session nothing else has told of (opencode renaming an old one).
+            if !known && l.status.is_none() {
+                l.last_hook = None;
+            }
             return Ok(HookReply::default());
         }
         l.through_reason = through_reason;
@@ -643,9 +675,29 @@ impl Daemon {
         } else {
             Vec::new()
         };
-        // Not marked read here: the hook confirms with `Delivered` once it has printed them. Until then they are in
-        // flight, so a hook asking at the same moment (opencode 2.x can run two plugin instances) doesn't get them too.
-        let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
+        let (ids, mut text) = if agent == "zcode" {
+            // FYI mail never goes out here, so one that is too long holds nothing back.
+            let waking = g.store.unread(&address)?.into_iter().filter(|m| m.wake).collect();
+            let prefix: HashSet<String> =
+                crate::hook::zcode::before_oversized(waking, limit).into_iter().map(|m| m.id).collect();
+            let mut eligible = Vec::new();
+            for message in msgs {
+                if prefix.contains(&message.id) && g.store.zcode_hook_available(&message.id)? {
+                    eligible.push(message);
+                }
+            }
+            let (ids, text) = crate::hook::zcode::batch(eligible, limit);
+            g.store.lease_zcode_hook(&ids)?;
+            (ids, text)
+        } else {
+            let ids = msgs.iter().map(|m| m.id.clone()).collect();
+            let text = (!msgs.is_empty()).then(|| render::for_agent(&msgs, Some(&agent_kind), false));
+            (ids, text)
+        };
+        // Not marked read here: the hook confirms with `Delivered` once it has printed them (ZCode has no such
+        // confirmation: at most one automatic retry, and unread mail stays available through the explicit inbox).
+        // Until then they are in flight, so a hook asking at the same moment (opencode 2.x can run two plugin
+        // instances) doesn't get them too.
         for id in &ids {
             g.in_flight.insert(id.clone(), Instant::now());
         }
@@ -653,7 +705,6 @@ impl Daemon {
         if !ids.is_empty() {
             self.reached(g, &key);
         }
-        let mut text = (!msgs.is_empty()).then(|| render::for_agent(&msgs, Some(&agent_kind), false));
         // Its title named it since it was told who it is: say the new name once, as it starts a turn (a stop's or a
         // tool's output may not reach the model, or would keep it going).
         if matches!(event, "start" | "prompt")
@@ -704,8 +755,15 @@ impl Daemon {
                 crate::codex::turn(rollout).is_some_and(|t| !t.running && t.since >= *from)
             };
             busy.into_iter().filter(|(_, turns)| turns.iter().all(ended)).collect::<Vec<_>>()
-        })
-        .await?;
+        });
+        // A panic while reading one leaves these sessions busy until the next look, not everyone without a directory.
+        let ended = match ended.await {
+            Ok(ended) => ended,
+            Err(e) => {
+                log(&format!("reading Codex rollouts: {e}"));
+                return Ok(());
+            }
+        };
         let now = util::now_ms();
         let mut g = self.inner.lock().unwrap();
         for (key, turns) in ended {
@@ -791,8 +849,10 @@ impl Daemon {
     /// A session that the MCP server on `conn` found without registering it (`Attach`, Antigravity's conversation, one
     /// of its agent's process): unlisted or listed from now on as that server says, like one it registers.
     pub(super) fn mark_found(&self, conn: u64, key: Option<&str>) -> Result<()> {
-        let mut g = self.inner.lock().unwrap();
-        let g = &mut *g;
+        self.mark_in(&mut self.inner.lock().unwrap(), conn, key)
+    }
+
+    fn mark_in(&self, g: &mut Inner, conn: u64, key: Option<&str>) -> Result<()> {
         // Gone already (as in `register`): its flag went with it.
         if conn <= g.next_conn && !g.conns.contains_key(&conn) {
             return Ok(());
@@ -810,10 +870,10 @@ impl Daemon {
     }
 
     /// As [`Self::mark_found`], for what `Attach` found: its agent's only busy session, as the client named none, so it
-    /// may be another server's. One of another agent process than a `mcp --no-register` server serves stays listed, and
-    /// one a connected `mcp --no-register` server holds (its own, or its agent's process's) stays unlisted.
+    /// may be another server's. One of another agent process than a `mcp --no-register` server serves stays as it was,
+    /// and one a connected `mcp --no-register` server holds (its own, or its agent's process's) stays unlisted.
     pub(super) fn mark_attached(&self, conn: u64, key: Option<&str>) -> Result<()> {
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
         let held = |l: &Live| {
             l.conn.is_some_and(|c| g.unlisted_conns.contains_key(&c))
                 || l.reg.pid.is_some_and(|p| g.unlisted_conns.values().any(|served| *served == Some(p)))
@@ -822,8 +882,7 @@ impl Daemon {
             Some(served) => served.zip(l.reg.pid).is_some_and(|(ours, its)| ours != its),
             None => held(l),
         });
-        drop(g);
-        if others { Ok(()) } else { self.mark_found(conn, key) }
+        if others { Ok(()) } else { self.mark_in(&mut g, conn, key) }
     }
 
     pub(super) fn drop_conn(&self, conn: u64) {
@@ -1048,6 +1107,68 @@ mod tests {
 
     const DAY: i64 = 24 * 3_600_000;
 
+    #[tokio::test]
+    async fn zcode_mail_is_injected_at_most_twice_and_remains_recoverable() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let call = || HookCall { agent: "zcode".into(), ..gemini("bounded", "tool") };
+        let address = d.hook_with_limit(call(), 4096).await.unwrap().address.unwrap();
+        let name = address.split_once('/').unwrap().1;
+        mail(&d, "bounded-mail", name);
+        assert_eq!(d.hook_with_limit(call(), 4096).await.unwrap().ids, ["bounded-mail"]);
+        assert!(d.hook_with_limit(call(), 4096).await.unwrap().ids.is_empty());
+        for attempt in 1..5 {
+            d.inner
+                .lock()
+                .unwrap()
+                .in_flight
+                .insert("bounded-mail".into(), Instant::now() - std::time::Duration::from_secs(91));
+            let injected = d.hook_with_limit(call(), 4096).await.unwrap();
+            assert_eq!(injected.ids.len(), usize::from(attempt == 1));
+            assert_eq!(d.inner.lock().unwrap().store.unread_count(&address).unwrap(), 1);
+        }
+        assert_eq!(d.inbox("zcode:bounded".into(), 0, false).await.unwrap().messages.len(), 1);
+        assert!(d.hook_with_limit(call(), 4096).await.unwrap().text.is_none());
+    }
+
+    #[tokio::test]
+    async fn oversized_zcode_mail_holds_later_messages_for_the_explicit_inbox() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let call = || HookCall { agent: "zcode".into(), ..gemini("large", "tool") };
+        let address = d.hook_with_limit(call(), 256).await.unwrap().address.unwrap();
+        let mut large = Message {
+            id: "large".into(),
+            from: "sven/web-codex".into(),
+            to: address.clone(),
+            body: "large body ".repeat(1000),
+            from_agent: None,
+            from_repo: None,
+            via: None,
+            reply_to: None,
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: vec![],
+        };
+        let mut fyi = Message { id: "fyi".into(), wake: false, ..large.clone() };
+        d.inner.lock().unwrap().store.insert(&mut fyi, false).unwrap();
+        d.inner.lock().unwrap().store.insert(&mut large, false).unwrap();
+        mail(&d, "later", address.split_once('/').unwrap().1);
+        // The full body exceeds the configured cap, which still fits the recovery notice.
+        for n in 0..4 {
+            d.inner.lock().unwrap().in_flight.clear();
+            let r = d.hook_with_limit(call(), 256).await.unwrap();
+            if n < 2 {
+                assert_eq!(r.ids, ["large"]);
+                assert!(r.text.unwrap().contains("check_inbox"));
+            } else {
+                assert!(r.ids.is_empty());
+            }
+        }
+        let inbox = d.inbox("zcode:large".into(), 0, false).await.unwrap();
+        assert_eq!(inbox.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["fyi", "large", "later"]);
+    }
+
     fn claude(id: &str) -> SessionReg {
         SessionReg {
             key: format!("claude-code:{id}"),
@@ -1139,6 +1260,72 @@ mod tests {
         d.inner.lock().unwrap().store.insert(&mut m, false).unwrap();
     }
 
+    /// A hook registers its session, and takes the lock again to note what the hook said. Whatever prunes in between (a
+    /// `who`, a send) must leave the session there.
+    #[test]
+    fn a_session_its_first_hook_just_registered_is_not_pruned_before_the_hook_is_noted() {
+        let d = super::super::test_daemon(Default::default());
+        d.register_quiet(None, named("codex:a", "codex", None), GitInfo::default()).unwrap();
+        d.register_quiet(Some(1), named("codex:b", "codex", None), GitInfo::default()).unwrap();
+        let mut g = d.inner.lock().unwrap();
+        d.prune(&mut g);
+        assert!(g.live.contains_key("codex:a"));
+        // One that has a connection is vouched for by that, not by a hook it never ran.
+        assert!(g.live["codex:b"].last_hook.is_none());
+        // A hook-only session still goes once its hooks have been quiet too long.
+        g.live.get_mut("codex:a").unwrap().last_hook = Some(util::now_ms() - HOOK_TTL_MS - 1);
+        d.prune(&mut g);
+        assert!(!g.live.contains_key("codex:a"));
+    }
+
+    /// What a session is doing says nothing of whether it runs: alone, it keeps no session listed.
+    #[tokio::test]
+    async fn a_session_only_a_doing_report_tells_of_does_not_stay_listed() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let hook = |event: &str| HookCall {
+            through_reason: Some(false),
+            agent: "opencode".into(),
+            event: event.into(),
+            session_id: "old".into(),
+            cwd: Some("/work/api".into()),
+            pid: None,
+            mail: false,
+            transcript: None,
+            doing: Some("a new title".into()),
+            name: None,
+            dirs: Vec::new(),
+            keep: false,
+            codex_home: None,
+            no_transcript: false,
+        };
+        let listed = || {
+            let mut g = d.inner.lock().unwrap();
+            d.prune(&mut g);
+            g.live.contains_key("opencode:old")
+        };
+        d.hook(hook("doing")).await.unwrap();
+        assert!(!listed());
+        // One its hooks told of stays, whatever it reports.
+        d.hook(hook("prompt")).await.unwrap();
+        d.hook(hook("doing")).await.unwrap();
+        assert!(listed());
+    }
+
+    /// Mail can reach a resumed Codex thread before its first hook is noted: it goes to the thread's own `CODEX_HOME`.
+    #[test]
+    fn a_codex_thread_that_is_back_has_the_codex_home_it_had() {
+        let d = super::super::test_daemon(Default::default());
+        let reg = || named("codex:a", "codex", None);
+        d.register_quiet(None, reg(), GitInfo::default()).unwrap();
+        {
+            let mut g = d.inner.lock().unwrap();
+            g.store.remember_codex_home("codex:a", Some("/work/.codex-b")).unwrap();
+            g.live.clear();
+        }
+        d.register_quiet(None, reg(), GitInfo::default()).unwrap();
+        assert_eq!(d.inner.lock().unwrap().live["codex:a"].codex_home.as_deref(), Some("/work/.codex-b"));
+    }
+
     #[test]
     fn a_conversation_gets_its_name_and_mail_back_after_a_restart_whoever_registers_first() {
         let d = super::super::test_daemon(Default::default());
@@ -1201,6 +1388,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         d.hook(doing).await.unwrap();
         let old = Remembered {
@@ -1251,6 +1439,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         // Its MCP server registered it; then it ends.
         assert_eq!(join(&d, claude("a")).name, "api-claude");
@@ -1279,6 +1468,7 @@ mod tests {
             doing: None,
             name: None,
             codex_home: None,
+            no_transcript: false,
             dirs: Vec::new(),
             keep: false,
         };
@@ -1328,6 +1518,7 @@ mod tests {
                 dirs: Vec::new(),
                 keep: false,
                 codex_home: None,
+                no_transcript: false,
             })
             .await
             .unwrap();
@@ -1511,6 +1702,7 @@ mod tests {
             dirs: Vec::new(),
             keep,
             codex_home: None,
+            no_transcript: false,
         };
         // `reason network <who> "…"` waits for its answer at a session of its own; `listen --as review` is a mailbox.
         d.hook(cli("ask-1a2b3c", false)).await.unwrap();
@@ -1670,6 +1862,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         // A headless run: hooks only, never an MCP server, a push channel or a listen.
         assert_eq!(d.hook(call("p", "start")).await.unwrap().address, Some(d.addr("api-claude")));
@@ -1704,7 +1897,79 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         }
+    }
+
+    /// A hook of a Codex thread that keeps no transcript (its hook named `transcript_path: null`).
+    fn no_transcript(id: &str, event: &str) -> HookCall {
+        HookCall { agent: "codex".into(), no_transcript: true, ..gemini(id, event) }
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_keeps_no_transcript_is_never_made_a_session_by_its_hooks() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        for event in ["start", "prompt", "tool", "stop", "end"] {
+            let r = d.hook(no_transcript("eph", event)).await.unwrap();
+            assert!(r.address.is_none() && r.text.is_none() && r.ids.is_empty(), "{event}");
+        }
+        let g = d.inner.lock().unwrap();
+        assert!(!g.live.contains_key("codex:eph"));
+        assert!(g.store.session_by_key("codex:eph").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_keeps_no_transcript_gets_its_mail_from_its_hooks_once_its_mcp_server_registered_it() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        d.register_quiet(Some(1), claude("z"), GitInfo::default()).unwrap();
+        let reg = SessionReg { agent_session_id: Some("eph".into()), ..named("codex:eph", "codex", None) };
+        let name = d.register_quiet(Some(conn_of("codex:eph")), reg, GitInfo::default()).unwrap().0.name;
+        d.hook(no_transcript("eph", "prompt")).await.unwrap();
+        d.send("claude-code:z".into(), &d.addr(&name), "look at PR 12", None, true, false, None, Vec::new())
+            .await
+            .unwrap();
+        let r = d.hook(no_transcript("eph", "tool")).await.unwrap();
+        assert!(r.text.as_deref().is_some_and(|t| t.contains("look at PR 12")), "{r:?}");
+        assert_eq!(r.ids.len(), 1);
+        // Reached at its next tool call, as any Codex thread whose hooks run.
+        assert_eq!(d.inner.lock().unwrap().live["codex:eph"].reg.tier, Tier::Turn);
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_keeps_no_transcript_in_a_folder_that_is_off_is_off_like_any_other() {
+        let cfg = crate::config::Config {
+            folders: [("/work/private".to_string(), "off".to_string())].into(),
+            ..Default::default()
+        };
+        let d = Arc::new(super::super::test_daemon(cfg));
+        let private = |event: &str| HookCall { cwd: Some("/work/private".into()), ..no_transcript("eph", event) };
+        assert_eq!(d.hook(private("prompt")).await.unwrap_err().to_string(), OFF_HERE);
+        // Its MCP server (shared, in a folder that is on) can't register it either.
+        let reg = SessionReg { agent_session_id: Some("eph".into()), ..named("codex:eph", "codex", None) };
+        assert_eq!(d.register_quiet(Some(1), reg, GitInfo::default()).unwrap_err().to_string(), OFF_HERE);
+        assert!(!d.inner.lock().unwrap().live.contains_key("codex:eph"));
+        // While it is mid-turn there, a call naming no thread is never handed another chat's key.
+        let chat = HookCall { agent: "codex".into(), ..gemini("chat", "prompt") };
+        assert!(d.hook(chat).await.unwrap().address.is_some());
+        assert_eq!(d.attach("codex", "/work/api").unwrap_err().to_string(), BUSY_OFF);
+        assert!(d.hook(private("stop")).await.is_err());
+        assert_eq!(d.attach("codex", "/work/api").unwrap().as_deref(), Some("codex:chat"));
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_keeps_no_transcript_is_brought_back_by_its_hooks_once_it_was_a_session() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let reg = SessionReg { agent_session_id: Some("eph".into()), ..named("codex:eph", "codex", None) };
+        let name = d.register_quiet(Some(conn_of("codex:eph")), reg, GitInfo::default()).unwrap().0.name;
+        d.hook(no_transcript("eph", "tool")).await.unwrap();
+        // The daemon restarts (an update does that): it is live no more, only remembered.
+        d.inner.lock().unwrap().live.remove("codex:eph");
+        let r = d.hook(no_transcript("eph", "prompt")).await.unwrap();
+        assert_eq!(r.address, Some(d.addr(&name)));
+        assert_eq!(d.inner.lock().unwrap().live["codex:eph"].reg.tier, Tier::Turn);
+        // One that was never a session still isn't made one.
+        assert!(d.hook(no_transcript("title", "prompt")).await.unwrap().address.is_none());
+        assert!(!d.inner.lock().unwrap().live.contains_key("codex:title"));
     }
 
     /// A Gemini hook from process `pid`, and its MCP server registering `key` over its connection `conn`.
@@ -1796,6 +2061,37 @@ mod tests {
         let mut g = d.inner.lock().unwrap();
         d.prune(&mut g);
         assert!(!g.live.contains_key("claude-code:a"), "its process is gone, but the session stays live");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_waits_until_the_replies_under_way_are_written() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(d.clone().serve(server));
+        let (rd, mut wr) = client.into_split();
+        // A request that can't be answered yet: an invite waits for the network's lock.
+        let busy = d.net_lock.lock().await;
+        let line = serde_json::to_string(&Frame { id: 1, body: Request::Invite { me: false, hours: 1 } }).unwrap();
+        wr.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        while Arc::strong_count(&d.replies) == 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let out = tokio::spawn({
+            let d = d.clone();
+            async move { d.replies_out(Duration::from_secs(30)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!out.is_finished(), "a restart now would cut the reply off");
+        drop(busy);
+        let reply = BufReader::new(rd).lines().next_line().await.unwrap().unwrap();
+        assert!(reply.contains("\"id\":1"), "{reply}");
+        out.await.unwrap();
+
+        // A reply that never comes doesn't hold a restart up for good.
+        let _stuck = d.replies.clone();
+        d.replies_out(Duration::from_millis(50)).await;
     }
 
     #[tokio::test]
@@ -2046,15 +2342,17 @@ mod tests {
         let told = d.told.lock().unwrap().clone();
         // Kept for Bob's machine, and sent again on each new link to it: nothing says one arrived.
         let kept: Vec<String> = d
-            .answers_for(&bob.public())
+            .answers_for(&bob.public(), 2)
             .into_iter()
             .map(|w| match w {
                 crate::net::Wire::Ack { id, state, .. } => format!("{id} {state}"),
                 _ => panic!("not an ack"),
             })
             .collect();
-        assert_eq!(kept, [format!("{} released", keep.id), format!("{} turned_down", drop.id)]);
-        assert_eq!(d.answers_for(&bob.public()).len(), 2);
+        // The newest first, and those when not all may go.
+        assert_eq!(kept, [format!("{} turned_down", drop.id), format!("{} released", keep.id)]);
+        let newest = d.answers_for(&bob.public(), 1);
+        assert!(matches!(&newest[..], [crate::net::Wire::Ack { id, .. }] if *id == drop.id));
         let bob = bob.public().to_string();
         assert_eq!(told, [(bob.clone(), keep.id, "released".to_string()), (bob, drop.id, "turned_down".to_string())]);
     }
@@ -2104,6 +2402,19 @@ mod tests {
         d.acked(&bob.public(), &taken.id, "held", "", None, true);
         d.acked(&carol.public(), &kept, "held", "", None, true);
         assert_eq!([stage(&d, &taken.id), stage(&d, &kept)], ["accepted", "accepted"]);
+        // The second answer, with the first lost or still to come, counts as both: the message leaves the outbox.
+        for (answer, came_of_it) in [("released", "accepted"), ("turned_down", "rejected")] {
+            let m =
+                Message { from: d.addr("api"), to: "bob/web".into(), sent_at: util::now_ms(), ..from_bob(&d, "api") };
+            d.inner.lock().unwrap().store.record_sent("codex:1", &m, "bob/web", "queued").unwrap();
+            d.inner.lock().unwrap().store.outbox_add(&bob.public().to_string(), &m, Some("codex:1")).unwrap();
+            d.acked(&carol.public(), &m.id, answer, "", None, false);
+            assert_eq!((stage(&d, &m.id), d.outbox_for(&bob.public()).len()), ("queued".into(), 1));
+            d.acked(&bob.public(), &m.id, answer, "", None, false);
+            assert_eq!((stage(&d, &m.id), d.outbox_for(&bob.public()).len()), (came_of_it.into(), 0));
+            d.acked(&bob.public(), &m.id, "held", "", None, false);
+            assert_eq!(stage(&d, &m.id), came_of_it);
+        }
     }
 
     /// Alex's daemon, with Bob's machine in the team and mail from teammates held when `hold`.
@@ -2163,6 +2474,7 @@ mod tests {
             name: None,
             dirs: Vec::new(),
             codex_home: None,
+            no_transcript: false,
         }
     }
 
@@ -2635,6 +2947,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         assert_eq!(d.hook(call).await.unwrap().address, Some(d.addr("terminal")));
     }
@@ -2745,6 +3058,40 @@ mod tests {
         assert!(g.store.session_by_key("codex:1").unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn with_every_folder_off_the_persons_terminal_still_works_and_a_session_with_no_folder_is_off() {
+        let folders = [("/".to_string(), "off".to_string()), ("/work/api".to_string(), "on".to_string())];
+        let d = Arc::new(super::super::test_daemon(crate::config::Config {
+            folders: folders.into(),
+            ..Default::default()
+        }));
+        let call = |agent: &str, id: &str, cwd: Option<&str>| HookCall {
+            through_reason: Some(false),
+            agent: agent.into(),
+            event: "start".into(),
+            session_id: id.into(),
+            cwd: cwd.map(str::to_string),
+            pid: None,
+            mail: false,
+            transcript: None,
+            doing: None,
+            name: (agent == "cli").then(|| id.to_string()),
+            dirs: Vec::new(),
+            keep: agent == "cli",
+            codex_home: None,
+            no_transcript: false,
+        };
+        assert!(d.hook(call("cli", "terminal", Some("/"))).await.unwrap().address.is_some());
+        assert!(d.hook(call("codex", "on", Some("/work/api/src"))).await.unwrap().address.is_some());
+        // Not known where, at `/` itself, or a mailbox that isn't the terminal's.
+        for off in [call("codex", "a", None), call("codex", "b", Some("/")), call("cli", "reviews", Some("/"))] {
+            assert_eq!(d.hook(off).await.unwrap_err().to_string(), OFF_HERE);
+        }
+        let mut live: Vec<String> = d.inner.lock().unwrap().live.keys().cloned().collect();
+        live.sort();
+        assert_eq!(live, ["cli:terminal", "codex:on"]);
+    }
+
     #[test]
     fn a_new_conversation_from_the_same_mcp_server_ends_the_one_before() {
         let d = super::super::test_daemon(Default::default());
@@ -2814,6 +3161,7 @@ mod tests {
             dirs: dirs.iter().map(|d| d.to_string()).collect(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         // Working in /work/api, with /work/private open too.
         let e = d.hook(call("c1", "prompt", &["/work/private"])).await.unwrap_err();

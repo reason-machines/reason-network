@@ -7,8 +7,10 @@ import base64, json, os, re, shutil, socket, sqlite3, subprocess, tempfile, thre
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, "target", "debug", "reason-network")
 D = tempfile.mkdtemp(prefix="reason-network-hooks-")
-env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
+# Only these variables: setup writes to every agent it finds, and some name their own home (GROK_HOME, …).
+env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "LANG", "USER") if k in os.environ}
 env.update(REASON_NETWORK_HOME=os.path.join(D, "home"), REASON_NETWORK_NO_MDNS="1", REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_MACHINE="box")
+env["REASON_NETWORK_CODEX_BIN"] = os.path.join(D, "none")  # never this machine's Codex: mail would go into it
 # A Claude Code setup of our own (never this machine's real sessions, which Reason Network could deliver into).
 CLAUDE = os.path.join(D, "claude")
 os.makedirs(os.path.join(CLAUDE, "sessions"))
@@ -458,6 +460,31 @@ got_back = json.dumps(reply(cx, 4))
 check("…and the message is there at the next check_inbox", "after the wait was cancelled" in got_back, got_back)
 cx.kill()
 
+# A client that skips the MCP handshake names itself in each request's `_meta`. Its session is registered before its first
+# tool call, under the name its tools/list gave; one whose server may serve many sessions waits for a call, as ever.
+nh_dir = os.path.join(D, "no-handshake")
+os.makedirs(nh_dir)
+def without_handshake(name):
+    p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=nh_dir, text=True)
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": name, "version": "1"}}
+    for i, method in enumerate(("server/discover", "tools/list"), 1):
+        rpc(p, {"jsonrpc": "2.0", "id": i, "method": method, "params": {"_meta": meta}})
+        reply(p, i)
+    return p
+nh = [without_handshake("opencode"), without_handshake("zed")]
+for _ in range(20):
+    out = run("who", "no-handshake")
+    if "no-handshake-zed" in out:
+        break
+    time.sleep(0.5)
+check("a client that skips the handshake is listed as the agent it says it is", "no-handshake-zed" in out, out)
+time.sleep(1)
+out = run("who", "no-handshake")
+check("…and none as a nameless agent", "no-handshake-agent" not in out and "opencode" not in out, out)
+for p in nh:
+    p.kill()
+
 # Claude Code's `/clear`: the same process (and MCP server) goes on in a new conversation, which its registry names; the
 # variable the server started with still names the old one.
 clear_dir = os.path.join(D, "clear-proj")
@@ -715,6 +742,45 @@ check("an MCP server collects no zombies across daemon restarts", not mine, f"{l
 starts = open(os.path.join(env["REASON_NETWORK_HOME"], "daemon.log")).read().count("already running")
 check("…and doesn't race to start daemons", starts <= 3, f"{starts} duplicate starts")
 mcp.kill()
+
+# The Codex app runs short ephemeral threads of its own (naming a chat, for one) beside the chats people have: they keep no
+# rollout, so their hooks name no transcript. Never a session anyone can reach, nor a name taken from the chats that are.
+titles = os.path.join(D, "titles")
+os.makedirs(titles)
+eph = lambda event: hook("codex", event, {"session_id": "ephemeral-1", "cwd": titles, "transcript_path": None, "hook_event_name": event})
+eph_out = "".join(eph(event) for event in ("session-start", "user-prompt-submit", "post-tool-use", "stop"))
+out = run("who", "titles")
+check("a Codex ephemeral thread's hooks put no session on the network", "titles-codex" not in out and eph_out == "", out + eph_out)
+rollout = os.path.join(titles, "rollout-durable-1.jsonl")
+open(rollout, "w").close()
+intro = hook("codex", "session-start", {"session_id": "durable-1", "cwd": titles, "transcript_path": rollout, "hook_event_name": "SessionStart"})
+eph("post-tool-use")
+out = run("who", "titles")
+check("…while a chat with a rollout there is on it, by the folder's own name",
+      "alex/titles-codex." in intro and out.count("titles-codex") == 1 and "titles-codex-2" not in out, out + intro)
+eph("session-end")
+# A thread whose hooks named no transcript still gets its tools: its MCP server registers it as it always did (a
+# --ephemeral `codex exec` run calls tools too), and is never refused. A thread that calls a tool is listed, as before.
+eph3 = lambda event: hook("codex", event, {"session_id": "ephemeral-3", "cwd": titles, "transcript_path": None, "hook_event_name": event})
+eph3("session-start")
+ex = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=titles, text=True)
+rpc(ex, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "codex-mcp-client", "version": "1"}}})
+reply(ex, 1)
+rpc(ex, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+rpc(ex, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}, "_meta": {"sessionId": "ephemeral-3", "threadId": "ephemeral-3"}}})
+eph_listing = json.dumps(reply(ex, 2))
+eph3("user-prompt-submit")
+out = run("who", "titles")
+check("…yet one whose hooks named no transcript still registers through its MCP server, and list_team answers",
+      '"isError": true' not in eph_listing and "titles-codex" in eph_listing and out.count("titles-codex") == 2, out + eph_listing)
+# Its hooks still serve it once it is a session: mail to it comes at its next tool call, as to any Codex thread.
+eph3_name = next((n for n in re.findall(r"titles-codex[-\w]*", out) if n != "titles-codex"), "")
+sent = run("send", eph3_name or "titles-codex-2", "ephemeral: look at PR 34")
+shown = eph3("post-tool-use")
+check("…and mail to it is printed by its post-tool-use hook, sent as reaching it at its next tool call",
+      eph3_name != "" and "next tool call" in sent and "PR 34" in shown, f"{eph3_name!r}\n{sent}\n{shown}\n{out}")
+ex.kill()
+ex.wait(timeout=5)
 
 # Removing what was never set up makes no files. Only these variables: setup writes to every agent it finds, and some
 # name their own home (GROK_HOME, …), so nothing of whoever runs the test may reach it.

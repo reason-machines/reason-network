@@ -322,7 +322,7 @@ impl Daemon {
 
     /// Claude Code sessions outside the folders that are off.
     fn shared(&self, mut claude: Vec<ClaudeSession>) -> Vec<ClaudeSession> {
-        claude.retain(|c| !c.cwd.as_deref().is_some_and(|d| self.cfg.off_in(d)));
+        claude.retain(|c| !self.cfg.off_in(c.cwd.as_deref().unwrap_or("/")));
         claude
     }
 
@@ -331,7 +331,11 @@ impl Daemon {
         let live: HashSet<&str> =
             g.live.values().flat_map(|l| std::iter::once(l.name.as_str()).chain(l.former.as_deref())).collect();
         let mut known = g.store.sessions().unwrap_or_default();
-        known.retain(|r| !live.contains(r.name.as_str()) && !self.cfg.off_in(&r.cwd));
+        known.retain(|r| !live.contains(r.name.as_str()) && !self.off_remembered(r));
+        // The terminal, last used in a folder that is off now: it goes by no folder, as when it is back.
+        for r in known.iter_mut().filter(|r| self.cfg.off_in(&r.cwd)) {
+            (r.cwd, r.repo, r.branch) = ("/".into(), None, None);
+        }
         known
     }
 
@@ -997,6 +1001,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         reg("claude-code", "sender", 1, Some("sender"));
         // Told at its start who it is: `api-claude`.
@@ -1123,6 +1128,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         assert_eq!(d.hook(prompt).await.unwrap().address, Some(d.addr("site-codex")));
         let text = list_team(&d, None, false).await;
@@ -1319,6 +1325,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         }
     }
 
@@ -1661,6 +1668,52 @@ mod tests {
         assert!(unlisted("codex:desk"));
     }
 
+    /// A `mcp --no-register` server registers a session while one without the flag finds it: whichever is first, it
+    /// ends unlisted.
+    #[tokio::test]
+    async fn a_session_registered_unlisted_while_another_server_finds_it_stays_unlisted() {
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::{Duration, Instant},
+        };
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let reg = SessionReg {
+            key: "codex:task".into(),
+            agent: "codex".into(),
+            cwd: "/work/nightly".into(),
+            agent_session_id: None,
+            pid: None,
+            tier: Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        // Connection 1 is the `mcp --no-register` server's. Connection 2 has no flag.
+        d.unlist(1, None).unwrap();
+        d.register(None, reg.clone(), GitInfo::default()).unwrap();
+        let (done, mut listed, mut rounds) = (AtomicBool::new(false), 0, 0);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = d.mark_attached(2, Some("codex:task"));
+                    }
+                });
+            }
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(500) {
+                let _ = d.register(Some(1), reg.clone(), GitInfo::default());
+                std::thread::yield_now();
+                // As it was before that, for the next round.
+                let mut g = d.inner.lock().unwrap();
+                let l = g.live.get_mut("codex:task").unwrap();
+                listed += usize::from(!l.unlisted);
+                (l.conn, l.unlisted, rounds) = (None, false, rounds + 1);
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(listed, 0, "of {rounds}");
+    }
+
     /// A `mcp --no-register` server that has hung up before the daemon reads what it said.
     #[test]
     fn a_no_register_server_that_has_gone_leaves_nothing_behind() {
@@ -1681,6 +1734,49 @@ mod tests {
         };
         d.register(None, hooked, GitInfo::default()).unwrap();
         assert!(!d.inner.lock().unwrap().live["codex:next"].unlisted);
+    }
+
+    #[test]
+    fn with_every_folder_off_only_what_is_known_to_be_in_one_that_is_on_is_shown() {
+        let cfg = crate::config::Config {
+            folders: [("/".to_string(), "off".to_string()), ("/work/api".to_string(), "on".to_string())].into(),
+            share_unmanaged: true,
+            ..Default::default()
+        };
+        let d = super::super::test_daemon(cfg);
+        // Remembered: the person's terminal, last used in a folder that is off now, and an agent's session at `/`.
+        for (key, name, cwd) in [
+            (super::super::sessions::TERMINAL, "terminal", "/work/private"),
+            ("codex:1", "codex", "/"),
+            ("codex:2", "api-codex", "/work/api"),
+        ] {
+            let r = Remembered {
+                name: name.into(),
+                key: key.into(),
+                agent: key.split(':').next().unwrap().into(),
+                cwd: cwd.into(),
+                repo: Some("acme/repo".into()),
+                branch: Some("main".into()),
+                doing: None,
+                tier: Tier::Pull,
+                last_seen: util::now_ms(),
+                attached: true,
+                mailbox: key == super::super::sessions::TERMINAL,
+            };
+            d.inner.lock().unwrap().store.upsert_session(&r, &d.person).unwrap();
+        }
+        let g = d.inner.lock().unwrap();
+        let mut names: Vec<String> = d.candidates(&g, &HashMap::new()).into_iter().map(|c| c.name).collect();
+        names.sort();
+        assert_eq!(names, ["api-codex", "terminal"]);
+        // Nor is it said, here, where the terminal was.
+        let terminal = d.remembered(&g).into_iter().find(|r| r.name == "terminal").unwrap();
+        assert_eq!((terminal.cwd.as_str(), terminal.repo, terminal.branch), ("/", None, None));
+        // Claude Code's own list may not say where a session works.
+        let claude = |v: serde_json::Value| -> ClaudeSession { serde_json::from_value(v).unwrap() };
+        let list =
+            vec![claude(serde_json::json!({ "pid": 1 })), claude(serde_json::json!({ "pid": 2, "cwd": "/work/api" }))];
+        assert_eq!(d.shared(list).iter().map(|c| c.pid).collect::<Vec<_>>(), [2]);
     }
 
     #[test]

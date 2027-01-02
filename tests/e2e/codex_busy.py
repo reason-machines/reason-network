@@ -47,9 +47,8 @@ with tempfile.TemporaryDirectory(prefix="rn-codex-") as d:
     with open(fake, "w") as f:
         f.write('#!/bin/sh\nprintf "%s\\n" "$3" >> "$CODEX_ATTEMPT_LOG"\n'
                 'case "$*" in *"refuse this"*) echo "no app-server" >&2; exit 1;; esac\n'
-                # The queue log last: a test that sees a message there may read the others at once.
                 'printf "%s %s\\n" "${CODEX_HOME:-default}" "$3" >> "$CODEX_HOME_LOG"\n'
-                'printf "%s\\n" "$*" >> "$CODEX_QUEUE_LOG"\n')
+                'printf "%s\\n" "$*" >> "$CODEX_QUEUE_LOG"\n')  # last: the checks wait for it
     os.chmod(fake, 0o755)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "REASON_NETWORK", "TINCAN"))}
     env.update(REASON_NETWORK_HOME=os.path.join(d, "home"), REASON_NETWORK_NO_MDNS="1",

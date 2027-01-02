@@ -34,7 +34,7 @@ const RATE_LIMIT: usize = 60;
 /// out all the same: work can need that many.
 const BURST_NOTICE: usize = 12;
 /// More than this in `LOOP_WINDOW` is no work any more but a loop, and refused.
-const LOOP_LIMIT: usize = 100;
+pub(super) const LOOP_LIMIT: usize = 100;
 const LOOP_WINDOW: Duration = Duration::from_secs(600);
 /// Why a command that took no answer in time failed: it may have done its work all the same.
 pub(super) const TIMED_OUT: &str = "timed out";
@@ -50,6 +50,17 @@ const CODEX_TURN_POLL: Duration = Duration::from_secs(2);
 /// An offline Codex thread seen within this long gets its wake mail through `codex queue`, so the first message starts
 /// a turn when the thread is resumed (Codex runs no hook before then). One gone longer waits for its next turn.
 const CODEX_RESUME_MS: i64 = 24 * 3_600_000;
+
+/// Who wrote what a session sends.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum By {
+    Agent,
+    /// This machine's person, in a pop-up: not shown back to them in one. `read`: whether the session has read the
+    /// message it answers.
+    Person {
+        read: bool,
+    },
+}
 
 /// How a session on this machine gets a message into its conversation.
 enum Channel {
@@ -213,9 +224,9 @@ const UPGRADE: &str =
 const THROUGH_REASON: &str = "queued: this agent is connected through Reason and only sees it the next time it calls \
                               check_inbox (or its wake webhook starts it); it hasn't read it yet";
 
-const LOOP_NOTE: &str = "refused: you've sent that session 100 messages in the last 10 minutes, which looks like a \
-                         loop. If it is one, stop. If not, wait a few minutes and put the rest in one message; no need \
-                         to ask your user.";
+pub(super) const LOOP_NOTE: &str = "refused: you've sent that session 100 messages in the last 10 minutes, which \
+                                    looks like a loop. If it is one, stop. If not, wait a few minutes and put the rest \
+                                    in one message; no need to ask your user.";
 
 /// What a failure of this machine's own store or disk is marked with while it takes a teammate's message: not the
 /// message's fault, so the sender is asked to try again (see [`Daemon::receive_readdressed`]), not told it was refused.
@@ -268,6 +279,7 @@ fn offline_note(r: Option<&Remembered>, now: i64) -> String {
 }
 
 impl Daemon {
+    #[cfg(any(target_os = "macos", test))]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn send(
         self: &Arc<Self>,
@@ -310,6 +322,7 @@ impl Daemon {
             approval,
             files,
             idempotency_key,
+            By::Agent,
             &mut may_have_dispatched,
         )
         .await
@@ -317,7 +330,7 @@ impl Daemon {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send_inner(
+    pub(super) async fn send_inner(
         self: &Arc<Self>,
         from: String,
         to: &str,
@@ -328,6 +341,7 @@ impl Daemon {
         approval: Option<Box<Signed<Approval>>>,
         files: Vec<Attachment>,
         idempotency_key: Option<String>,
+        by: By,
         may_have_dispatched: &mut bool,
     ) -> Result<SendResult> {
         if idempotency_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) {
@@ -419,7 +433,7 @@ impl Daemon {
                     files: Vec::new(),
                 };
                 *may_have_dispatched = true;
-                let (sent, note) = self.notify(&msg);
+                let (sent, note) = self.notify(&msg, true);
                 let state = if sent { "notified" } else { "not notified" };
                 res.recipients.push(Recipient { address: format!("{to}@{}", self.machine), state: state.into(), note });
                 for m in g.team.iter().flat_map(|t| t.active()).filter(|m| m.person == to) {
@@ -528,7 +542,10 @@ impl Daemon {
                 // Set before the first durable write: any later failure must not authorize a reroute.
                 *may_have_dispatched = true;
                 g.store.record_sent(&exclude, &msg, &shown, "queued")?;
-                let count = g.count_pair(&msg.from, &msg.to, Instant::now());
+                // A person's signed answer in a pop-up (only `ask` makes one) isn't an agent loop either, though it
+                // goes from the session that was asked.
+                let count =
+                    if msg.approval.is_some() { Some(0) } else { g.count_pair(&msg.from, &msg.to, Instant::now()) };
                 counts.push((res.recipients.len(), count.unwrap_or(0)));
                 let (state, mut note): (String, String) = match t {
                     _ if count.is_none() => ("refused".into(), LOOP_NOTE.into()),
@@ -573,12 +590,16 @@ impl Daemon {
                     let _ = g.store.count(now, Counted::Received);
                 }
                 if notify && here && state != "refused" {
-                    note = format!("{note}; {}", self.notify(&msg).1);
+                    note = format!("{note}; {}", self.notify(&msg, true).1);
                 }
-                if self.cfg.popups && !here && state != "refused" {
-                    self.notify(&msg);
+                if self.cfg.popups && !here && state != "refused" && by == By::Agent {
+                    self.notify(&msg, false);
                 }
                 res.recipients.push(Recipient { address: shown, state, note });
+                // A correlated ZCode reply confirms receipt; hook stdout alone cannot prove host acceptance.
+                if by != (By::Person { read: false }) && res.recipients.last().is_some_and(|r| r.state != "refused") {
+                    let _ = g.store.ack_zcode_reply(&msg, &res.recipients.last().expect("just added").address);
+                }
                 let _ = g.store.send_outcome(&msg.id, &res.recipients.last().expect("just added").state);
             }
             // The durable outbox now owns remote retries. A lost API response returns this same receipt.
@@ -719,6 +740,8 @@ impl Daemon {
             "queued: delivered within seconds once the session is idle"
         } else if l.reg.agent == "cli" {
             "queued: it gets it the next time it listens"
+        } else if l.reg.agent == "zcode" {
+            "queued: after its next successful tool while working, or when it checks its inbox; no end-of-turn or idle wake-up"
         } else if !codex_turn
             && l.status.as_ref().is_some_and(|(s, _)| s == "idle")
             && !(l.reg.agent == "antigravity"
@@ -1180,7 +1203,7 @@ impl Daemon {
             if msg.to != self.person || sender != self.person {
                 bail!("a pop-up without a session is only for your own user");
             }
-            let (sent, note) = self.notify(&msg);
+            let (sent, note) = self.notify(&msg, true);
             return Ok((if sent { "notified" } else { "not notified" }.into(), note));
         };
         if person != self.person {
@@ -1223,7 +1246,7 @@ impl Daemon {
             if key.is_none()
                 && remembered
                     .as_ref()
-                    .is_none_or(|r| self.cfg.off_in(&r.cwd) && !(self.cfg.all_folders_off && policy == Policy::Hold))
+                    .is_none_or(|r| self.off_remembered(r) && !(self.cfg.all_folders_off && policy == Policy::Hold))
             {
                 return Ok(("refused".into(), format!("no session called {} on {}", msg.to, self.machine)));
             }
@@ -1278,7 +1301,7 @@ impl Daemon {
                 None => self.deliver_offline(&mut g, remembered.as_ref(), vec![msg.clone()], msg.wake),
             };
             // Only a sender that asked for the pop-up is told of it.
-            let popped = (msg.notify || self.cfg.popups).then(|| self.notify(&msg).1);
+            let popped = (msg.notify || self.cfg.popups).then(|| self.notify(&msg, true).1);
             match popped.filter(|_| msg.notify) {
                 Some(popped) => (state, format!("{note}; {popped}")),
                 None => (state, note),
@@ -1296,24 +1319,24 @@ impl Daemon {
     /// was sent to. Whether its sender `seen` that answer decides whether a refusal gets a notice (see
     /// `Store::outbox_done`), which passes `note` on.
     pub fn acked(&self, peer: &EndpointId, id: &str, state: &str, note: &str, to: Option<String>, seen: bool) {
-        // A second answer, once the person there settled a message it held: long out of the outbox.
-        if matches!(state, RELEASED | TURNED_DOWN) {
-            let person = self.team_state().and_then(|t| t.member(peer).map(|m| m.person.clone()));
-            let stage = if state == RELEASED { "accepted" } else { "rejected" };
-            if let Some(person) = person {
-                let _ = self.inner.lock().unwrap().store.settled_there(id, &person, stage);
-            }
-            return;
-        }
         // Only once it was taken: a "retry" may go elsewhere next time, or nowhere.
         if let Some(to) = to.filter(|_| state != "refused" && state != "retry") {
             self.readdressed(peer, id, &to);
         }
         // "retry": the other side is busy; keep it in the outbox for the next flush.
         // Taken, but not for its session yet (`held`): a second answer says what the person there made of it. Only
-        // from the machine it went to, as it leaves the outbox for that machine.
-        if state != "retry" && self.outbox_done(peer, id, state != "refused", seen, note) && state == "held" {
+        // from the machine it went to, as it leaves the outbox for that machine. A second answer that finds it there
+        // still (the first was lost, or comes after it) counts as the first too.
+        let settled = matches!(state, RELEASED | TURNED_DOWN);
+        if state != "retry"
+            && self.outbox_done(peer, id, state != "refused", seen, note)
+            && (settled || state == "held")
+        {
             let _ = self.inner.lock().unwrap().store.held_there(id);
+        }
+        if settled && let Some(person) = self.team_state().and_then(|t| t.member(peer).map(|m| m.person.clone())) {
+            let stage = if state == RELEASED { "accepted" } else { "rejected" };
+            let _ = self.inner.lock().unwrap().store.settled_there(id, &person, stage);
         }
     }
 
@@ -1375,7 +1398,9 @@ impl Daemon {
                 };
                 // By its current name: a rename while waiting frees the old one for another session.
                 let address = self.addr(&l.name);
-                let messages = g.pending(&address)?;
+                // ZCode hooks only lease mail; an explicit inbox read must also recover leased messages immediately.
+                let messages =
+                    if agent.as_deref() == Some("zcode") { g.store.unread(&address)? } else { g.pending(&address)? };
                 if !messages.is_empty() && !peek {
                     let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
                     let changed = g.store.mark_read(&ids, util::now_ms())?;
@@ -1510,9 +1535,9 @@ impl Daemon {
         }
     }
 
-    /// The answers for held messages kept for machine `peer`, as `Ack`s to send it on a new link.
-    pub fn answers_for(&self, peer: &EndpointId) -> Vec<crate::net::Wire> {
-        let kept = self.inner.lock().unwrap().store.answers_for(&peer.to_string()).unwrap_or_default();
+    /// The answers for held messages kept for machine `peer`, as `Ack`s to send it on a new link: the newest `limit`.
+    pub fn answers_for(&self, peer: &EndpointId, limit: usize) -> Vec<crate::net::Wire> {
+        let kept = self.inner.lock().unwrap().store.answers_for(&peer.to_string(), limit).unwrap_or_default();
         kept.into_iter().map(|(id, state)| crate::net::Wire::Ack { id, state, note: String::new(), to: None }).collect()
     }
 
@@ -1724,6 +1749,25 @@ mod tests {
         assert!(res.recipients[0].note.contains("looks idle"), "{}", res.recipients[0].note);
     }
 
+    /// setup installs no Stop hook for ZCode, nor one for its prompts.
+    #[tokio::test]
+    async fn mail_for_a_zcode_session_says_only_a_tool_or_its_inbox_shows_it() {
+        let d = Arc::new(super::super::test_daemon(crate::config::Config::default()));
+        d.register(Some(1), codex("codex:1"), crate::git::GitInfo::default()).unwrap();
+        let reg = SessionReg { agent: "zcode".into(), tier: Tier::Turn, cwd: "/work/web".into(), ..codex("zcode:1") };
+        let to = d.register(Some(2), reg, crate::git::GitInfo::default()).unwrap().address;
+        for status in ["busy", "idle"] {
+            {
+                let mut g = d.inner.lock().unwrap();
+                let l = g.live.get_mut("zcode:1").unwrap();
+                l.last_hook = Some(util::now_ms());
+                l.status = Some((status.into(), util::now_ms()));
+            }
+            let res = d.send("codex:1".into(), &to, status, None, true, false, None, Vec::new()).await.unwrap();
+            assert!(res.recipients[0].note.contains("after its next successful tool"), "{}", res.recipients[0].note);
+        }
+    }
+
     /// A Stop that hands over mail keeps the turn going, and no hook says so: the session reads idle while it works. The
     /// note must hold then too.
     #[tokio::test]
@@ -1744,6 +1788,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         let to = d.hook(hook("tool")).await.unwrap().address.unwrap();
         let res = d.send("codex:1".into(), &to, "first", None, true, false, None, Vec::new()).await.unwrap();
@@ -1991,6 +2036,7 @@ mod tests {
             name: None,
             dirs: Vec::new(),
             codex_home: home.map(str::to_string),
+            no_transcript: false,
         }
     }
 
@@ -2590,7 +2636,6 @@ mod tests {
         let shown = d.hook(codex_hook("t1", "prompt", None)).await.unwrap();
         assert!(shown.text.unwrap().contains("first try"));
         d.handle(0, Request::Delivered { key: "codex:t1".into(), ids: shown.ids }).await.unwrap();
-        d.inner.lock().unwrap().live.get_mut("codex:t1").unwrap().reg.tier = Tier::Push;
         let live = send("while it is here").await;
         assert!(live.state == "pushed" && live.note.starts_with("queued into the Codex session"), "{}", live.note);
         assert_eq!(codex_queued(&d, &working, "t1").await.len(), 1);
@@ -3865,9 +3910,9 @@ mod resend_tests {
     }
 
     /// One message its machine resends while this one's database is failing: each "retry" is the same message, not a
-    /// new agent-to-agent message, so it must never end up refused as a loop.
+    /// new agent-to-agent message, so it must never end up refused.
     #[test]
-    fn resending_one_message_while_the_store_fails_is_never_refused_as_a_loop() {
+    fn resending_one_message_while_the_store_fails_is_never_refused() {
         let (d, db, home, bob, to) = setup();
         let m = msg("bob/web", &to, Vec::new());
         // Writes fail, reads work: a full disk (SQLITE_FULL).
