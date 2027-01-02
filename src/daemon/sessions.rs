@@ -50,7 +50,7 @@ impl Daemon {
         match agent {
             // Native Hermes queues push events, otherwise its explicit inbox tool is the reader.
             "hermes" => Tier::Pull,
-            "codex" if !push_failed && agent::find_bin("codex").is_some() => Tier::Push,
+            "codex" if !push_failed && self.agent_bin("codex").is_some() => Tier::Push,
             // Their plugin or extension delivers into idle sessions; Reason's CLI sends into its sessions.
             "opencode" | "pi" | "reason" => Tier::Push,
             _ => Tier::Turn,
@@ -529,6 +529,7 @@ impl Daemon {
             keep,
             through_reason,
             codex_home,
+            no_transcript,
         } = h;
         let (agent, event) = (agent.as_str(), event.as_str());
         let key = format!("{agent}:{session_id}");
@@ -581,6 +582,11 @@ impl Daemon {
         }
         if !known {
             let remembered_cwd = self.inner.lock().unwrap().store.session_by_key(&key)?.map(|r| r.cwd);
+            // A thread that keeps no transcript: its hooks never make it a session, only serve one its MCP server made,
+            // and bring that one back (after a daemon restart, say) as any session's hooks do.
+            if no_transcript && remembered_cwd.is_none() {
+                return Ok(HookReply::default());
+            }
             let cwd = cwd.or(remembered_cwd).unwrap_or_else(|| "/".into());
             let git = self.git(&cwd).await;
             let reg = SessionReg {
@@ -1289,6 +1295,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         let listed = || {
             let mut g = d.inner.lock().unwrap();
@@ -1380,6 +1387,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         d.hook(doing).await.unwrap();
         let old = Remembered {
@@ -1430,6 +1438,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         // Its MCP server registered it; then it ends.
         assert_eq!(join(&d, claude("a")).name, "api-claude");
@@ -1458,6 +1467,7 @@ mod tests {
             doing: None,
             name: None,
             codex_home: None,
+            no_transcript: false,
             dirs: Vec::new(),
             keep: false,
         };
@@ -1507,6 +1517,7 @@ mod tests {
                 dirs: Vec::new(),
                 keep: false,
                 codex_home: None,
+                no_transcript: false,
             })
             .await
             .unwrap();
@@ -1690,6 +1701,7 @@ mod tests {
             dirs: Vec::new(),
             keep,
             codex_home: None,
+            no_transcript: false,
         };
         // `reason network <who> "…"` waits for its answer at a session of its own; `listen --as review` is a mailbox.
         d.hook(cli("ask-1a2b3c", false)).await.unwrap();
@@ -1849,6 +1861,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         // A headless run: hooks only, never an MCP server, a push channel or a listen.
         assert_eq!(d.hook(call("p", "start")).await.unwrap().address, Some(d.addr("api-claude")));
@@ -1883,7 +1896,79 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         }
+    }
+
+    /// A hook of a Codex thread that keeps no transcript (its hook named `transcript_path: null`).
+    fn no_transcript(id: &str, event: &str) -> HookCall {
+        HookCall { agent: "codex".into(), no_transcript: true, ..gemini(id, event) }
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_keeps_no_transcript_is_never_made_a_session_by_its_hooks() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        for event in ["start", "prompt", "tool", "stop", "end"] {
+            let r = d.hook(no_transcript("eph", event)).await.unwrap();
+            assert!(r.address.is_none() && r.text.is_none() && r.ids.is_empty(), "{event}");
+        }
+        let g = d.inner.lock().unwrap();
+        assert!(!g.live.contains_key("codex:eph"));
+        assert!(g.store.session_by_key("codex:eph").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_keeps_no_transcript_gets_its_mail_from_its_hooks_once_its_mcp_server_registered_it() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        d.register_quiet(Some(1), claude("z"), GitInfo::default()).unwrap();
+        let reg = SessionReg { agent_session_id: Some("eph".into()), ..named("codex:eph", "codex", None) };
+        let name = d.register_quiet(Some(conn_of("codex:eph")), reg, GitInfo::default()).unwrap().0.name;
+        d.hook(no_transcript("eph", "prompt")).await.unwrap();
+        d.send("claude-code:z".into(), &d.addr(&name), "look at PR 12", None, true, false, None, Vec::new())
+            .await
+            .unwrap();
+        let r = d.hook(no_transcript("eph", "tool")).await.unwrap();
+        assert!(r.text.as_deref().is_some_and(|t| t.contains("look at PR 12")), "{r:?}");
+        assert_eq!(r.ids.len(), 1);
+        // Reached at its next tool call, as any Codex thread whose hooks run.
+        assert_eq!(d.inner.lock().unwrap().live["codex:eph"].reg.tier, Tier::Turn);
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_keeps_no_transcript_in_a_folder_that_is_off_is_off_like_any_other() {
+        let cfg = crate::config::Config {
+            folders: [("/work/private".to_string(), "off".to_string())].into(),
+            ..Default::default()
+        };
+        let d = Arc::new(super::super::test_daemon(cfg));
+        let private = |event: &str| HookCall { cwd: Some("/work/private".into()), ..no_transcript("eph", event) };
+        assert_eq!(d.hook(private("prompt")).await.unwrap_err().to_string(), OFF_HERE);
+        // Its MCP server (shared, in a folder that is on) can't register it either.
+        let reg = SessionReg { agent_session_id: Some("eph".into()), ..named("codex:eph", "codex", None) };
+        assert_eq!(d.register_quiet(Some(1), reg, GitInfo::default()).unwrap_err().to_string(), OFF_HERE);
+        assert!(!d.inner.lock().unwrap().live.contains_key("codex:eph"));
+        // While it is mid-turn there, a call naming no thread is never handed another chat's key.
+        let chat = HookCall { agent: "codex".into(), ..gemini("chat", "prompt") };
+        assert!(d.hook(chat).await.unwrap().address.is_some());
+        assert_eq!(d.attach("codex", "/work/api").unwrap_err().to_string(), BUSY_OFF);
+        assert!(d.hook(private("stop")).await.is_err());
+        assert_eq!(d.attach("codex", "/work/api").unwrap().as_deref(), Some("codex:chat"));
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_keeps_no_transcript_is_brought_back_by_its_hooks_once_it_was_a_session() {
+        let d = Arc::new(super::super::test_daemon(Default::default()));
+        let reg = SessionReg { agent_session_id: Some("eph".into()), ..named("codex:eph", "codex", None) };
+        let name = d.register_quiet(Some(conn_of("codex:eph")), reg, GitInfo::default()).unwrap().0.name;
+        d.hook(no_transcript("eph", "tool")).await.unwrap();
+        // The daemon restarts (an update does that): it is live no more, only remembered.
+        d.inner.lock().unwrap().live.remove("codex:eph");
+        let r = d.hook(no_transcript("eph", "prompt")).await.unwrap();
+        assert_eq!(r.address, Some(d.addr(&name)));
+        assert_eq!(d.inner.lock().unwrap().live["codex:eph"].reg.tier, Tier::Turn);
+        // One that was never a session still isn't made one.
+        assert!(d.hook(no_transcript("title", "prompt")).await.unwrap().address.is_none());
+        assert!(!d.inner.lock().unwrap().live.contains_key("codex:title"));
     }
 
     /// A Gemini hook from process `pid`, and its MCP server registering `key` over its connection `conn`.
@@ -2388,6 +2473,7 @@ mod tests {
             name: None,
             dirs: Vec::new(),
             codex_home: None,
+            no_transcript: false,
         }
     }
 
@@ -2859,6 +2945,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         assert_eq!(d.hook(call).await.unwrap().address, Some(d.addr("terminal")));
     }
@@ -2990,6 +3077,7 @@ mod tests {
             dirs: Vec::new(),
             keep: agent == "cli",
             codex_home: None,
+            no_transcript: false,
         };
         assert!(d.hook(call("cli", "terminal", Some("/"))).await.unwrap().address.is_some());
         assert!(d.hook(call("codex", "on", Some("/work/api/src"))).await.unwrap().address.is_some());
@@ -3071,6 +3159,7 @@ mod tests {
             dirs: dirs.iter().map(|d| d.to_string()).collect(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         // Working in /work/api, with /work/private open too.
         let e = d.hook(call("c1", "prompt", &["/work/private"])).await.unwrap_err();

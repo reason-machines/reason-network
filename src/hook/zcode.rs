@@ -89,6 +89,7 @@ fn payload(event: &str, input: &str) -> Option<HookCall> {
         dirs: Vec::new(),
         keep: false,
         codex_home: None,
+        no_transcript: false,
     })
 }
 

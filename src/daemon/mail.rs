@@ -1729,6 +1729,7 @@ mod tests {
             dirs: Vec::new(),
             keep: false,
             codex_home: None,
+            no_transcript: false,
         };
         let to = d.hook(hook("tool")).await.unwrap().address.unwrap();
         let res = d.send("codex:1".into(), &to, "first", None, true, false, None, Vec::new()).await.unwrap();
@@ -1976,6 +1977,7 @@ mod tests {
             name: None,
             dirs: Vec::new(),
             codex_home: home.map(str::to_string),
+            no_transcript: false,
         }
     }
 
@@ -2522,7 +2524,6 @@ mod tests {
         let shown = d.hook(codex_hook("t1", "prompt", None)).await.unwrap();
         assert!(shown.text.unwrap().contains("first try"));
         d.handle(0, Request::Delivered { key: "codex:t1".into(), ids: shown.ids }).await.unwrap();
-        d.inner.lock().unwrap().live.get_mut("codex:t1").unwrap().reg.tier = Tier::Push;
         let live = send("while it is here").await;
         assert!(live.state == "pushed" && live.note.starts_with("queued into the Codex session"), "{}", live.note);
         assert_eq!(codex_queued(&d, &working, "t1").await.len(), 1);

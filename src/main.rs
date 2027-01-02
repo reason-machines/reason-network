@@ -482,6 +482,7 @@ fn cli_hook(id: &str, event: &str) -> Result<Request> {
         dirs: Vec::new(),
         keep: true,
         codex_home: None,
+        no_transcript: false,
     }))
 }
 
