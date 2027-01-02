@@ -557,7 +557,8 @@ not approve. Nothing changes how an agent works when it isn't messaging.
   another, each send's note says how many there were and asks for several points in one message; they are all delivered,
   as some work needs that many. The 101st is refused by the sender's own machine, with a note that says to stop if it is
   a loop and to wait a few minutes if not. Each direction has its own count, and a person's terminal
-  (`<person>/terminal`) isn't counted. An engine up to 0.12.18 still refuses the 13th message to its sessions.
+  (`<person>/terminal`) and a person's signed answer in a pop-up, sent from the session that was asked, aren't counted.
+  An engine up to 0.12.18 still refuses the 13th message to its sessions.
 - Rate limit: a machine takes 60 messages a minute from one teammate's machine; more are deferred, not dropped.
 - Group guard: an agent's `*`, `person/*` or `repo:` message is refused before it goes anywhere, so it picks one
   session. Only a sender that is `<person>/terminal` may use them: the CLI without `--from` when someone sits at the
@@ -631,7 +632,7 @@ Or paste the invite line into any agent.
 | `share_paths` | `false` | show teammates full working directories |
 | `share_unmanaged` | `false` | show teammates Claude Code sessions that don't have Reason Network loaded |
 | `tray` | `true` | macOS: show the menu bar icon while the background service runs |
-| `popups` | `false` | pop up every message between this computer's sessions and teammates, both ways, not only those sent with `notify`, and without its limit of one a minute; on macOS in a floating window that closes after 30 seconds (an hour for a `notify` to this person; longer while they write a reply), up to 5 at a time and notifications beyond that. One for this person or a session of theirs has a reply box: the reply goes to the sender as an ordinary message that says it is no approval, and to the session the message was for; both are told what the window didn't show of the message (its end, its files). A new window opens beside one being written in, not behind it, and leaves the mouse alone for its first half second: opening under the pointer, it could take the keyboard (read when the daemon starts) |
+| `popups` | `false` | pop up every message between this computer's sessions and teammates, both ways (but not this person's answers in a pop-up), not only those sent with `notify`, and without its limit of one a minute; on macOS in a floating window that closes after 30 seconds (an hour for a `notify` to this person; longer while they write a reply), up to 5 at a time and notifications beyond that. One for this person or a session of theirs has a reply box: the reply goes to the sender as an ordinary message that says it is no approval, and to the session the message was for; both are told what the window didn't show of the message (its end, its files). A new window opens beside one being written in, not behind it, and leaves the mouse alone for its first half second: opening under the pointer, it could take the keyboard (read when the daemon starts) |
 | `lan` | `true` | find teammates on the local network (mDNS) |
 | `auto_update` | `true` | install new releases when they come out (checked every few hours). A folder set by `REASON_NETWORK_HOME` (or `TINCAN_HOME`) needs a `config.toml` or team membership |
 | `reason` | `false` | list your live Reason sessions (set by `reason-network setup`) |

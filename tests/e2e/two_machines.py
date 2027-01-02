@@ -660,6 +660,26 @@ check("an approval is a yes", "approved." in out and "signed" in out, out)
 out = cli("alex", "listen", "--as", "terminal", "--wait", "5")
 seen = "and 1 of its 1 image" if sys.platform == "darwin" else "and 0 of its 1 image"
 check("…signed, saying which images were seen", "<reason-approval" in out and "verified" in out and seen in out, out)
+# A signed answer the asker's machine refuses (here its person takes nothing from alice) says so, instead of "Sent".
+acfg = os.path.join(H["alex"], "config.toml")
+atext = open(acfg).read()
+refusing = '[inbound.people]\nalice = "refuse"'
+open(acfg, "w").write(atext.replace("[inbound.people]", refusing, 1) if "[inbound.people]" in atext else f"{atext}\n{refusing}\n")
+cli("alex", "stop")
+time.sleep(3)
+cli("alex", "team")
+time.sleep(5)
+out = codex.tool("send_message", {"to": "alex/terminal", "message": "refused (e2e test)"}, meta)
+check("with alex refusing alice, her agent's message is refused", "doesn't accept messages from alice" in out, out)
+person_says("alice", "approve", "ok")
+out = codex.tool("ask_user", {"question": "Ship it?", "about": asked, "approval": True}, meta)
+check("…and a signed yes he refuses says it wasn't sent, and why",
+      "Couldn't send it to alex/terminal" in out and "doesn't accept messages from alice" in out and "signed.)" not in out, out)
+open(acfg, "w").write(atext)
+cli("alex", "stop")
+time.sleep(3)
+cli("alex", "team")
+time.sleep(5)
 out = codex.tool("send_message", {"to": "alex/terminal", "message": "x", "files": [work("fake.png", b"\x89PNG\r\n\x1a\n\x00\x00")]}, meta)
 check("a damaged image is refused", "is a damaged image" in out and "→" not in out, out)
 out = codex.tool("send_message", {"to": "alex/terminal", "message": "x", "files": [work("term.log", "\x1b[31mred\x1b[0m\n")]}, meta)
@@ -860,6 +880,10 @@ out = [cli("alice", "send", "alice", "--notify", f"{n} tap (e2e test, ignore)") 
 log = shown("alice")
 check("…an agent's taps on its own person stay at one a minute",
       "first tap" in log and "second tap" not in log and "a moment ago" in out[1], (out, log))
+person_says("alice", "approve", "ok")
+out = codex.tool("ask_user", {"question": "Ship it now?", "about": asked, "approval": True}, meta)
+check("…a person's signed answer isn't shown back to them",
+      "signed.)" in out and "alice approved" not in shown("alice"), (out, shown("alice")[-600:]))
 if sys.platform == "darwin":  # only its window has a reply box
     with open(env("alice")["NOTIFY_LOG"] + ".answer", "w") as f:
         f.write("20\nNo, that won't work")
