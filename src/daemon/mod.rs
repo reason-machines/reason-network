@@ -279,6 +279,8 @@ struct Live {
     /// it. The mark is kept with the session for as long as it is remembered, so it holds when its hooks bring it
     /// back; a server without the flag that registers or finds it lists it again.
     unlisted: bool,
+    /// How mail wakes it while idle, if it is a conversation of Antigravity's CLI.
+    cli: antigravity::Cli,
 }
 
 pub fn load_key() -> Result<SecretKey> {
@@ -635,6 +637,9 @@ impl Daemon {
                 drop(g);
                 self.mark_found(conn, key.as_deref())?;
                 json!(key)
+            }
+            Request::AntigravityRoute { conversation_id, route } => {
+                json!(self.route_antigravity(&conversation_id, route)?)
             }
             Request::Link { new } => json!(self.link(new).await?),
             Request::Remove { who } => json!(self.remove(&who)?),

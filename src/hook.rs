@@ -142,12 +142,18 @@ async fn handle(
                 "Reason Network: you are {addr}. Teammates' agents can message you; list_team and send_message reach them."
             )
         }
+        // Its conversation can't be woken any more.
+        _ if reply.ask_wake => {
+            return Some((format_for(agent, event, ev, &crate::antigravity::wake_hint()?), key, ids));
+        }
         _ => return None,
     };
     let text = if agent == "antigravity" {
+        let wake = reply.ask_wake.then(crate::antigravity::wake_hint).flatten().map(|h| format!("\n{h}"));
         format!(
-            "{text}\nFor Reason Network tools, pass session_id: {}. This identifies this conversation even when other chats use the same project.",
-            key.strip_prefix("antigravity:").unwrap_or(&key)
+            "{text}\nFor Reason Network tools, pass session_id: {}. This identifies this conversation even when other chats use the same project.{}",
+            key.strip_prefix("antigravity:").unwrap_or(&key),
+            wake.unwrap_or_default()
         )
     } else {
         text

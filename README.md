@@ -96,7 +96,8 @@ What differs from signing in:
   Existing Claude sessions join without a restart.
 - **Native Antigravity conversations.** Setup installs its MCP configuration and native hooks. The App's managed
   sidecar hands incoming messages to the existing conversation with `agentapi send-message`, including while idle.
-  CLI sessions receive messages before an invocation or at a natural stop. Hooks supply `session_id` for tools, so
+  CLI sessions receive messages before an invocation or at a natural stop, and while idle once their agent has run
+  `reason-network wake`, which it is asked to do when the session starts. Hooks supply `session_id` for tools, so
   concurrent chats in one project keep their own inboxes. Explicitly disabled sidecars and hooks stay disabled.
 - **Check progress without resending.** `message_status` reports your outgoing message ids as queued, accepted, held
   (the recipient's machine keeps it until its person approves it, then accepted, or turns it down, then rejected),

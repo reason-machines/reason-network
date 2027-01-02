@@ -22,6 +22,8 @@ pub fn detect_env() -> Option<&'static str> {
         Some("codex")
     } else if has("GROK_SESSION_ID") || has("GROK_WORKSPACE_ROOT") {
         Some("grok")
+    } else if has("ANTIGRAVITY_AGENT") {
+        Some("antigravity")
     } else if has("GEMINI_CLI") {
         Some("gemini")
     } else if has("CURSOR_AGENT") {
@@ -119,6 +121,11 @@ pub fn env_session_id(agent: &str) -> Option<String> {
         "gemini" => "GEMINI_SESSION_ID",
         "codex" => "CODEX_THREAD_ID",
         "grok" => "GROK_SESSION_ID",
+        // A subagent's shell names its own conversation too: the session is the root's, which hooks see.
+        "antigravity" if std::env::var_os("ANTIGRAVITY_ROOT_CONVERSATION_ID").is_some() => {
+            "ANTIGRAVITY_ROOT_CONVERSATION_ID"
+        }
+        "antigravity" => "ANTIGRAVITY_CONVERSATION_ID",
         "opencode" => "OPENCODE_SESSION_ID",
         _ => return None,
     };

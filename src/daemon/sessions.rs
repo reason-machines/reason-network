@@ -32,7 +32,7 @@ pub(super) fn startup_grace() -> Duration {
     }
     HOOK_TTL
 }
-const HOOK_TTL_MS: i64 = HOOK_TTL.as_millis() as i64;
+pub(super) const HOOK_TTL_MS: i64 = HOOK_TTL.as_millis() as i64;
 /// A session gone this long isn't coming back: it is forgotten, with the mail it never read.
 pub(super) const FORGET_MS: i64 = 24 * 3_600_000;
 /// A session in a folder that is off counts as mid-turn this long after its last prompt or tool call.
@@ -254,6 +254,7 @@ impl Daemon {
                     former: former.map(|(f, _)| f),
                     unlisted,
                     finished,
+                    cli: Default::default(),
                 },
             );
             self.presence_changed();
@@ -651,10 +652,16 @@ impl Daemon {
         l.last_hook = Some(now);
         // These hooks are the relay's, not the assistant's: they don't make it any faster to reach.
         l.reg.tier = if l.relayed() { Tier::Pull } else { l.reg.tier.min(self.hook_tier(agent, l.push_failed)) };
+        // Another process may have resumed it.
+        l.lapse(pid.is_some() && l.reg.pid.is_some() && pid != l.reg.pid, now);
         if pid.is_some() {
             l.reg.pid = pid;
         }
         let status = if matches!(event, "prompt" | "tool") { "busy" } else { "idle" };
+        if status == "busy" && l.status.as_ref().is_none_or(|(s, _)| s != "busy") {
+            l.cli.turn(now);
+        }
+        let ask_wake = l.is_cli() && matches!(event, "start" | "prompt") && l.cli.ask();
         if l.status.as_ref().is_none_or(|(s, _)| s != status) {
             l.status = Some((status.to_string(), now));
         }
@@ -710,6 +717,12 @@ impl Daemon {
         // Its hooks hand it mail: it can be reached, and its name stays its own.
         if !ids.is_empty() {
             self.reached(g, &key);
+            // Mail at a stop carries the turn on: what follows isn't its person's.
+            if event == "stop"
+                && let Some(l) = g.live.get_mut(&key)
+            {
+                l.cli.started(false, now);
+            }
         }
         // Its title named it since it was told who it is: say the new name once, as it starts a turn (a stop's or a
         // tool's output may not reach the model, or would keep it going).
@@ -739,7 +752,7 @@ impl Daemon {
             } else {
                 event == "start"
             };
-        Ok(HookReply { address: Some(address), text, ids, intro: Some(intro) })
+        Ok(HookReply { address: Some(address), text, ids, intro: Some(intro), ask_wake })
     }
 
     /// Codex runs no Stop hook when a turn fails or is interrupted, nor for an internal subagent: a Codex session its
@@ -932,6 +945,9 @@ impl Daemon {
             if let Some(l) = g.live.remove(&key) {
                 let _ = g.store.touch_session(&l.name, now);
             }
+        }
+        for l in g.live.values_mut() {
+            l.lapse(false, now);
         }
         g.off.retain(|_, (_, at)| now - *at <= HOOK_TTL_MS);
         if self.forgetting() {

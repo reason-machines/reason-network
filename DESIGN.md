@@ -469,7 +469,7 @@ The hard part. Each session advertises a **delivery tier** so senders know when 
 | Amp | push | Plugin: `thread.appendUserMessage(…, {steer:true})`. |
 | Cursor | turn | `postToolUse` `additional_context`; `stop` `followup_message`. Idle: background `reason-network wait`. |
 | Gemini CLI | turn | `BeforeAgent` / `AfterTool` `additionalContext`; `AfterAgent` deny continues with mail. Idle waits for the next prompt. |
-| Antigravity | App: push; CLI: turn | Native `conversationId` hooks inject `systemMessage` steps before an invocation, or continue a natural Stop (`NO_TOOL_CALL`) with pending mail; a turn that was cancelled or failed keeps its mail for the next one. The App-managed sidecar subscribes to daemon delivery events and invokes `agentapi send-message` for that existing conversation; acknowledgment follows command acceptance. `session_id` identifies concurrent chats independently of their shared project. |
+| Antigravity | App: push; CLI: push once linked, else turn | Native `conversationId` hooks inject `systemMessage` steps before an invocation, or continue a natural Stop (`NO_TOOL_CALL`) with pending mail; a turn that was cancelled or failed keeps its mail for the next one. The App-managed sidecar subscribes to daemon delivery events and invokes `agentapi send-message` for that existing conversation; acknowledgment follows command acceptance. The CLI runs no sidecar: the daemon runs the same command for its idle conversations (see below). `session_id` identifies concurrent chats independently of their shared project. |
 | Command Code | turn | `SessionStart` context; `PostToolUse` `additionalContext`; `Stop` `decision:block`. The MCP server follows the session registered by its hooks. |
 | Copilot CLI | turn | `postToolUse` `additionalContext`; `agentStop` block; `notification` hook. |
 | Grok CLI | turn | `PostToolUse` `additionalContext`; `Stop` (`end_turn`) block. SessionStart and prompt-submit output are dropped; subagents' hooks are ignored. |
@@ -491,6 +491,22 @@ them after daemon restarts without relying on the lifetime of a hook-runner proc
 are a local-user routing mechanism, not isolation between conversations owned by that same user on the machine.
 The sidecar is authorized by the same local socket permissions. Restoring a binding revalidates every workspace
 reported by its native hook, and an off-folder hook revokes that binding until a new allowed hook registers it.
+
+`agentapi` reaches an Antigravity CLI conversation through its language server, whose address and token only the shell
+commands of that conversation are given. So its hooks ask the agent, once, to run `reason-network wake`, which hands them
+to the daemon. It keeps them in memory, takes them for no other kind of session, and uses them only while the
+conversation is idle:
+
+- One turn at a time. Until a turn it started shows up in the hooks (at most 90 s), more mail waits for that turn.
+- Teammates' agents start at most 6 turns until its person starts one, so agents waking each other stop, in a ring of any
+  size. Mail that comes while a turn runs still carries it on at Stop, as without a route, and isn't counted toward the
+  6; the per-pair loop guard applies to it. The daemon counts the turns it started, and those a Stop hook carried on
+  with mail, that the hooks haven't shown starting yet: while there are any, a turn that starts is one of those, however
+  late its first hook.
+- A send that fails leaves the mail to the hooks. One that gets no answer in 30 s counts as delivered, as the turn may
+  have started with it.
+- The route goes when a send fails, when another process resumes the conversation, and 6 h after its person last started
+  a turn. The hooks then ask for a new one.
 
 Gotcha: Cursor, Copilot CLI and Devin load **Claude Code's** hooks from `~/.claude/settings.json`, so
 `reason-network hook` must detect which agent is actually calling it.

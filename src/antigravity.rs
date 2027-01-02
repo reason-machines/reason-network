@@ -1,12 +1,74 @@
-//! The App launches this sidecar with agentapi on PATH. Mail arrives over the existing daemon event stream.
+//! The App launches this sidecar with agentapi on PATH. Mail arrives over the existing daemon event stream. The CLI runs
+//! no sidecar: there a conversation's own shell hands the daemon what `agentapi` needs (`wake`), and the daemon runs it.
 use crate::{agent, client::Link, proto::*, util};
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{process::Stdio, time::Duration};
 use tokio::{sync::mpsc, task::JoinSet};
 
 pub fn app_transcript(path: &str) -> bool {
     path.replace('\\', "/").contains("/.gemini/antigravity/brain/")
+}
+
+pub fn cli_transcript(path: &str) -> bool {
+    path.replace('\\', "/").contains("/.gemini/antigravity-cli/brain/")
+}
+
+/// The language server of a CLI conversation, which `agentapi` reaches it through. Only the shell commands its agent runs
+/// are told of it, not its hooks or MCP servers.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Route {
+    pub address: String,
+    pub token: String,
+}
+
+/// Without the token, for logs.
+impl std::fmt::Debug for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Route({})", self.address)
+    }
+}
+
+/// `reason-network wake`, in the CLI's shell: hands the daemon the way into this conversation. Returns its address.
+pub async fn wake(link: &std::sync::Arc<Link>) -> Result<String> {
+    let var = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
+    let found = || {
+        let route = Route { address: var("ANTIGRAVITY_LS_ADDRESS")?, token: var("ANTIGRAVITY_CSRF_TOKEN")? };
+        Some((agent::env_session_id("antigravity")?, route))
+    };
+    let (conversation_id, route) =
+        found().context("run this in the shell of Antigravity's CLI: it lets messages wake that conversation")?;
+    link.call(Request::AntigravityRoute { conversation_id, route }).await
+}
+
+/// What asks a CLI conversation's agent to run [`wake`].
+pub fn wake_hint() -> Option<String> {
+    let command = crate::setup::shell_cmd(&crate::setup::exe().ok()?, "wake");
+    Some(format!(
+        "So that teammates' messages can also reach you while you are idle, run `{command}` once now as a shell command \
+         (it returns at once; nothing keeps running)."
+    ))
+}
+
+/// Hands `text` to conversation `id` with `agentapi`, which starts a turn there if it is idle. The outer error: no
+/// answer in time, so it may have.
+pub async fn send(
+    agentapi: std::process::Command,
+    id: &str,
+    text: &str,
+) -> Result<Result<(), String>, tokio::time::error::Elapsed> {
+    let out = util::no_window(tokio::process::Command::from(agentapi))
+        .args(["send-message", id, text])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(30), out).await?;
+    Ok(match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(util::one_line(&String::from_utf8_lossy(&[o.stderr, o.stdout].concat()), 300)),
+        Err(e) => Err(e.to_string()),
+    })
 }
 
 pub async fn run() -> Result<()> {
@@ -31,11 +93,7 @@ pub async fn run() -> Result<()> {
                         let _ = link.call::<Value>(Request::PushFailed {key,ids}).await;
                         return;
                     };
-                    let result = tokio::time::timeout(Duration::from_secs(30),
-                        util::no_window(tokio::process::Command::from(command))
-                            .args(["send-message", id, &text]).stdin(Stdio::null())
-                            .stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).status()).await;
-                    let request = if matches!(result, Ok(Ok(status)) if status.success()) {
+                    let request = if matches!(send(command, id, &text).await, Ok(Ok(()))) {
                         Request::Delivered { key, ids }
                     } else {
                         eprintln!("Reason Network: Antigravity handoff failed; the same messages remain queued");

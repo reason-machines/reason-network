@@ -260,6 +260,11 @@ pub enum Request {
     AntigravitySession {
         conversation_id: String,
     },
+    /// The way into an idle conversation of Antigravity's CLI, from that conversation's own shell.
+    AntigravityRoute {
+        conversation_id: String,
+        route: crate::antigravity::Route,
+    },
     /// Local delivery health, without message contents.
     Diagnostics,
     /// Delivery progress for messages sent from this machine, by any of its sessions; never returns their bodies.
@@ -598,6 +603,9 @@ pub struct HookReply {
     /// Whether the hook should say who the session is on Reason Network. `None` from older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intro: Option<bool>,
+    /// Ask the agent to run `reason-network wake`: nothing can wake its conversation yet, or any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask_wake: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
