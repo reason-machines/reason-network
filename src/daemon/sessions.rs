@@ -86,15 +86,21 @@ impl Daemon {
         reg: SessionReg,
         git: GitInfo,
     ) -> Result<(Registered, (String, Vec<Message>))> {
-        self.register_among(conn, reg, git, self.my_names_elsewhere(util::now_ms()))
+        self.register_among(conn, reg, git, false, self.my_names_elsewhere(util::now_ms()))
     }
 
-    /// `register_quiet`, with `others`, my session names on my other machines.
+    /// `register_quiet` for a session on Reason's list. Finished from the start if it has: mail may not start it then.
+    pub(super) fn register_listed(&self, reg: SessionReg, git: GitInfo, finished: bool) -> Result<()> {
+        self.register_among(None, reg, git, finished, self.my_names_elsewhere(util::now_ms())).map(|_| ())
+    }
+
+    /// `register_quiet`, with `finished` (see [`Live::finished`]) and `others`, my session names on my other machines.
     fn register_among(
         &self,
         conn: Option<u64>,
         mut reg: SessionReg,
         git: GitInfo,
+        finished: bool,
         others: Elsewhere,
     ) -> Result<(Registered, (String, Vec<Message>))> {
         // Every session comes in here: one in a folder that is off never does.
@@ -247,7 +253,7 @@ impl Daemon {
                     told_renamed: former.as_ref().is_some_and(|(_, told)| *told),
                     former: former.map(|(f, _)| f),
                     unlisted,
-                    finished: false,
+                    finished,
                 },
             );
             self.presence_changed();
@@ -2648,7 +2654,7 @@ mod tests {
         let others = Elsewhere { live: HashSet::from([TITLED.to_string()]), ..Default::default() };
         let reg = SessionReg { name: Some(TITLED.into()), ..claude("a") };
         let suffixed = format!("{TITLED}-2");
-        let name = d.register_among(Some(conn_of(&reg.key)), reg, GitInfo::default(), others).unwrap().0.name;
+        let name = d.register_among(Some(conn_of(&reg.key)), reg, GitInfo::default(), false, others).unwrap().0.name;
         assert_eq!(name, suffixed);
         // Its old name is still its own, live as remembered.
         assert_eq!(d.inner.lock().unwrap().live["claude-code:a"].former.as_deref(), Some("api-claude"));

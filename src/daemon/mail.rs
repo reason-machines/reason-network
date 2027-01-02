@@ -2393,7 +2393,12 @@ mod tests {
             cwd: "~".into(),
             ..codex("reason:r1")
         };
-        let to = d.register(None, reg, crate::git::GitInfo::default()).unwrap().address;
+        // An app that goes by that name isn't on Reason's list, which alone says what has finished.
+        let app = SessionReg { agent: "reason".into(), ..codex("app:1") };
+        d.register(Some(1), app, crate::git::GitInfo::default()).unwrap();
+        assert!(!d.inner.lock().unwrap().live["app:1"].finished);
+        d.register_listed(reg, crate::git::GitInfo::default(), true).unwrap();
+        let to = d.addr(&d.inner.lock().unwrap().live["reason:r1"].name);
         let is = |status: &str| {
             let mut g = d.inner.lock().unwrap();
             let l = g.live.get_mut("reason:r1").unwrap();
@@ -2421,9 +2426,12 @@ mod tests {
             g.store.insert(&mut m, false).unwrap();
             d.deliver(&mut g, "reason:r1", vec![m], true)
         };
-        is("idle");
-        let (state, note) = deliver(message("all", Some("*")));
-        assert!(state == "queued" && note.contains("doesn't start a finished Reason session"), "{note}");
+        // Right after it was registered too, before the list's other words about it are kept.
+        for id in ["first", "all"] {
+            let (state, note) = deliver(message(id, Some("*")));
+            assert!(state == "queued" && note.contains("doesn't start a finished Reason session"), "{note}");
+            is("idle");
+        }
         assert!(reason_sent(&d, &log).await.is_empty());
         // One to it alone starts it, and the working session takes a group's at once.
         assert_eq!(deliver(message("one", None)).0, "pushed");
