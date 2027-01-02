@@ -170,6 +170,23 @@ fn own_session(msg: &Message) -> Option<&str> {
     msg.to.split_once('/').map(|(_, name)| name).filter(|name| *name != "terminal")
 }
 
+/// Tells this machine's person `body`, from Reason Network itself, where there is a desktop: for what is said only once,
+/// so on macOS it is a window that stays until it is closed. Notifications there come from Script Editor, which shows none
+/// until the person allows them in System Settings, and macOS doesn't ask.
+pub(super) fn tell(body: String) {
+    const TITLE: &str = "Reason Network";
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let cmd = super::ask::asker_bin("osascript", &["/usr/bin/osascript"])
+            .map(|bin| window_command(&bin, WINDOW, TITLE, &body, 0, 0, super::ask::icon().as_deref(), None));
+        #[cfg(not(target_os = "macos"))]
+        let cmd = command(TITLE, &body);
+        if let Some(mut cmd) = cmd {
+            show(&mut cmd);
+        }
+    });
+}
+
 fn show(cmd: &mut Command) {
     match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output() {
         Ok(o) if o.status.success() => {}
@@ -211,13 +228,15 @@ fn window_command(
 
 /// A message in a floating window, top right, each a little below the one before. Like the panel of `ask_user` it
 /// shows over every app without taking the keyboard, but below that panel. With a `hint` (who reads the reply) it has a
-/// reply box: Reply (Return) prints how many characters of the message it showed, and what was written; Dismiss (Escape) only closes it, and while the person is in the box
-/// or has written something, it stays up, for an hour at most. Without one, its only button is OK.
+/// reply box: Reply (Return) prints how many characters of the message it showed, and what was written; Dismiss (Escape)
+/// only closes it, and while the person is in the box or has written something, it stays up, for an hour at most. Without
+/// one, its only button is OK. With 0 for `secs` it stays until it is closed.
 #[cfg(target_os = "macos")]
 const WINDOW: &str = r#"ObjC.import("Cocoa"); ObjC.import("AudioToolbox"); ObjC.import("CoreGraphics")
 // The level of a window once the person has clicked in its box, just over the others: a new one sees it by that.
 const IN_USE = 4
 function run([title, body, secs, place, icon, hint]) {
+  if (!Number($.NSScreen.screens.count)) return
   const app = $.NSApplication.sharedApplication
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
   editMenu(app)
@@ -302,7 +321,7 @@ function run([title, body, secs, place, icon, hint]) {
   $.AudioServicesCreateSystemSoundID($.NSURL.fileURLWithPath("/System/Library/Sounds/Glass.aiff"), sound)
   $.AudioServicesPlaySystemSound(sound[0])
   $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.5, target, "mouse:", null, false)
-  wait()
+  if (Number(secs)) wait()
   app.run
 }"#;
 
@@ -737,6 +756,13 @@ mod mac_tests {
 "#;
         let (_, out) = shown_for(60, Some("Reply to bob/web"), press);
         assert_eq!(parse(&out).unwrap().1, "true false");
+    }
+
+    #[test]
+    fn the_window_without_a_time_stays_until_ok() {
+        let press = "  close.performSelectorWithObjectAfterDelay(\"performClick:\", null, 3)\n";
+        let (up, _) = shown_for(0, None, press);
+        assert!(up >= Duration::from_secs(3) && up < Duration::from_secs(50), "{up:?}");
     }
 
     #[test]
