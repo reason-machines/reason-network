@@ -71,6 +71,8 @@ enum Channel {
     Command(&'static str, Vec<String>, Option<String>),
     /// Straight into a Claude Code session's messaging socket (one without Reason Network's tools: it replies with the CLI).
     ClaudeDirect(agent::ClaudeSocket),
+    /// `agentapi`, into an idle conversation of Antigravity's CLI, by its id: starts a turn.
+    Agentapi(String, crate::antigravity::Route),
     /// Hooks inject it at the next tool call or turn end.
     Hook,
     /// Only `check_inbox`.
@@ -738,6 +740,10 @@ impl Daemon {
         let codex_turn = l.reg.agent == "codex"
             && has("codex")
             && l.transcript.as_deref().and_then(codex::turn_running) == Some(true);
+        let now = util::now_ms();
+        let busy = l.status.as_ref().is_some_and(|(s, _)| s == "busy");
+        let by_agent = msgs.iter().any(|m| !render::from_terminal(&m.from));
+        let way_in = l.cli.way_in(busy, by_agent, now);
         let channel = match (l.reg.tier, l.conn, &l.reg.agent_session_id) {
             // These adapters take Deliver events on this connection. Codex and Reason still
             // use their native channels below, even when their MCP client registers as push.
@@ -760,11 +766,12 @@ impl Daemon {
                     None => Channel::Pull,
                 }
             }
+            (_, _, Some(id)) if way_in.is_ok() => Channel::Agentapi(id.clone(), way_in.clone().expect("checked")),
             _ if l.last_hook.is_some() => Channel::Hook,
             _ => Channel::Pull,
         };
         // FYI never starts a push, but goes along when wake mail gives the session a pause.
-        if matches!(channel, Channel::ClaudeSocket(_) | Channel::Command(..) | Channel::ClaudeDirect(_)) {
+        if !matches!(channel, Channel::Hook | Channel::Pull) {
             let address = self.addr(&l.name);
             msgs = with_fyi(g.pending(&address).unwrap_or_default(), msgs);
         }
@@ -773,7 +780,9 @@ impl Daemon {
         let cli = matches!(channel, Channel::ClaudeDirect(_));
         let text = render::for_agent(&msgs, Some(&l.reg.agent), cli);
         let claude_session = l.reg.agent_session_id.clone();
-        let hook_note = if matches!(l.reg.agent.as_str(), "opencode" | "pi") {
+        let hook_note = if let Err(Some(why)) = way_in {
+            why
+        } else if matches!(l.reg.agent.as_str(), "opencode" | "pi") {
             "queued: delivered within seconds once the session is idle"
         } else if l.reg.agent == "cli" {
             "queued: it gets it the next time it listens"
@@ -835,6 +844,20 @@ impl Daemon {
                 let note = claude::held_note(claude_session.as_deref())
                     .unwrap_or("delivered into the session: it reads it between tool calls, or wakes up if idle");
                 ("pushed".into(), note.into())
+            }
+            Channel::Agentapi(id, route) => {
+                // One turn, with what fits one command: its hooks show the rest in it.
+                let Some((ids, text)) = handoffs(&msgs, "antigravity", HANDOFF_MAX).into_iter().next() else {
+                    return ("queued".into(), TOO_LONG_NOTE.into());
+                };
+                for id in &ids {
+                    g.in_flight.insert(id.clone(), Instant::now());
+                }
+                if let Some(l) = g.live.get_mut(key) {
+                    l.cli.started(by_agent, now);
+                }
+                self.send_agentapi(key.to_string(), id, route, ids, text, by_agent);
+                ("pushed".into(), "delivered into the Antigravity session: it starts a turn for it now".into())
             }
             Channel::Hook => {
                 if codex_turn {
@@ -1111,6 +1134,45 @@ impl Daemon {
                 }
                 this.handed(bin, &key, &ids, res);
             }
+        });
+    }
+
+    /// Starts a turn with `text` in the CLI conversation `id`.
+    fn send_agentapi(
+        self: &Arc<Self>,
+        key: String,
+        id: String,
+        route: crate::antigravity::Route,
+        ids: Vec<String>,
+        text: String,
+        by_agent: bool,
+    ) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let sent = match this.agent_bin("agy").map(|b| agent::command_at(&b)) {
+                None => Ok(Err("agy not found".into())),
+                Some(mut agy) => {
+                    agy.arg("agentapi");
+                    agy.env("ANTIGRAVITY_LS_ADDRESS", &route.address).env("ANTIGRAVITY_CSRF_TOKEN", &route.token);
+                    crate::antigravity::send(agy, &id, &text).await
+                }
+            };
+            if let Ok(Err(why)) = sent {
+                let mut g = this.inner.lock().unwrap();
+                if let Some(l) = g.live.get_mut(&key) {
+                    l.cli.failed(by_agent);
+                }
+                let who = this.logged(&g, &key);
+                drop(g);
+                log(&format!("agentapi didn't wake {who} ({why}); its hooks show the mail"));
+                return this.push_failed(&key, &ids);
+            }
+            // No answer in time: the turn may have started, and its hooks must not show this a second time.
+            if sent.is_err() {
+                let who = this.logged(&this.inner.lock().unwrap(), &key);
+                log(&format!("agentapi gave no answer waking {who}; counted as delivered"));
+            }
+            this.handed("agy", &key, &ids, Ok(()));
         });
     }
 
